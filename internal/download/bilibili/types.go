@@ -2,27 +2,55 @@ package bilibili
 
 import "EasyDownload/internal/config"
 
+// Bilibili content type constants.
+const (
+	ContentTypeVideo      = "video"
+	ContentTypeBangumi    = "bangumi"
+	ContentTypeCollection = "collection"
+	ContentTypeSeries     = "series"
+	ContentTypeMediaList  = "medialist"
+	ContentTypeCheese     = "cheese"
+	ContentTypeGongfang   = "gongfang"
+)
+
 // BilibiliVideo represents complete information about a Bilibili video.
 // It contains metadata like title, author, and cover image, as well as
 // the list of video parts (分P) and available stream qualities.
 type BilibiliVideo struct {
-	BV               string           `json:"bv"`                   // BV ID (e.g., "BV1xx411c7mD") - the primary video identifier/current episode BV for bangumi
-	AV               string           `json:"av"`                   // AV ID (e.g., "av170001") - legacy video identifier/current episode AV for bangumi
-	Title            string           `json:"title"`                // Video title or bangumi season title
-	Cover            string           `json:"cover"`                // Cover image URL
-	Author           string           `json:"author"`               // Video uploader's username, or content source for bangumi
-	Duration         int              `json:"duration"`             // Total/current video duration in seconds
-	Desc             string           `json:"desc"`                 // Video description
-	Parts            []BilibiliPart   `json:"parts"`                // Multi-part video list (分P) or bangumi episodes, at least one part exists
-	Streams          []BilibiliStream `json:"streams"`              // Available streams for the first/current part (for backward compatibility)
-	SeasonID         int              `json:"seasonId,omitempty"`   // Bangumi season_id
-	MediaID          int              `json:"mediaId,omitempty"`    // Bangumi media_id
-	EpID             int64            `json:"epId,omitempty"`       // Current bangumi episode id
-	Badge            string           `json:"badge,omitempty"`      // Current episode badge: "" | "限免" | "会员" | "预告"
-	SeasonType       int              `json:"seasonType,omitempty"` // 1=番剧 2=电影 3=纪录片 4=国创 5=电视剧 7=综艺
-	IsBangumi        bool             `json:"isBangumi"`            // Whether this video uses PGC/bangumi APIs
-	TotalEps         int              `json:"totalEps,omitempty"`   // Total episode count returned by season API
-	CurrentPartIndex int              `json:"currentPartIndex"`     // 0-based current part/episode index
+	BV               string           `json:"bv"`                    // BV ID (e.g., "BV1xx411c7mD") - the primary video identifier/current episode BV for bangumi
+	AV               string           `json:"av"`                    // AV ID (e.g., "av170001") - legacy video identifier/current episode AV for bangumi
+	Title            string           `json:"title"`                 // Video title or bangumi season title
+	Cover            string           `json:"cover"`                 // Cover image URL
+	Author           string           `json:"author"`                // Video uploader's username, or content source for bangumi
+	Duration         int              `json:"duration"`              // Total/current video duration in seconds
+	Desc             string           `json:"desc"`                  // Video description
+	Parts            []BilibiliPart   `json:"parts"`                 // Multi-part video list (分P) or bangumi episodes, at least one part exists
+	Streams          []BilibiliStream `json:"streams"`               // Available streams for the first/current part (for backward compatibility)
+	SeasonID         int              `json:"seasonId,omitempty"`    // Bangumi or cheese season_id
+	MediaID          int              `json:"mediaId,omitempty"`     // Bangumi media_id
+	EpID             int64            `json:"epId,omitempty"`        // Current bangumi or cheese episode id
+	Badge            string           `json:"badge,omitempty"`       // Current episode badge: "" | "限免" | "会员" | "预告"
+	SeasonType       int              `json:"seasonType,omitempty"`  // 1=番剧 2=电影 3=纪录片 4=国创 5=电视剧 7=综艺
+	IsBangumi        bool             `json:"isBangumi"`             // Whether this video uses PGC/bangumi APIs
+	TotalEps         int              `json:"totalEps,omitempty"`    // Total episode/item count returned by season/playlist/course/order API
+	CurrentPartIndex int              `json:"currentPartIndex"`      // 0-based current part/episode index
+	ContentType      string           `json:"contentType,omitempty"` // "video" | "bangumi" | "collection" | "series" | "medialist" | "cheese" | "gongfang"
+	OrderID          string           `json:"orderId,omitempty"`     // Gongfang order ID
+}
+
+// EffectiveContentType normalizes legacy snapshots (which omit ContentType) to
+// a canonical Bilibili content type constant.
+func (v *BilibiliVideo) EffectiveContentType() string {
+	if v == nil {
+		return ContentTypeVideo
+	}
+	if v.ContentType != "" {
+		return v.ContentType
+	}
+	if v.IsBangumi {
+		return ContentTypeBangumi
+	}
+	return ContentTypeVideo
 }
 
 // BilibiliPart represents a single part (分P) of a Bilibili video.
@@ -34,13 +62,15 @@ type BilibiliPart struct {
 	PartName    string           `json:"partName"`              // Part title/name
 	Duration    int              `json:"duration"`              // Part duration in seconds
 	Streams     []BilibiliStream `json:"streams,omitempty"`     // Available streams for this part (lazy-loaded on demand)
-	BV          string           `json:"bv,omitempty"`          // Bangumi episode BV ID (episodes can have different BVs)
-	AID         int64            `json:"aid,omitempty"`         // Bangumi episode AV/AID
-	EpID        int64            `json:"epId,omitempty"`        // Bangumi episode id
-	Badge       string           `json:"badge,omitempty"`       // "" | "限免" | "会员" | "预告"
+	BV          string           `json:"bv,omitempty"`          // Episode/playlist item BV ID (items can have different BVs)
+	AID         int64            `json:"aid,omitempty"`         // Episode/playlist item AV/AID
+	EpID        int64            `json:"epId,omitempty"`        // Bangumi or cheese episode id
+	Badge       string           `json:"badge,omitempty"`       // "" | "限免" | "会员" | "预告" | "试看" | "付费"
 	BadgeType   int              `json:"badgeType,omitempty"`   // 0=free, 1=limited free, 3=VIP
 	SectionType int              `json:"sectionType,omitempty"` // 0=formal, 1=preview, 2=extra/SP
-	Cover       string           `json:"cover,omitempty"`       // Episode cover image URL
+	Cover       string           `json:"cover,omitempty"`       // Episode/item cover image URL
+	FileID      string           `json:"fileId,omitempty"`      // Gongfang shipOrderDetailsId
+	FileExt     string           `json:"fileExt,omitempty"`     // Gongfang file extension/content type
 }
 
 // BilibiliStream represents an available video stream quality option.

@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -21,18 +19,39 @@ import (
 //
 // API: GET https://api.bilibili.com/x/web-interface/view
 func (bd *BilibiliDownloader) GetVideoInfo(bvid string) (*BilibiliVideo, error) {
+	return bd.GetVideoInfoWithPage(bvid, 0)
+}
+
+// GetVideoInfoWithPage fetches video metadata and populates stream info for the
+// 1-based page number (defaulting to part 0 when page <= 0).
+func (bd *BilibiliDownloader) GetVideoInfoWithPage(bvid string, page int) (*BilibiliVideo, error) {
 	video, err := bd.GetVideoInfoWithParts(bvid)
 	if err != nil {
 		return nil, err
 	}
+	if video.IsBangumi {
+		return video, nil
+	}
 
-	// Get stream info for the first part
 	if len(video.Parts) > 0 {
+		currentIndex := 0
+		if page > 0 {
+			currentIndex = page - 1
+			if currentIndex >= len(video.Parts) {
+				currentIndex = len(video.Parts) - 1
+			}
+		}
+		video.CurrentPartIndex = currentIndex
+		part := video.Parts[currentIndex]
+		if part.Duration > 0 {
+			video.Duration = part.Duration
+		}
 		aid := int64(0)
 		fmt.Sscanf(video.AV, "av%d", &aid)
-		streams, err := bd.getStreamInfo(video.BV, aid, video.Parts[0].CID, video.Parts[0].Duration)
+		streams, err := bd.getStreamInfo(selectString(part.BV, video.BV), aid, part.CID, part.Duration)
 		if err == nil {
 			video.Streams = streams
+			video.Parts[currentIndex].Streams = streams
 		}
 	}
 
@@ -59,22 +78,7 @@ func (bd *BilibiliDownloader) GetVideoInfoWithParts(bvid string) (*BilibiliVideo
 	// API endpoint
 	apiURL := buildVideoViewAPIURL(bvid)
 
-	req, err := http.NewRequest("GET", apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	bd.setHeaders(req)
-	resp, err := bd.do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, &bilibiliAPIError{StatusCode: resp.StatusCode}
-	}
-
-	body, err := io.ReadAll(resp.Body)
+	body, err := bd.doAPIJSON(context.Background(), apiURL, strings.TrimSpace(bd.GetSessData()))
 	if err != nil {
 		return nil, err
 	}
@@ -83,13 +87,14 @@ func (bd *BilibiliDownloader) GetVideoInfoWithParts(bvid string) (*BilibiliVideo
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 		Data    struct {
-			BVID     string `json:"bvid"`
-			AID      int64  `json:"aid"`
-			Title    string `json:"title"`
-			Pic      string `json:"pic"`
-			Desc     string `json:"desc"`
-			Duration int    `json:"duration"`
-			Owner    struct {
+			BVID        string `json:"bvid"`
+			AID         int64  `json:"aid"`
+			Title       string `json:"title"`
+			Pic         string `json:"pic"`
+			Desc        string `json:"desc"`
+			Duration    int    `json:"duration"`
+			RedirectURL string `json:"redirect_url"`
+			Owner       struct {
 				Name string `json:"name"`
 			} `json:"owner"`
 			CID   int64 `json:"cid"`
@@ -107,19 +112,26 @@ func (bd *BilibiliDownloader) GetVideoInfoWithParts(bvid string) (*BilibiliVideo
 	}
 
 	if result.Code != 0 {
-		return nil, fmt.Errorf("API error: %s", result.Message)
+		return nil, &bilibiliAPIError{Code: result.Code, Message: result.Message}
+	}
+
+	if redirectURL := strings.TrimSpace(result.Data.RedirectURL); redirectURL != "" {
+		if kind, id, parseErr := bd.ParseBangumiURL(redirectURL); parseErr == nil {
+			return bd.GetBangumiInfoByID(kind, id)
+		}
 	}
 
 	video := &BilibiliVideo{
-		BV:       result.Data.BVID,
-		AV:       fmt.Sprintf("av%d", result.Data.AID),
-		Title:    result.Data.Title,
-		Cover:    result.Data.Pic,
-		Author:   result.Data.Owner.Name,
-		Duration: result.Data.Duration,
-		Desc:     result.Data.Desc,
-		Parts:    make([]BilibiliPart, 0, len(result.Data.Pages)),
-		Streams:  []BilibiliStream{},
+		BV:          result.Data.BVID,
+		AV:          fmt.Sprintf("av%d", result.Data.AID),
+		Title:       result.Data.Title,
+		Cover:       result.Data.Pic,
+		Author:      result.Data.Owner.Name,
+		Duration:    result.Data.Duration,
+		Desc:        result.Data.Desc,
+		Parts:       make([]BilibiliPart, 0, len(result.Data.Pages)),
+		Streams:     []BilibiliStream{},
+		ContentType: ContentTypeVideo,
 	}
 
 	// Parse parts (分P)
@@ -239,21 +251,7 @@ func (bd *BilibiliDownloader) GetBangumiInfoByID(kind, id string) (*BilibiliVide
 func (bd *BilibiliDownloader) fetchBangumiSeason(params url.Values) (*bangumiSeasonResult, error) {
 	apiURL := "https://api.bilibili.com/pgc/view/web/season?" + params.Encode()
 
-	req, err := http.NewRequest("GET", apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	bd.setHeaders(req)
-	resp, err := bd.do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, &bilibiliAPIError{StatusCode: resp.StatusCode}
-	}
-
-	body, err := io.ReadAll(resp.Body)
+	body, err := bd.doAPIJSON(context.Background(), apiURL, strings.TrimSpace(bd.GetSessData()))
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +261,7 @@ func (bd *BilibiliDownloader) fetchBangumiSeason(params url.Values) (*bangumiSea
 		return nil, err
 	}
 	if result.Code != 0 {
-		return nil, fmt.Errorf("bangumi season API error: %s", result.Message)
+		return nil, &bilibiliAPIError{Code: result.Code, Message: result.Message}
 	}
 	if len(result.Result.Episodes) == 0 {
 		return nil, fmt.Errorf("bangumi season has no episodes")
@@ -274,18 +272,7 @@ func (bd *BilibiliDownloader) fetchBangumiSeason(params url.Values) (*bangumiSea
 func (bd *BilibiliDownloader) resolveBangumiMediaSeasonID(mediaID string) (int, error) {
 	apiURL := "https://api.bilibili.com/pgc/review/user?media_id=" + url.QueryEscape(mediaID)
 
-	req, err := http.NewRequest("GET", apiURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	bd.setHeaders(req)
-	resp, err := bd.do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
+	body, err := bd.doAPIJSON(context.Background(), apiURL, strings.TrimSpace(bd.GetSessData()))
 	if err != nil {
 		return 0, err
 	}
@@ -352,10 +339,11 @@ func (bd *BilibiliDownloader) bangumiSeasonToVideo(season *bangumiSeasonResult, 
 		IsBangumi:        true,
 		TotalEps:         len(parts),
 		CurrentPartIndex: currentIndex,
+		ContentType:      ContentTypeBangumi,
 	}
 
 	if current.BVID != "" && current.CID > 0 {
-		streams, err := bd.getBangumiStreamInfo(current.BVID, current.CID, defaultBangumiQuality, currentPart.Duration)
+		streams, err := bd.getBangumiStreamInfoWithEPContext(context.Background(), current.BVID, current.CID, currentPart.EpID, defaultBangumiQuality, currentPart.Duration)
 		if err != nil {
 			logger.Debug("Failed to get bangumi streams for ep %d: %v", currentPart.EpID, err)
 		} else {
@@ -461,6 +449,10 @@ func (bd *BilibiliDownloader) getBangumiStreamInfo(bvid string, cid int64, quali
 }
 
 func (bd *BilibiliDownloader) getBangumiStreamInfoContext(ctx context.Context, bvid string, cid int64, quality int, duration int) ([]BilibiliStream, error) {
+	return bd.getBangumiStreamInfoWithEPContext(ctx, bvid, cid, 0, quality, duration)
+}
+
+func (bd *BilibiliDownloader) getBangumiStreamInfoWithEPContext(ctx context.Context, bvid string, cid int64, epID int64, quality int, duration int) ([]BilibiliStream, error) {
 	if quality <= 0 {
 		quality = defaultBangumiQuality
 	}
@@ -468,6 +460,9 @@ func (bd *BilibiliDownloader) getBangumiStreamInfoContext(ctx context.Context, b
 	query := url.Values{}
 	query.Set("bvid", bvid)
 	query.Set("cid", strconv.FormatInt(cid, 10))
+	if epID > 0 {
+		query.Set("ep_id", strconv.FormatInt(epID, 10))
+	}
 	query.Set("qn", strconv.Itoa(quality))
 	query.Set("fnval", "4048")
 	query.Set("fnver", "0")
@@ -477,21 +472,7 @@ func (bd *BilibiliDownloader) getBangumiStreamInfoContext(ctx context.Context, b
 	query.Set("platform", "web")
 	apiURL := "https://api.bilibili.com/pgc/player/web/playurl?" + query.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	bd.setHeaders(req)
-	resp, err := bd.do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, &bilibiliAPIError{StatusCode: resp.StatusCode}
-	}
-
-	body, err := io.ReadAll(resp.Body)
+	body, err := bd.doAPIJSON(ctx, apiURL, strings.TrimSpace(bd.GetSessData()))
 	if err != nil {
 		return nil, err
 	}
@@ -617,6 +598,12 @@ type playURLData struct {
 	Dash           struct {
 		Video []rawDashVideo `json:"video"`
 		Audio []rawDashAudio `json:"audio"`
+		Dolby struct {
+			Audio []rawDashAudio `json:"audio"`
+		} `json:"dolby"`
+		FLAC struct {
+			Audio json.RawMessage `json:"audio"`
+		} `json:"flac"`
 	} `json:"dash"`
 }
 
@@ -665,18 +652,47 @@ func selectBestVideoStream(candidates []rawDashVideo) *rawDashVideo {
 	return best
 }
 
-// selectBestAudio picks the DASH audio stream with the highest bandwidth.
+// selectBestAudio picks the DASH audio stream with the highest bandwidth among entries with a usable URL.
 func selectBestAudio(candidates []rawDashAudio) *rawDashAudio {
-	if len(candidates) == 0 {
-		return nil
-	}
-	best := &candidates[0]
-	for i := 1; i < len(candidates); i++ {
-		if candidates[i].Bandwidth > best.Bandwidth {
+	var best *rawDashAudio
+	for i := range candidates {
+		primary, _ := selectURLs(
+			candidates[i].BaseURL, candidates[i].BaseURLSnake,
+			candidates[i].BackupURL, candidates[i].BackupURLSnake,
+		)
+		if primary == "" {
+			continue
+		}
+		if best == nil || candidates[i].Bandwidth > best.Bandwidth {
 			best = &candidates[i]
 		}
 	}
 	return best
+}
+
+// selectBestDashAudio prefers standard dash.audio, falling back to dolby.audio and flac.audio.
+func selectBestDashAudio(data playURLData) *rawDashAudio {
+	if best := selectBestAudio(data.Dash.Audio); best != nil {
+		return best
+	}
+	if best := selectBestAudio(data.Dash.Dolby.Audio); best != nil {
+		return best
+	}
+	rawFLAC := strings.TrimSpace(string(data.Dash.FLAC.Audio))
+	if rawFLAC == "" || rawFLAC == "null" {
+		return nil
+	}
+	var single rawDashAudio
+	if err := json.Unmarshal(data.Dash.FLAC.Audio, &single); err == nil {
+		if best := selectBestAudio([]rawDashAudio{single}); best != nil {
+			return best
+		}
+	}
+	var list []rawDashAudio
+	if err := json.Unmarshal(data.Dash.FLAC.Audio, &list); err == nil {
+		return selectBestAudio(list)
+	}
+	return nil
 }
 
 // qualityNameMap is a fallback mapping when support_formats is unavailable.
@@ -748,8 +764,8 @@ func extractBiliDRMKID(uri, streamURL string) string {
 }
 
 func streamsFromPlayURLData(data playURLData, duration int) []BilibiliStream {
-	// Select best audio track (highest bandwidth)
-	bestAudio := selectBestAudio(data.Dash.Audio)
+	// Select best audio track (highest bandwidth; falls back to Dolby/FLAC audio)
+	bestAudio := selectBestDashAudio(data)
 	var audioBandwidth int64
 	var audioURL string
 	var audioBackupURLs []string
@@ -841,25 +857,24 @@ func (bd *BilibiliDownloader) getStreamInfo(bvid string, _ int64, cid int64, dur
 	return bd.getStreamInfoContext(context.Background(), bvid, cid, duration)
 }
 
+func buildVideoPlayAPIURL(bvid string, cid int64, loggedIn bool) string {
+	query := url.Values{}
+	query.Set("bvid", bvid)
+	query.Set("cid", strconv.FormatInt(cid, 10))
+	query.Set("fnval", "4048")
+	query.Set("fnver", "0")
+	query.Set("fourk", "1")
+	if !loggedIn {
+		query.Set("try_look", "1")
+	}
+	return "https://api.bilibili.com/x/player/playurl?" + query.Encode()
+}
+
 func (bd *BilibiliDownloader) getStreamInfoContext(ctx context.Context, bvid string, cid int64, duration int) ([]BilibiliStream, error) {
-	apiURL := fmt.Sprintf("https://api.bilibili.com/x/player/playurl?bvid=%s&cid=%d&fnval=4048&fnver=0&fourk=1", bvid, cid)
+	sessData := strings.TrimSpace(bd.GetSessData())
+	apiURL := buildVideoPlayAPIURL(bvid, cid, sessData != "")
 
-	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	bd.setHeaders(req)
-	resp, err := bd.do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, &bilibiliAPIError{StatusCode: resp.StatusCode}
-	}
-
-	body, err := io.ReadAll(resp.Body)
+	body, err := bd.doAPIJSON(ctx, apiURL, sessData)
 	if err != nil {
 		return nil, err
 	}
@@ -897,18 +912,27 @@ func (bd *BilibiliDownloader) GetPartStreamsContext(ctx context.Context, video *
 	}
 
 	part := video.Parts[partIndex]
-	if video.IsBangumi {
+	switch video.EffectiveContentType() {
+	case ContentTypeBangumi:
 		bvid := selectString(part.BV, video.BV)
 		if bvid == "" {
 			return nil, fmt.Errorf("bangumi episode missing bvid")
 		}
-		return bd.getBangumiStreamInfoContext(ctx, bvid, part.CID, defaultBangumiQuality, part.Duration)
+		return bd.getBangumiStreamInfoWithEPContext(ctx, bvid, part.CID, part.EpID, defaultBangumiQuality, part.Duration)
+	case ContentTypeCheese:
+		if part.EpID <= 0 {
+			return nil, fmt.Errorf("cheese episode missing ep_id")
+		}
+		return bd.getCheeseStreamInfoContext(ctx, part.EpID, part.Duration)
+	case ContentTypeGongfang:
+		return nil, fmt.Errorf("gongfang orders use direct file downloads instead of DASH streams")
+	default:
+		bvid := selectString(part.BV, video.BV)
+		if bvid == "" {
+			return nil, fmt.Errorf("video part missing bvid")
+		}
+		return bd.getStreamInfoContext(ctx, bvid, part.CID, part.Duration)
 	}
-
-	aid := int64(0)
-	fmt.Sscanf(video.AV, "av%d", &aid)
-
-	return bd.getStreamInfoContext(ctx, video.BV, part.CID, part.Duration)
 }
 
 // GetAllPartsStreams fetches stream information for all parts of a video concurrently.

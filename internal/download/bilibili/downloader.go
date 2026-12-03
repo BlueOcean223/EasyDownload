@@ -41,15 +41,19 @@ func NewAPIHTTPClient() *http.Client {
 // 3. Select quality and download DASH streams (video + audio separately)
 // 4. Merge streams using FFmpeg
 type BilibiliDownloader struct {
-	sessData      string                 // SESSDATA cookie for authenticated requests (enables higher quality)
-	sessDataMu    sync.RWMutex           // Mutex for thread-safe sessData access
-	ffmpegPath    string                 // Path to FFmpeg executable (cached after first lookup)
-	ffmpegManager FFmpegManagerInterface // Optional FFmpeg manager for advanced merging
-	configManager ConfigManagerInterface // Optional read-only configuration view
-	rateLimiter   *QRCodeRateLimiter     // Rate limiter to prevent excessive QR code polling
-	httpDoer      fetch.HTTPDoer         // Injectable HTTP transport for API/auth requests
-	fileFetcher   fetch.Fetcher          // Compatibility seam; task execution passes Fetcher explicitly
-	storeSessData func(string) error     // Injectable credential write used by auth tests
+	sessData       string                 // SESSDATA cookie for authenticated requests (enables higher quality)
+	sessDataMu     sync.RWMutex           // Mutex for thread-safe sessData access
+	buvidMu        sync.Mutex             // Mutex protecting ephemeral anonymous buvid3/buvid4 state
+	buvidAttempted bool                   // Whether finger/spi has already been attempted in this session
+	buvidCookie    string                 // Cached anonymous buvid3/buvid4 cookie header fragment
+	buvidFetchCh   chan struct{}          // In-flight finger/spi coordination channel
+	ffmpegPath     string                 // Path to FFmpeg executable (cached after first lookup)
+	ffmpegManager  FFmpegManagerInterface // Optional FFmpeg manager for advanced merging
+	configManager  ConfigManagerInterface // Optional read-only configuration view
+	rateLimiter    *QRCodeRateLimiter     // Rate limiter to prevent excessive QR code polling
+	httpDoer       fetch.HTTPDoer         // Injectable HTTP transport for API/auth requests
+	fileFetcher    fetch.Fetcher          // Compatibility seam; task execution passes Fetcher explicitly
+	storeSessData  func(string) error     // Injectable credential write used by auth tests
 }
 
 // NewBilibiliDownloader creates a new BilibiliDownloader instance.
@@ -89,6 +93,38 @@ func (bd *BilibiliDownloader) do(req *http.Request) (*http.Response, error) {
 		doer = NewAPIHTTPClient()
 	}
 	return doer.Do(req)
+}
+
+func (bd *BilibiliDownloader) doNoRedirect(req *http.Request) (*http.Response, error) {
+	doer := bd.httpDoer
+	if doer == nil {
+		doer = NewAPIHTTPClient()
+	}
+	if client, ok := doer.(*http.Client); ok {
+		copied := *client
+		copied.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		return copied.Do(req)
+	}
+	return doer.Do(req)
+}
+
+func (bd *BilibiliDownloader) getBuvidCookie() string {
+	bd.buvidMu.Lock()
+	defer bd.buvidMu.Unlock()
+	return bd.buvidCookie
+}
+
+func (bd *BilibiliDownloader) setBuvidCookie(cookie string) {
+	cookie = strings.TrimSpace(cookie)
+	if cookie == "" {
+		return
+	}
+	bd.buvidMu.Lock()
+	bd.buvidCookie = cookie
+	bd.buvidAttempted = true
+	bd.buvidMu.Unlock()
 }
 
 // SetConfigManager sets the configuration manager for settings persistence.
@@ -523,7 +559,7 @@ func (bd *BilibiliDownloader) downloadResolvedStream(
 }
 
 func (bd *BilibiliDownloader) mergeWithFFmpegCommand(ctx context.Context, videoPath, audioPath, outputPath, decryptionKey string) error {
-	args := make([]string, 0, 10)
+	args := make([]string, 0, 16)
 	if decryptionKey != "" {
 		args = append(args, "-decryption_key", decryptionKey)
 	}
@@ -533,10 +569,14 @@ func (bd *BilibiliDownloader) mergeWithFFmpegCommand(ctx context.Context, videoP
 	}
 	args = append(args,
 		"-i", audioPath,
+		"-map", "0:v:0",
+		"-map", "1:a:0",
 		"-c", "copy",
-		"-y",
-		outputPath,
 	)
+	if strings.EqualFold(filepath.Ext(outputPath), ".mp4") {
+		args = append(args, "-movflags", "+faststart")
+	}
+	args = append(args, "-y", outputPath)
 
 	cmd := exec.CommandContext(ctx, bd.GetFFmpegPath(), args...)
 	return cmd.Run()

@@ -73,6 +73,8 @@ export namespace bilibili {
 	    badgeType?: number;
 	    sectionType?: number;
 	    cover?: string;
+	    fileId?: string;
+	    fileExt?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new BilibiliPart(source);
@@ -92,6 +94,8 @@ export namespace bilibili {
 	        this.badgeType = source["badgeType"];
 	        this.sectionType = source["sectionType"];
 	        this.cover = source["cover"];
+	        this.fileId = source["fileId"];
+	        this.fileExt = source["fileExt"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -169,6 +173,8 @@ export namespace bilibili {
 	    isBangumi: boolean;
 	    totalEps?: number;
 	    currentPartIndex: number;
+	    contentType?: string;
+	    orderId?: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new BilibiliVideo(source);
@@ -193,6 +199,8 @@ export namespace bilibili {
 	        this.isBangumi = source["isBangumi"];
 	        this.totalEps = source["totalEps"];
 	        this.currentPartIndex = source["currentPartIndex"];
+	        this.contentType = source["contentType"];
+	        this.orderId = source["orderId"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

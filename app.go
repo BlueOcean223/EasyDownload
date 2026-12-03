@@ -891,68 +891,27 @@ func (a *App) TakeLegacyDownloadNotice() *downloader.LegacyTaskStateNotice {
 // ==================== Bilibili Methods ====================
 
 // GetBilibiliVideoInfo fetches video info from Bilibili.
-// It supports ordinary BV/av videos and PGC/bangumi ep/ss/md URLs.
+// It supports b23.tv short links, ordinary BV/av/festival videos, bangumi
+// ep/ss/md URLs, space collections/series/medialists, cheese courses, and
+// gongfang orders.
 func (a *App) GetBilibiliVideoInfo(rawURL string) (*bilibili.BilibiliVideo, error) {
-	if bvid, err := a.bilibiliDownloader.ParseURL(rawURL); err == nil {
-		return a.bilibiliDownloader.GetVideoInfo(bvid)
-	}
-
-	kind, id, err := a.bilibiliDownloader.ParseBangumiURL(rawURL)
-	if err != nil {
-		return nil, err
-	}
-	return a.bilibiliDownloader.GetBangumiInfoByID(kind, id)
+	return a.bilibiliDownloader.GetInfoByInput(rawURL)
 }
 
 // GetBilibiliVideoInfoWithAllParts fetches video info with stream info for all ordinary-video parts.
-// For bangumi URLs it returns the full season episode list but only fetches streams for the current
-// episode to avoid issuing hundreds of playurl requests for long seasons.
+// For bangumi, playlists, cheese courses, and gongfang orders it returns the full item list while
+// keeping stream loading lazy to avoid issuing bulk playurl requests.
 func (a *App) GetBilibiliVideoInfoWithAllParts(rawURL string) (*bilibili.BilibiliVideo, error) {
-	if bvid, err := a.bilibiliDownloader.ParseURL(rawURL); err == nil {
-		video, err := a.bilibiliDownloader.GetVideoInfoWithParts(bvid)
-		if err != nil {
-			return nil, err
-		}
-
-		// Get stream info for all parts
-		if err := a.bilibiliDownloader.GetAllPartsStreams(video); err != nil {
-			logger.Debug("Failed to get all parts streams: %v", err)
-			// Continue anyway, streams will be empty for failed parts
-		}
-
-		// Also get streams for the first part to maintain backward compatibility
-		if len(video.Parts) > 0 {
-			streams, err := a.bilibiliDownloader.GetPartStreams(video, 0)
-			if err == nil {
-				video.Streams = streams
-			}
-		}
-
-		return video, nil
-	}
-
-	kind, id, err := a.bilibiliDownloader.ParseBangumiURL(rawURL)
-	if err != nil {
-		return nil, err
-	}
-	return a.bilibiliDownloader.GetBangumiInfoByID(kind, id)
+	return a.bilibiliDownloader.GetInfoWithAllPartsByInput(rawURL)
 }
 
 func (a *App) getBilibiliVideoInfoWithPartsForDownload(rawURL string) (*bilibili.BilibiliVideo, error) {
-	if bvid, err := a.bilibiliDownloader.ParseURL(rawURL); err == nil {
-		return a.bilibiliDownloader.GetVideoInfoWithParts(bvid)
-	}
-
-	kind, id, err := a.bilibiliDownloader.ParseBangumiURL(rawURL)
-	if err != nil {
-		return nil, err
-	}
-	return a.bilibiliDownloader.GetBangumiInfoByID(kind, id)
+	return a.bilibiliDownloader.GetInfoForDownloadByInput(rawURL)
 }
 
-// DownloadBilibiliVideo downloads a Bilibili video or the current bangumi episode.
+// DownloadBilibiliVideo downloads a Bilibili video, current episode/item, or full gongfang archive.
 func (a *App) DownloadBilibiliVideo(rawURL string, quality int) (string, error) {
-	video, err := a.GetBilibiliVideoInfo(rawURL)
+	video, err := a.getBilibiliVideoInfoWithPartsForDownload(rawURL)
 	if err != nil {
 		return "", err
 	}
@@ -961,7 +920,14 @@ func (a *App) DownloadBilibiliVideo(rawURL string, quality int) (string, error) 
 	title := video.Title
 	cover := video.Cover
 	idKey := video.BV
-	if video.IsBangumi {
+	suggestedExt := ".mp4"
+
+	switch video.EffectiveContentType() {
+	case bilibili.ContentTypeGongfang:
+		partIndex = -1
+		suggestedExt = ".zip"
+		idKey = "gongfang_" + video.OrderID
+	case bilibili.ContentTypeBangumi, bilibili.ContentTypeCheese, bilibili.ContentTypeCollection, bilibili.ContentTypeSeries, bilibili.ContentTypeMediaList:
 		partIndex = video.CurrentPartIndex
 		if partIndex < 0 || partIndex >= len(video.Parts) {
 			partIndex = 0
@@ -970,9 +936,17 @@ func (a *App) DownloadBilibiliVideo(rawURL string, quality int) (string, error) 
 		title = formatBilibiliTaskTitle(video, part)
 		cover = formatBilibiliTaskCover(video, part)
 		idKey = formatBilibiliTaskIDKey(video, part)
+	default:
+		if video.CurrentPartIndex > 0 && video.CurrentPartIndex < len(video.Parts) {
+			partIndex = video.CurrentPartIndex
+			part := video.Parts[partIndex]
+			title = formatBilibiliTaskTitle(video, part)
+			cover = formatBilibiliTaskCover(video, part)
+			idKey = formatBilibiliTaskIDKey(video, part)
+		}
 	}
 
-	// Create unique ID. Bangumi uses an explicit part marker so resume can recreate the same episode.
+	// Create unique ID. Multi-item content uses an explicit part marker so resume targets the same item.
 	id := fmt.Sprintf("bilibili_%s_%d", idKey, time.Now().UnixNano())
 	if partIndex >= 0 {
 		id = fmt.Sprintf("bilibili_%s_p%d_%d", idKey, video.Parts[partIndex].Page, time.Now().UnixNano())
@@ -985,7 +959,7 @@ func (a *App) DownloadBilibiliVideo(rawURL string, quality int) (string, error) 
 	_, err = a.createAndStartDownload(downloader.TaskCreationInput{
 		ID: id, PlatformID: downloadtask.PlatformBilibili,
 		Title: title, Cover: cover, DisplaySource: "bilibili",
-		SuggestedFilename: title, SuggestedExtension: ".mp4",
+		SuggestedFilename: title, SuggestedExtension: suggestedExt,
 		PlatformDataVersion: 1, PlatformData: platformData,
 	})
 	if err != nil {
@@ -995,7 +969,7 @@ func (a *App) DownloadBilibiliVideo(rawURL string, quality int) (string, error) 
 	return id, nil
 }
 
-// DownloadBilibiliPart downloads a specific part/episode of a Bilibili video.
+// DownloadBilibiliPart downloads a specific part/episode/file of a Bilibili item.
 func (a *App) DownloadBilibiliPart(rawURL string, partIndex int, quality int) (string, error) {
 	video, err := a.getBilibiliVideoInfoWithPartsForDownload(rawURL)
 	if err != nil {
@@ -1014,6 +988,10 @@ func (a *App) DownloadBilibiliPart(rawURL string, partIndex int, quality int) (s
 	// Create title with part info
 	title := formatBilibiliTaskTitle(video, part)
 	cover := formatBilibiliTaskCover(video, part)
+	suggestedExt := ".mp4"
+	if video.EffectiveContentType() == bilibili.ContentTypeGongfang {
+		suggestedExt = "." + bilibili.NormalizeGongfangExtension(part.FileExt)
+	}
 
 	platformData, err := bilibili.MarshalTaskData(video, quality, partIndex)
 	if err != nil {
@@ -1022,7 +1000,7 @@ func (a *App) DownloadBilibiliPart(rawURL string, partIndex int, quality int) (s
 	_, err = a.createAndStartDownload(downloader.TaskCreationInput{
 		ID: id, PlatformID: downloadtask.PlatformBilibili,
 		Title: title, Cover: cover, DisplaySource: "bilibili",
-		SuggestedFilename: title, SuggestedExtension: ".mp4",
+		SuggestedFilename: title, SuggestedExtension: suggestedExt,
 		PlatformDataVersion: 1, PlatformData: platformData,
 	})
 	if err != nil {
@@ -1036,7 +1014,8 @@ func formatBilibiliTaskTitle(video *bilibili.BilibiliVideo, part bilibili.Bilibi
 	if video == nil {
 		return part.PartName
 	}
-	if video.IsBangumi {
+	switch video.EffectiveContentType() {
+	case bilibili.ContentTypeBangumi, bilibili.ContentTypeCheese, bilibili.ContentTypeCollection, bilibili.ContentTypeSeries, bilibili.ContentTypeMediaList, bilibili.ContentTypeGongfang:
 		if video.Title == "" {
 			return part.PartName
 		}
@@ -1062,16 +1041,27 @@ func formatBilibiliTaskCover(video *bilibili.BilibiliVideo, part bilibili.Bilibi
 }
 
 func formatBilibiliTaskIDKey(video *bilibili.BilibiliVideo, part bilibili.BilibiliPart) string {
-	if video != nil && video.IsBangumi {
-		if part.EpID > 0 {
-			return fmt.Sprintf("ep%d", part.EpID)
+	if video != nil {
+		switch video.EffectiveContentType() {
+		case bilibili.ContentTypeGongfang:
+			if video.OrderID != "" {
+				return "gongfang_" + video.OrderID
+			}
+		case bilibili.ContentTypeBangumi, bilibili.ContentTypeCheese:
+			if part.EpID > 0 {
+				return fmt.Sprintf("ep%d", part.EpID)
+			}
+			if part.BV != "" {
+				return part.BV
+			}
+		case bilibili.ContentTypeCollection, bilibili.ContentTypeSeries, bilibili.ContentTypeMediaList:
+			if part.BV != "" {
+				return part.BV
+			}
 		}
-		if part.BV != "" {
-			return part.BV
+		if video.BV != "" {
+			return video.BV
 		}
-	}
-	if video != nil && video.BV != "" {
-		return video.BV
 	}
 	if part.BV != "" {
 		return part.BV

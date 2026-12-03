@@ -16,7 +16,7 @@ import {
   LogInOutline,
   PersonCircleOutline
 } from '@vicons/ionicons5'
-import type { BilibiliVideo, BilibiliStream, BilibiliUserInfo } from '@/types'
+import type { BilibiliContentType, BilibiliVideo, BilibiliStream, BilibiliUserInfo } from '@/types'
 import { GetBilibiliVideoInfo, GetBilibiliVideoInfoWithAllParts, DownloadBilibiliVideo, DownloadBilibiliPart, GetBilibiliUserInfo, HasBilibiliSessData } from '../../wailsjs/go/main/App'
 import PartSelector from '@/components/PartSelector.vue'
 import ProxiedImage from '@/components/ProxiedImage.vue'
@@ -95,7 +95,31 @@ const hasMultipleParts = computed(() => {
   return videoInfo.value && videoInfo.value.parts && videoInfo.value.parts.length > 1
 })
 
-const isBangumi = computed(() => !!videoInfo.value?.isBangumi)
+const contentType = computed<BilibiliContentType>(() => {
+  const raw = videoInfo.value?.contentType
+  if (
+    raw === 'bangumi' ||
+    raw === 'collection' ||
+    raw === 'series' ||
+    raw === 'medialist' ||
+    raw === 'cheese' ||
+    raw === 'gongfang' ||
+    raw === 'video'
+  ) {
+    return raw
+  }
+  return videoInfo.value?.isBangumi ? 'bangumi' : 'video'
+})
+
+const isBangumi = computed(() => contentType.value === 'bangumi')
+const isCheese = computed(() => contentType.value === 'cheese')
+const isGongfang = computed(() => contentType.value === 'gongfang')
+const isPlaylist = computed(() =>
+  contentType.value === 'collection' ||
+  contentType.value === 'series' ||
+  contentType.value === 'medialist'
+)
+const isLazyMultiItem = computed(() => contentType.value !== 'video')
 
 const currentPart = computed(() => {
   if (!videoInfo.value || !videoInfo.value.parts || videoInfo.value.parts.length === 0) return null
@@ -117,9 +141,70 @@ function seasonTypeName(type?: number) {
   return type ? (map[type] || '番剧') : '番剧'
 }
 
+const contentTypeLabel = computed(() => {
+  switch (contentType.value) {
+    case 'bangumi':
+      return seasonTypeName(videoInfo.value?.seasonType)
+    case 'collection':
+      return '合集'
+    case 'series':
+      return '系列'
+    case 'medialist':
+      return '播单'
+    case 'cheese':
+      return '课堂'
+    case 'gongfang':
+      return '工坊'
+    default:
+      return ''
+  }
+})
+
+const primaryDownloadLabel = computed(() => {
+  if (isGongfang.value) return '打包下载全部 (ZIP)'
+  if (isBangumi.value) return '下载当前集'
+  if (isCheese.value) return '下载当前课时'
+  if (isPlaylist.value) return '下载首个视频'
+  if (loadingParts.value) return '加载分P信息...'
+  return hasMultipleParts.value ? '选择分P下载' : '下载视频'
+})
+
+const expandAllLabel = computed(() => {
+  if (isGongfang.value) return `选择文件下载 (${totalEpisodes.value})`
+  if (isBangumi.value) return `展开全部 ${totalEpisodes.value} 集`
+  if (isCheese.value) return `展开全部 ${totalEpisodes.value} 课`
+  return `展开全部 ${totalEpisodes.value} 个视频`
+})
+
+const multiItemCountTag = computed(() => {
+  if (isGongfang.value) return `共 ${totalEpisodes.value} 个文件`
+  if (isBangumi.value) return `共 ${totalEpisodes.value} 集`
+  if (isCheese.value) return `共 ${totalEpisodes.value} 课`
+  if (isPlaylist.value) return `共 ${totalEpisodes.value} 个视频`
+  return `共 ${videoInfo.value?.parts?.length || 0} P`
+})
+
+const multiItemHint = computed(() => {
+  if (isGongfang.value) return '支持整单打包为 ZIP，也可展开选择单个文件下载'
+  if (isBangumi.value) return '默认下载当前集，也可展开整季多选'
+  if (isCheese.value) return '默认下载当前课时，也可展开课程列表多选'
+  if (isPlaylist.value) return '默认下载首个视频，也可展开列表多选批量下载'
+  return '点击下载按钮选择要下载的分P'
+})
+
+const noStreamsHint = computed(() => {
+  if (isCheese.value) {
+    return '当前课时可能需要登录、购买课程，或暂不可播放；也可以展开课程列表选择其他试看/已购课时。'
+  }
+  if (isPlaylist.value) {
+    return '当前视频暂无可用清晰度，可能需要登录或受限；也可以展开列表选择其他视频。'
+  }
+  return '当前集可能需要登录、开通大会员，或暂不可播放；也可以展开整季选择其他可播放剧集。'
+})
+
 function badgeTagType(badge?: string): 'default' | 'info' | 'success' | 'warning' {
-  if (badge === '会员') return 'warning'
-  if (badge === '限免') return 'success'
+  if (badge === '会员' || badge === '付费') return 'warning'
+  if (badge === '限免' || badge === '试看') return 'success'
   if (badge === '预告') return 'info'
   return 'default'
 }
@@ -153,13 +238,16 @@ async function fetchVideoInfo() {
       value: s.quality
     }))
 
-    // Select highest quality by default. If a bangumi current episode has no
-    // stream list (for example a VIP episode without permission), keep an
-    // automatic quality option so users can still expand the season and queue
-    // other playable episodes; the backend will re-fetch fresh streams per episode.
-    if (streams.length > 0) {
+    // Gongfang orders download direct files (no video quality selection).
+    // For bangumi, cheese, and playlists with no preview streams (e.g. VIP/paid),
+    // keep an automatic quality option so users can still expand and queue items.
+    const kind = info.contentType || (info.isBangumi ? 'bangumi' : 'video')
+    if (kind === 'gongfang') {
+      qualityOptions.value = []
+      selectedQuality.value = undefined
+    } else if (streams.length > 0) {
       selectedQuality.value = streams[0].quality
-    } else if (info.isBangumi) {
+    } else if (kind !== 'video') {
       qualityOptions.value = [{ label: '自动/最高可用', value: 127 }]
       selectedQuality.value = 127
     } else {
@@ -182,9 +270,9 @@ const loadingParts = ref(false)
 async function openPartSelector() {
   if (!videoInfo.value) return
 
-  // Ordinary multi-P videos fetch all part streams for size estimates. Bangumi seasons can
-  // contain hundreds of episodes, so keep stream loading lazy and fetch only at download time.
-  if (!isBangumi.value) {
+  // Ordinary multi-P videos fetch all part streams for size estimates. Bangumi,
+  // playlists, cheese courses, and gongfang orders keep loading lazy.
+  if (!isLazyMultiItem.value) {
     const hasPartStreams = videoInfo.value.parts.some(p => p.streams && p.streams.length > 0)
     if (!hasPartStreams) {
       loadingParts.value = true
@@ -205,21 +293,21 @@ async function openPartSelector() {
 
 async function downloadVideo() {
   if (!videoInfo.value) return
-  if (selectedQuality.value === undefined) {
+  if (!isGongfang.value && selectedQuality.value === undefined) {
     message.warning('当前内容没有可用清晰度，可能需要登录或大会员权限')
     return
   }
 
   // Ordinary multi-P videos keep the existing selector-first behavior.
-  if (hasMultipleParts.value && !isBangumi.value) {
+  if (hasMultipleParts.value && !isLazyMultiItem.value) {
     await openPartSelector()
     return
   }
 
-  // Single ordinary video or current bangumi episode - download directly.
+  // Single video, current episode/item, or full gongfang archive - download directly.
   downloading.value = true
   try {
-    await DownloadBilibiliVideo(url.value, selectedQuality.value)
+    await DownloadBilibiliVideo(url.value, isGongfang.value ? 0 : (selectedQuality.value as number))
     message.success('已添加到下载队列')
   } catch (e: any) {
     message.error(e.message || '下载失败')
@@ -229,15 +317,26 @@ async function downloadVideo() {
 }
 
 async function downloadSelectedParts(partIndices: number[]) {
-  if (!videoInfo.value || selectedQuality.value === undefined) return
+  if (!videoInfo.value) return
+  if (!isGongfang.value && selectedQuality.value === undefined) return
 
   downloading.value = true
   try {
+    const quality = isGongfang.value ? 0 : (selectedQuality.value as number)
     // Download each selected part
     for (const partIndex of partIndices) {
-      await DownloadBilibiliPart(url.value, partIndex, selectedQuality.value)
+      await DownloadBilibiliPart(url.value, partIndex, quality)
     }
-    message.success(`已添加 ${partIndices.length} 个${isBangumi.value ? '剧集' : '分P'}到下载队列`)
+    const unit = isGongfang.value
+      ? '个文件'
+      : isBangumi.value
+        ? '个剧集'
+        : isCheese.value
+          ? '节课时'
+          : isPlaylist.value
+            ? '个视频'
+            : '个分P'
+    message.success(`已添加 ${partIndices.length} ${unit}到下载队列`)
   } catch (e: any) {
     message.error(e.message || '下载失败')
   } finally {
@@ -312,7 +411,7 @@ function handleKeydown(e: KeyboardEvent) {
       <div class="flex gap-3">
         <NInput 
           v-model:value="url"
-          placeholder="请输入B站视频链接 (支持 BV号、av号、番剧 ep/ss/md 链接)"
+          placeholder="请输入B站链接 (支持 BV/av、b23短链、番剧、合集/系列/播单、课堂、工坊)"
           clearable
           size="large"
           class="flex-1"
@@ -359,7 +458,7 @@ function handleKeydown(e: KeyboardEvent) {
           </template>
           <template #extra>
             <p class="text-text-secondary text-sm mt-2">
-              支持普通视频和番剧/影视链接（ep、ss、md）
+              支持普通视频（含 b23 短链、活动页）、番剧/影视、合集/系列/播单、课堂与工坊订单
             </p>
           </template>
         </NEmpty>
@@ -391,7 +490,7 @@ function handleKeydown(e: KeyboardEvent) {
             <!-- Info -->
             <div class="flex-1 flex flex-col">
               <h3 class="text-lg font-semibold mb-2">{{ videoInfo.title }}</h3>
-              <div v-if="isBangumi && currentPart" class="text-sm text-text-secondary mb-3">
+              <div v-if="isLazyMultiItem && !isGongfang && currentPart" class="text-sm text-text-secondary mb-3">
                 当前：{{ currentPart.partName }}
               </div>
               
@@ -400,15 +499,16 @@ function handleKeydown(e: KeyboardEvent) {
                   <PersonOutline class="w-4 h-4" />
                   {{ videoInfo.author }}
                 </span>
-                <span class="flex items-center gap-1">
+                <span v-if="videoInfo.duration > 0" class="flex items-center gap-1">
                   <TimeOutline class="w-4 h-4" />
                   {{ formatDuration(videoInfo.duration) }}
                 </span>
-                <NTag v-if="isBangumi" size="small" type="primary">
-                  {{ seasonTypeName(videoInfo.seasonType) }}
+                <NTag v-if="contentTypeLabel" size="small" type="primary">
+                  {{ contentTypeLabel }}
                 </NTag>
                 <NTag v-if="videoInfo.bv" size="small" type="info">{{ videoInfo.bv }}</NTag>
-                <NTag v-if="isBangumi && currentPart?.badge" size="small" :type="badgeTagType(currentPart.badge)">
+                <NTag v-else-if="videoInfo.orderId" size="small" type="info">订单 {{ videoInfo.orderId }}</NTag>
+                <NTag v-if="isLazyMultiItem && !isGongfang && currentPart?.badge" size="small" :type="badgeTagType(currentPart.badge)">
                   {{ currentPart.badge }}
                 </NTag>
               </div>
@@ -418,16 +518,16 @@ function handleKeydown(e: KeyboardEvent) {
               </p>
 
               <NAlert
-                v-if="(videoInfo.streams || []).length === 0"
+                v-if="!isGongfang && (videoInfo.streams || []).length === 0"
                 type="warning"
                 class="mb-4"
                 title="暂无可用清晰度"
               >
-                当前集可能需要登录、开通大会员，或暂不可播放；也可以展开整季选择其他可播放剧集。
+                {{ noStreamsHint }}
               </NAlert>
               
               <div class="mt-auto flex items-center gap-4 flex-wrap">
-                <div class="flex items-center gap-2">
+                <div v-if="!isGongfang" class="flex items-center gap-2">
                   <span class="text-sm text-text-secondary">画质:</span>
                   <NSelect 
                     v-model:value="selectedQuality"
@@ -443,34 +543,34 @@ function handleKeydown(e: KeyboardEvent) {
                 <NButton 
                   type="primary"
                   :loading="downloading || loadingParts"
-                  :disabled="!selectedQuality"
+                  :disabled="!isGongfang && !selectedQuality"
                   @click="downloadVideo"
                 >
                   <template #icon>
                     <CloudDownloadOutline class="w-4 h-4" />
                   </template>
-                  {{ isBangumi ? '下载当前集' : (loadingParts ? '加载分P信息...' : (hasMultipleParts ? '选择分P下载' : '下载视频')) }}
+                  {{ primaryDownloadLabel }}
                 </NButton>
 
                 <NButton
-                  v-if="isBangumi && hasMultipleParts"
+                  v-if="(isGongfang && (videoInfo.parts?.length || 0) > 0) || (isLazyMultiItem && hasMultipleParts)"
                   :loading="loadingParts"
                   @click="openPartSelector"
                 >
-                  展开全部 {{ totalEpisodes }} 集
+                  {{ expandAllLabel }}
                 </NButton>
               </div>
               
-              <!-- Multi-part / bangumi indicator -->
-              <div v-if="hasMultipleParts" class="mt-3 flex items-center gap-2 flex-wrap">
+              <!-- Multi-part / extended content indicator -->
+              <div v-if="hasMultipleParts || isGongfang" class="mt-3 flex items-center gap-2 flex-wrap">
                 <NTag type="info" size="small">
                   <template #icon>
                     <ListOutline class="w-3 h-3" />
                   </template>
-                  {{ isBangumi ? `共 ${totalEpisodes} 集` : `共 ${videoInfo.parts.length} P` }}
+                  {{ multiItemCountTag }}
                 </NTag>
                 <span class="text-xs text-text-secondary">
-                  {{ isBangumi ? '默认下载当前集，也可展开整季多选' : '点击下载按钮选择要下载的分P' }}
+                  {{ multiItemHint }}
                 </span>
               </div>
             </div>
@@ -487,6 +587,7 @@ function handleKeydown(e: KeyboardEvent) {
       :video-title="videoInfo.title"
       :streams="videoInfo.streams || []"
       :is-bangumi="videoInfo.isBangumi"
+      :content-type="contentType"
       :current-part-index="videoInfo.currentPartIndex"
       v-model:selected-quality="selectedQuality"
       @select="downloadSelectedParts"

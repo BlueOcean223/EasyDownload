@@ -3,13 +3,17 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"EasyDownload/internal/api"
 	"EasyDownload/internal/detection"
 	"EasyDownload/internal/download"
+	"EasyDownload/internal/download/bilibili"
 	"EasyDownload/internal/download/fetch"
 	downloadtask "EasyDownload/internal/download/task"
 	"EasyDownload/internal/download/wechat"
@@ -98,4 +102,249 @@ func TestStartDetectedDownloadReturnsStructuredExpiredCandidateError(t *testing.
 	require.True(t, ok)
 	require.Equal(t, "detection.candidate_expired", taskError.Code)
 	require.Equal(t, "请重新检测后再下载", taskError.UserAction)
+}
+
+type appRoundTripFunc func(req *http.Request) (*http.Response, error)
+
+func (f appRoundTripFunc) Do(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestGetBilibiliVideoInfoWithAllPartsExpandsB23AndDeduplicatesPart0(t *testing.T) {
+	var playURLCalls atomic.Int32
+	bd := bilibili.NewBilibiliDownloader(appRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.URL.Host == "b23.tv":
+			h := make(http.Header)
+			h.Set("Location", "https://www.bilibili.com/video/BV1multi12345")
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     h,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		case req.URL.Path == "/x/web-interface/view":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"code": 0,
+					"data": {
+						"bvid": "BV1multi12345",
+						"aid": 42,
+						"title": "Multi Part",
+						"duration": 120,
+						"pages": [
+							{"cid": 101, "page": 1, "part": "P1", "duration": 60},
+							{"cid": 102, "page": 2, "part": "P2", "duration": 60}
+						]
+					}
+				}`)),
+				Request: req,
+			}, nil
+		case req.URL.Path == "/x/player/playurl":
+			playURLCalls.Add(1)
+			cid := req.URL.Query().Get("cid")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"code": 0,
+					"data": {
+						"accept_quality": [80],
+						"accept_description": ["1080P"],
+						"dash": {
+							"video": [{"id": 80, "baseUrl": "https://video.example.com/` + cid + `.m4s", "bandwidth": 1000000, "codecid": 7}],
+							"audio": [{"id": 30280, "baseUrl": "https://audio.example.com/` + cid + `.m4s", "bandwidth": 128000}]
+						}
+					}
+				}`)),
+				Request: req,
+			}, nil
+		default:
+			t.Fatalf("unexpected request: %s", req.URL.String())
+			return nil, nil
+		}
+	}))
+
+	app := &App{bilibiliDownloader: bd}
+	video, err := app.GetBilibiliVideoInfoWithAllParts("【分享】https://b23.tv/abc123")
+	require.NoError(t, err)
+	require.Equal(t, "BV1multi12345", video.BV)
+	require.Len(t, video.Parts, 2)
+	require.Len(t, video.Streams, 1)
+	require.Equal(t, "https://video.example.com/101.m4s", video.Streams[0].VideoURL)
+	require.Equal(t, int32(2), playURLCalls.Load(), "part 0 streams should be reused without a duplicate playurl request")
+}
+
+func TestGetBilibiliVideoInfoWithAllPartsFollowsRedirectURLBangumi(t *testing.T) {
+	bd := bilibili.NewBilibiliDownloader(appRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/x/web-interface/view":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"code": 0,
+					"data": {
+						"bvid": "BV1bangumi123",
+						"aid": 99,
+						"title": "Redirected Bangumi",
+						"redirect_url": "https://www.bilibili.com/bangumi/play/ep500"
+					}
+				}`)),
+				Request: req,
+			}, nil
+		case "/pgc/view/web/season":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"code": 0,
+					"result": {
+						"season_id": 7,
+						"season_title": "番剧标题",
+						"episodes": [
+							{"aid": 99, "bvid": "BV1bangumi123", "cid": 777, "ep_id": 500, "title": "1", "duration": 60000, "status": 2}
+						]
+					}
+				}`)),
+				Request: req,
+			}, nil
+		case "/pgc/player/web/playurl":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"code": 0,
+					"result": {
+						"accept_quality": [80],
+						"accept_description": ["1080P"],
+						"dash": {
+							"video": [{"id": 80, "baseUrl": "https://video.example.com/ep500.m4s", "bandwidth": 2000000, "codecid": 12}],
+							"audio": [{"id": 30280, "baseUrl": "https://audio.example.com/ep500.m4s", "bandwidth": 128000}]
+						}
+					}
+				}`)),
+				Request: req,
+			}, nil
+		default:
+			t.Fatalf("unexpected request: %s", req.URL.String())
+			return nil, nil
+		}
+	}))
+
+	app := &App{bilibiliDownloader: bd}
+	video, err := app.GetBilibiliVideoInfoWithAllParts("https://www.bilibili.com/video/BV1bangumi123")
+	require.NoError(t, err)
+	require.True(t, video.IsBangumi)
+	require.Equal(t, int64(500), video.EpID)
+	require.Len(t, video.Streams, 1)
+	require.Equal(t, "https://video.example.com/ep500.m4s", video.Streams[0].VideoURL)
+}
+
+func TestGetBilibiliVideoInfoWithAllPartsKeepsCollectionLazy(t *testing.T) {
+	var playURLCalls atomic.Int32
+	bd := bilibili.NewBilibiliDownloader(appRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/x/polymer/web-space/seasons_archives_list":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"code": 0,
+					"data": {
+						"meta": {"name": "懒加载合集", "total": 2},
+						"archives": [{"bvid": "BV1lazy000001"}, {"bvid": "BV1lazy000002"}]
+					}
+				}`)),
+				Request: req,
+			}, nil
+		case "/x/web-interface/view":
+			bvid := req.URL.Query().Get("bvid")
+			cid := "101"
+			if bvid == "BV1lazy000002" {
+				cid = "202"
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"bvid":"` + bvid + `","aid":1,"title":"` + bvid + `","cid":` + cid + `,"duration":30,"owner":{"name":"UP"}}}`)),
+				Request:    req,
+			}, nil
+		case "/x/player/playurl":
+			playURLCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"accept_quality":[80],"accept_description":["1080P"],"dash":{"video":[{"id":80,"baseUrl":"https://v.example/1.m4s","bandwidth":1000,"codecid":7}],"audio":[{"id":30280,"baseUrl":"https://a.example/1.m4s","bandwidth":100}]}}}`)),
+				Request:    req,
+			}, nil
+		default:
+			t.Fatalf("unexpected request: %s", req.URL.String())
+			return nil, nil
+		}
+	}))
+
+	app := &App{bilibiliDownloader: bd}
+	video, err := app.GetBilibiliVideoInfoWithAllParts("https://space.bilibili.com/10/lists/20")
+	require.NoError(t, err)
+	require.Equal(t, bilibili.ContentTypeCollection, video.EffectiveContentType())
+	require.Len(t, video.Parts, 2)
+	require.Equal(t, int32(1), playURLCalls.Load(), "collection should only fetch preview streams for the first item")
+}
+
+func TestDownloadBilibiliGongfangUsesZipAndPartExtension(t *testing.T) {
+	bd := bilibili.NewBilibiliDownloader(appRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/mall-c/order/detail":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"itemsName":"工坊素材包"}`)),
+				Request:    req,
+			}, nil
+		case "/mall-c/ship/orderdetails/query":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"code": 0,
+					"data": {
+						"shipOrderDetails": [
+							{"shipOrderDetailsId": "11", "fileContentType": "png", "fileName": "cover.png"},
+							{"shipOrderDetailsId": "22", "fileContentType": "mp3", "fileName": "voice.mp3"}
+						]
+					}
+				}`)),
+				Request: req,
+			}, nil
+		default:
+			// Block querydownloadurl during task creation test if adapter starts immediately.
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+	}))
+
+	manager := downloader.NewDownloadManager(t.TempDir(), 1)
+	require.NoError(t, manager.RegisterPlatformAdapter(bilibili.NewAdapter(bd)))
+	manager.SetExecutionCapabilities(blockingAppFetcher{}, nil, nil)
+	manager.SetStatePath(t.TempDir() + "/downloads.json")
+	app := &App{bilibiliDownloader: bd, downloadManager: manager}
+
+	zipTaskID, err := app.DownloadBilibiliVideo("https://gf.bilibili.com/order/hyg-download/777", 0)
+	require.NoError(t, err)
+	zipTask, err := manager.GetTask(zipTaskID)
+	require.NoError(t, err)
+	require.True(t, strings.HasSuffix(zipTask.OutputPolicy.PlannedFinalPath, ".zip"))
+
+	mp3TaskID, err := app.DownloadBilibiliPart("https://gf.bilibili.com/order/hyg-download/777", 1, 0)
+	require.NoError(t, err)
+	mp3Task, err := manager.GetTask(mp3TaskID)
+	require.NoError(t, err)
+	require.True(t, strings.HasSuffix(mp3Task.OutputPolicy.PlannedFinalPath, ".mp3"))
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.True(t, manager.Shutdown(shutdownCtx).Completed)
 }

@@ -1,14 +1,16 @@
 // Package bilibili provides video downloading functionality for Bilibili.
 //
 // This package implements the Bilibili video parser and downloader, which supports:
-//   - Parsing Bilibili video URLs (BV/AV format) and PGC/bangumi URLs (ep/ss/md)
-//   - Fetching video metadata including multi-part (分P) information and bangumi episode lists
+//   - Expanding b23.tv short links (including inside share text) and parsing BV/AV (case-insensitive), festival (?bvid=), ?p=N page hints, PGC/bangumi (ep/ss/md), space collections/series/medialists (including m.bilibili.com/space normalization), Cheese/PUGV courses (ep/ss/paid), and Gongfang orders
+//   - Fetching video metadata including multi-part (分P) information, view.redirect_url bangumi redirection, bangumi episode lists, multi-BV playlists, cheese course sections/episodes, and gongfang order file manifests
 //   - QR code login authentication for accessing higher quality streams
-//   - Selecting DASH video streams by codec priority and bandwidth
-//   - Downloading DASH format videos with separate video/audio streams
-//   - Byte-equivalent backup CDN mirrors with validator-aware resume
+//   - Lazy ephemeral buvid3/buvid4 retrieval (/x/frontend/finger/spi) with single-retry recovery on HTTP 412 / business -412 / -352
+//   - Selecting DASH video streams by codec priority and bandwidth, with Dolby/FLAC audio fallback
+//   - Prioritizing Bilibili CDN mirrors (upos- > bilivideo/acgvideo > standard > mcdn/szbdyd/non-standard port) with validator-aware resume
+//   - Downloading DASH format videos with separate video/audio streams (ordinary, bangumi, playlist, and cheese)
+//   - Downloading Gongfang digital assets via fresh signed URLs (single-file or ZIP archive without requiring FFmpeg)
 //   - Resumable downloads with progress tracking
-//   - Context-aware FFmpeg integration for merging video and audio streams
+//   - Context-aware FFmpeg integration (-map 0:v:0 -map 1:a:0 -c copy and +faststart for .mp4) for merging video and audio streams
 //
 // Bilibili API Overview:
 // The downloader interacts with several Bilibili APIs:
@@ -16,6 +18,9 @@
 //   - Play URL API: /x/player/playurl - fetches stream URLs with quality options
 //   - Bangumi season API: /pgc/view/web/season - fetches PGC season/episode metadata
 //   - Bangumi play URL API: /pgc/player/web/playurl - fetches PGC DASH streams
+//   - Collection / Series / MediaList APIs: /x/polymer/web-space/seasons_archives_list, /x/series/series, /x/series/archives, /x/v2/medialist/resource/list
+//   - Cheese (PUGV) APIs: /pugv/view/web/season, /pugv/view/web/season/v2, /pugv/pay/web/my/paid, /pugv/player/web/playurl
+//   - Gongfang APIs: mall.bilibili.com/mall-c/order/detail, /mall-c/ship/orderdetails/query, /mall-c/ship/orderdetails/querydownloadurl
 //   - QR Login API: /x/passport-login/web/qrcode/* - handles QR code authentication
 //   - User info API: /x/web-interface/nav - fetches logged-in user information
 //
@@ -37,8 +42,11 @@
 // RunTask publishes verified temporary output only through manager-owned PublishFinal.
 //
 // Authentication:
-// Higher quality streams (1080P+, 4K, etc.) require user authentication via SESSDATA cookie.
-// QR login stores SESSDATA internally but omits it from the public status DTO.
+// Unauthenticated ordinary video playurl requests append try_look=1 so 1080P
+// streams can be fetched when available; authenticated requests omit try_look.
+// Higher quality streams (1080P+, 1080P60, 4K, etc.) require user authentication
+// via SESSDATA cookie. QR login stores SESSDATA internally but omits it from the
+// public status DTO.
 //
 // See docs/bilibili-link-download-principle.md for the full parsing and download flow.
 package bilibili

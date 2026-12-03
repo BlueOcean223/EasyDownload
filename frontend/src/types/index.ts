@@ -191,7 +191,16 @@ export interface BilibiliUserInfo {
   vipStatus: number // 0=无效/过期, 1=有效
 }
 
-// Bilibili video part (分P)
+// Bilibili video part (分P / 剧集 / 合集项 / 课时 / 工坊文件)
+export type BilibiliContentType =
+  | 'video'
+  | 'bangumi'
+  | 'collection'
+  | 'series'
+  | 'medialist'
+  | 'cheese'
+  | 'gongfang'
+
 export interface BilibiliPart {
   cid: number
   page: number
@@ -205,6 +214,8 @@ export interface BilibiliPart {
   badgeType?: number
   sectionType?: number
   cover?: string
+  fileId?: string
+  fileExt?: string
 }
 
 // Bilibili video info
@@ -226,6 +237,8 @@ export interface BilibiliVideo {
   isBangumi?: boolean
   totalEps?: number
   currentPartIndex?: number
+  contentType?: BilibiliContentType | string
+  orderId?: string
 }
 
 // Runtime metadata. User settings are intentionally not duplicated here.

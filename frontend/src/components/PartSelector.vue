@@ -5,7 +5,7 @@ import {
   NCheckbox, NTag, NEmpty, NScrollbar, NSelect, NSpin
 } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
-import type { BilibiliPart, BilibiliStream } from '@/types'
+import type { BilibiliContentType, BilibiliPart, BilibiliStream } from '@/types'
 import { TimeOutline, ListOutline, CloudDownloadOutline } from '@vicons/ionicons5'
 
 const props = defineProps<{
@@ -15,8 +15,28 @@ const props = defineProps<{
   streams?: BilibiliStream[]  // Available quality options from first/current part
   selectedQuality?: number    // Currently selected quality
   isBangumi?: boolean
+  contentType?: BilibiliContentType | string
   currentPartIndex?: number
 }>()
+
+const effectiveContentType = computed<BilibiliContentType>(() => {
+  const raw = props.contentType
+  if (
+    raw === 'bangumi' ||
+    raw === 'collection' ||
+    raw === 'series' ||
+    raw === 'medialist' ||
+    raw === 'cheese' ||
+    raw === 'gongfang' ||
+    raw === 'video'
+  ) {
+    return raw
+  }
+  return props.isBangumi ? 'bangumi' : 'video'
+})
+
+const isGongfang = computed(() => effectiveContentType.value === 'gongfang')
+const isExtended = computed(() => effectiveContentType.value !== 'video')
 
 const emit = defineEmits<{
   (e: 'update:show', value: boolean): void
@@ -33,12 +53,14 @@ const localSelectedQuality = ref<number | null>(null)
 watch(() => props.show, (newVal) => {
   if (newVal) {
     const currentIndex = props.currentPartIndex ?? 0
-    selectedParts.value = props.isBangumi && currentIndex >= 0 && currentIndex < props.parts.length
+    selectedParts.value = isExtended.value && !isGongfang.value && currentIndex >= 0 && currentIndex < props.parts.length
       ? [currentIndex]
       : []
     selectAll.value = false
     // Initialize local quality from prop
-    if (props.selectedQuality !== undefined) {
+    if (isGongfang.value) {
+      localSelectedQuality.value = null
+    } else if (props.selectedQuality !== undefined) {
       localSelectedQuality.value = props.selectedQuality
     } else if (props.streams && props.streams.length > 0) {
       localSelectedQuality.value = props.streams[0].quality
@@ -71,8 +93,11 @@ watch(selectedParts, (newVal) => {
 
 // Quality options for selector
 const qualityOptions = computed(() => {
+  if (isGongfang.value) {
+    return []
+  }
   if (!props.streams || props.streams.length === 0) {
-    if (props.isBangumi && props.selectedQuality !== undefined) {
+    if (isExtended.value && props.selectedQuality !== undefined) {
       return [{ label: '自动/最高可用', value: props.selectedQuality }]
     }
     return []
@@ -84,10 +109,71 @@ const qualityOptions = computed(() => {
 })
 
 const hasSelection = computed(() => selectedParts.value.length > 0)
-const canConfirm = computed(() => hasSelection.value && localSelectedQuality.value !== null)
-const unitLabel = computed(() => props.isBangumi ? '集' : 'P')
-const selectorTitle = computed(() => props.isBangumi ? '选择集数' : '选择分P')
-const allCountLabel = computed(() => props.isBangumi ? `共 ${props.parts.length} 集` : `共 ${props.parts.length} P`)
+const canConfirm = computed(() => hasSelection.value && (isGongfang.value || localSelectedQuality.value !== null))
+const unitLabel = computed(() => {
+  switch (effectiveContentType.value) {
+    case 'bangumi':
+      return '集'
+    case 'cheese':
+      return '课'
+    case 'collection':
+    case 'series':
+    case 'medialist':
+      return '视频'
+    case 'gongfang':
+      return '文件'
+    default:
+      return 'P'
+  }
+})
+const selectorTitle = computed(() => {
+  switch (effectiveContentType.value) {
+    case 'bangumi':
+      return '选择集数'
+    case 'cheese':
+      return '选择课时'
+    case 'collection':
+    case 'series':
+    case 'medialist':
+      return '选择视频'
+    case 'gongfang':
+      return '选择文件'
+    default:
+      return '选择分P'
+  }
+})
+const allCountLabel = computed(() => {
+  switch (effectiveContentType.value) {
+    case 'bangumi':
+      return `共 ${props.parts.length} 集`
+    case 'cheese':
+      return `共 ${props.parts.length} 课`
+    case 'collection':
+    case 'series':
+    case 'medialist':
+      return `共 ${props.parts.length} 个视频`
+    case 'gongfang':
+      return `共 ${props.parts.length} 个文件`
+    default:
+      return `共 ${props.parts.length} P`
+  }
+})
+const emptyDescription = computed(() => {
+  switch (effectiveContentType.value) {
+    case 'bangumi':
+      return '没有可用的剧集'
+    case 'cheese':
+      return '没有可用的课时'
+    case 'collection':
+    case 'series':
+    case 'medialist':
+      return '没有可用的视频'
+    case 'gongfang':
+      return '没有可用的文件'
+    default:
+      return '没有可用的分P'
+  }
+})
 
 const totalDuration = computed(() => {
   return selectedParts.value.reduce((sum, index) => {
@@ -162,8 +248,8 @@ function isSelected(index: number) {
 }
 
 function badgeTagType(badge?: string): 'default' | 'info' | 'success' | 'warning' {
-  if (badge === '会员') return 'warning'
-  if (badge === '限免') return 'success'
+  if (badge === '会员' || badge === '付费') return 'warning'
+  if (badge === '限免' || badge === '试看') return 'success'
   if (badge === '预告') return 'info'
   return 'default'
 }
@@ -185,13 +271,13 @@ const columns = computed<DataTableColumns<BilibiliPart & { index: number }>>(() 
       disabled: () => false,
     },
     {
-      title: unitLabel.value,
+      title: isExtended.value ? '#' : unitLabel.value,
       key: 'page',
-      width: props.isBangumi ? 60 : 50,
-      render: (row) => props.isBangumi ? `${row.page}` : `P${row.page}`
+      width: isExtended.value ? 60 : 50,
+      render: (row) => isExtended.value ? `${row.page}` : `P${row.page}`
     },
     {
-      title: '标题',
+      title: isGongfang.value ? '文件名' : '标题',
       key: 'partName',
       ellipsis: {
         tooltip: true
@@ -200,17 +286,20 @@ const columns = computed<DataTableColumns<BilibiliPart & { index: number }>>(() 
         h('span', row.partName || `${unitLabel.value}${row.page}`),
         row.badge ? h(NTag, { size: 'tiny', type: badgeTagType(row.badge), class: 'ml-2' }, { default: () => row.badge }) : null
       ])
-    },
-    {
+    }
+  ]
+
+  if (!isGongfang.value) {
+    cols.push({
       title: '时长',
       key: 'duration',
       width: 80,
       render: (row) => formatDuration(row.duration)
-    }
-  ]
+    })
+  }
   
   // Add size column if any part has stream info
-  if (hasPartStreams.value) {
+  if (!isGongfang.value && hasPartStreams.value) {
     cols.push({
       title: '预估大小',
       key: 'size',
@@ -263,7 +352,7 @@ const getRowKey = (row: BilibiliPart & { index: number }) => row.index
 
     <div class="part-selector-content">
       <!-- Empty state -->
-      <NEmpty v-if="parts.length === 0" :description="isBangumi ? '没有可用的剧集' : '没有可用的分P'">
+      <NEmpty v-if="parts.length === 0" :description="emptyDescription">
         <template #icon>
           <ListOutline class="w-12 h-12 text-text-secondary opacity-50" />
         </template>
@@ -279,7 +368,7 @@ const getRowKey = (row: BilibiliPart & { index: number }) => row.index
             </NCheckbox>
             
             <!-- Quality selector -->
-            <div v-if="qualityOptions.length > 0" class="flex items-center gap-2">
+            <div v-if="!isGongfang && qualityOptions.length > 0" class="flex items-center gap-2">
               <span class="text-sm text-text-secondary">画质:</span>
               <NSelect 
                 v-model:value="localSelectedQuality"
@@ -293,9 +382,11 @@ const getRowKey = (row: BilibiliPart & { index: number }) => row.index
           <!-- Selection summary -->
           <div v-if="hasSelection" class="text-sm text-text-secondary flex items-center gap-2">
             <span>已选 {{ selectedParts.length }} {{ unitLabel }}</span>
-            <span>·</span>
-            <span>总时长 {{ formatDuration(totalDuration) }}</span>
-            <template v-if="totalSelectedSize">
+            <template v-if="!isGongfang">
+              <span>·</span>
+              <span>总时长 {{ formatDuration(totalDuration) }}</span>
+            </template>
+            <template v-if="!isGongfang && totalSelectedSize">
               <span>·</span>
               <span class="text-primary">预估 {{ formatFileSize(totalSelectedSize) }}</span>
             </template>

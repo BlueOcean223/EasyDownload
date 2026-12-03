@@ -2,6 +2,8 @@ package bilibili
 
 import (
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -41,9 +43,24 @@ func TestParseURL(t *testing.T) {
 			want:  "av170001",
 		},
 		{
+			name:  "uppercase av id",
+			input: "https://www.bilibili.com/video/AV170001",
+			want:  "av170001",
+		},
+		{
+			name:  "bare uppercase av id",
+			input: "AV170001",
+			want:  "av170001",
+		},
+		{
 			name:  "bare bv id",
 			input: "BV1xx411c7mD",
 			want:  "BV1xx411c7mD",
+		},
+		{
+			name:    "non-boundary av substring",
+			input:   "https://example.com/sav170001",
+			wantErr: true,
 		},
 		{
 			name:    "other site",
@@ -241,4 +258,97 @@ func TestIsBilibiliURLProperty(t *testing.T) {
 	))
 
 	properties.TestingRun(t)
+}
+
+func TestResolveInputURL(t *testing.T) {
+	t.Run("expands b23 short link from share text", func(t *testing.T) {
+		var requestedURLs []string
+		bd := NewBilibiliDownloader(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			requestedURLs = append(requestedURLs, req.URL.String())
+			header := make(http.Header)
+			header.Set("Location", "https://www.bilibili.com/video/BV1xx411c7mD?p=1")
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}))
+
+		resolved, err := bd.ResolveInputURL("【测试视频】 https://b23.tv/abc123，快来看看！")
+		require.NoError(t, err)
+		assert.Equal(t, "https://www.bilibili.com/video/BV1xx411c7mD?p=1", resolved)
+		assert.Equal(t, []string{"https://b23.tv/abc123"}, requestedURLs)
+	})
+
+	t.Run("follows multi-hop b23 chain and schemeless input", func(t *testing.T) {
+		hops := 0
+		bd := NewBilibiliDownloader(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hops++
+			header := make(http.Header)
+			if hops == 1 {
+				header.Set("Location", "/hop2")
+			} else {
+				header.Set("Location", "https://www.bilibili.com/bangumi/play/ep733316")
+			}
+			return &http.Response{
+				StatusCode: http.StatusMovedPermanently,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}))
+
+		resolved, err := bd.ResolveInputURL("b23.tv/hop1")
+		require.NoError(t, err)
+		assert.Equal(t, "https://www.bilibili.com/bangumi/play/ep733316", resolved)
+		assert.Equal(t, 2, hops)
+	})
+
+	t.Run("returns ordinary bilibili url without HTTP request", func(t *testing.T) {
+		called := false
+		bd := NewBilibiliDownloader(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			called = true
+			return nil, fmt.Errorf("unexpected request")
+		}))
+
+		resolved, err := bd.ResolveInputURL("https://www.bilibili.com/video/BV1xx411c7mD")
+		require.NoError(t, err)
+		assert.Equal(t, "https://www.bilibili.com/video/BV1xx411c7mD", resolved)
+		assert.False(t, called)
+	})
+
+	t.Run("rejects redirect loop", func(t *testing.T) {
+		bd := NewBilibiliDownloader(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			header := make(http.Header)
+			header.Set("Location", "https://b23.tv/loop")
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}))
+
+		_, err := bd.ResolveInputURL("https://b23.tv/start")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "redirect limit")
+	})
+
+	t.Run("rejects unsupported redirect host", func(t *testing.T) {
+		bd := NewBilibiliDownloader(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			header := make(http.Header)
+			header.Set("Location", "https://evil.example/video/BV1xx411c7mD")
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     header,
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}))
+
+		_, err := bd.ResolveInputURL("https://b23.tv/bad")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unsupported host")
+	})
 }

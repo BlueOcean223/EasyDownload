@@ -173,12 +173,22 @@ func (bd *BilibiliDownloader) PollQRCodeStatus(qrcodeKey string) (*BilibiliLogin
 
 	if result.Data.Code == 0 {
 		var sessData string
-		// Login successful, extract SESSDATA from cookies in response header
+		var buvidPairs []string
+		// Login successful, extract SESSDATA and device cookies from response header
 		for _, cookie := range resp.Cookies() {
-			if cookie.Name == "SESSDATA" {
-				sessData = cookie.Value
-				break
+			switch cookie.Name {
+			case "SESSDATA":
+				if sessData == "" {
+					sessData = cookie.Value
+				}
+			case "buvid3", "buvid4":
+				if strings.TrimSpace(cookie.Value) != "" {
+					buvidPairs = append(buvidPairs, cookie.Name+"="+cookie.Value)
+				}
 			}
+		}
+		if len(buvidPairs) > 0 {
+			bd.setBuvidCookie(strings.Join(buvidPairs, "; "))
 		}
 
 		// If SESSDATA not in cookies, try to parse from URL

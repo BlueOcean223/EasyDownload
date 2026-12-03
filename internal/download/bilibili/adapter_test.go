@@ -151,7 +151,9 @@ func TestBilibiliStreamResolutionClassifiesAuthAndRiskControl(t *testing.T) {
 		code string
 	}{
 		{name: "HTTP rate limit", err: &bilibiliAPIError{StatusCode: http.StatusTooManyRequests}, code: "bilibili.risk_control"},
-		{name: "business risk control", err: &bilibiliAPIError{Code: -412, Message: "request was banned"}, code: "bilibili.risk_control"},
+		{name: "HTTP precondition failed", err: &bilibiliAPIError{StatusCode: http.StatusPreconditionFailed}, code: "bilibili.risk_control"},
+		{name: "business risk control -412", err: &bilibiliAPIError{Code: -412, Message: "request was banned"}, code: "bilibili.risk_control"},
+		{name: "business risk control -352", err: &bilibiliAPIError{Code: -352, Message: "risk control"}, code: "bilibili.risk_control"},
 		{name: "not logged in", err: &bilibiliAPIError{Code: -101, Message: "account not logged in"}, code: "bilibili.auth_required"},
 	}
 	for _, test := range tests {
