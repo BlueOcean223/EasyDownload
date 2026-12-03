@@ -11,10 +11,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -34,19 +34,24 @@ var (
 )
 
 const (
-	defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-	defaultBaseURL   = "https://www.xiaohongshu.com"
-	defaultReferer   = "https://www.xiaohongshu.com/"
+	defaultUserAgent         = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+	defaultBaseURL           = "https://www.xiaohongshu.com"
+	defaultReferer           = "https://www.xiaohongshu.com/"
+	defaultOriginalImageBase = "https://sns-img-bd.xhscdn.com/"
+	defaultOriginVideoBase   = "https://sns-video-bd.xhscdn.com/"
 	// maxHTMLBytes is a safety cap for the explore page HTML after decompression.
-	maxHTMLBytes = 10 * 1024 * 1024
+	maxHTMLBytes              = 10 * 1024 * 1024
+	originalImageProbeWorkers = 6
 )
 
 // Client fetches XiaoHongShu note info by scraping the explore page HTML.
 type Client struct {
-	httpClient *http.Client
-	userAgent  string
-	baseURL    string
-	referer    string
+	httpClient        *http.Client
+	userAgent         string
+	baseURL           string
+	referer           string
+	originalImageBase string
+	originVideoBase   string
 }
 
 // NewClient creates a new client with defaults.
@@ -60,20 +65,56 @@ func NewClientWithClient(client *http.Client) *Client {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
 	return &Client{
-		httpClient: client,
-		userAgent:  defaultUserAgent,
-		baseURL:    defaultBaseURL,
-		referer:    defaultReferer,
+		httpClient:        client,
+		userAgent:         defaultUserAgent,
+		baseURL:           defaultBaseURL,
+		referer:           defaultReferer,
+		originalImageBase: defaultOriginalImageBase,
+		originVideoBase:   defaultOriginVideoBase,
 	}
 }
 
-// SetBaseURL sets a custom base URL.
+// SetBaseURL sets a custom base URL. When pointing to a non-XiaoHongShu host
+// (such as a local test server), automatic external original-image probing is
+// disabled unless SetOriginalImageBase is also called.
 func (c *Client) SetBaseURL(baseURL string) {
 	baseURL = strings.TrimSpace(baseURL)
 	if baseURL == "" {
 		return
 	}
 	c.baseURL = strings.TrimRight(baseURL, "/")
+	if parsed, err := url.Parse(c.baseURL); err == nil {
+		host := strings.ToLower(parsed.Hostname())
+		if !isDomainOrSubdomain(host, "xiaohongshu.com") && !isDomainOrSubdomain(host, "rednote.com") {
+			c.originalImageBase = ""
+		}
+	}
+}
+
+// SetOriginalImageBase overrides the CDN base URL used to probe watermark-free original images.
+func (c *Client) SetOriginalImageBase(baseURL string) {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		c.originalImageBase = ""
+		return
+	}
+	if !strings.HasSuffix(baseURL, "/") {
+		baseURL += "/"
+	}
+	c.originalImageBase = baseURL
+}
+
+// SetOriginVideoBase overrides the CDN base URL used for consumer.originVideoKey videos.
+func (c *Client) SetOriginVideoBase(baseURL string) {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		c.originVideoBase = defaultOriginVideoBase
+		return
+	}
+	if !strings.HasSuffix(baseURL, "/") {
+		baseURL += "/"
+	}
+	c.originVideoBase = baseURL
 }
 
 // SetUserAgent sets a custom User-Agent.
@@ -160,7 +201,11 @@ func (c *Client) GetNoteInfoWithToken(noteID, xsecToken string) (*XHSItem, error
 		return nil, fmt.Errorf("invalid note data: %w", err)
 	}
 
-	return buildItemFromNote(noteID, noteObj), nil
+	item := buildItemFromNoteWithBase(noteID, noteObj, c.originVideoBase)
+	if item.IsAlbum() {
+		c.upgradeOriginalImages(item, noteURL)
+	}
+	return item, nil
 }
 
 func (c *Client) buildExploreURL(noteID, xsecToken string) (string, error) {
@@ -270,6 +315,10 @@ func inflateDeflate(compressed []byte, maxOutputBytes int64) ([]byte, error) {
 }
 
 func buildItemFromNote(noteID string, noteObj map[string]any) *XHSItem {
+	return buildItemFromNoteWithBase(noteID, noteObj, defaultOriginVideoBase)
+}
+
+func buildItemFromNoteWithBase(noteID string, noteObj map[string]any, originVideoBase string) *XHSItem {
 	item := &XHSItem{ID: noteID}
 	item.Title = firstNonEmpty(getString(noteObj, "title"), getString(noteObj, "desc"))
 	item.Desc = strings.TrimSpace(getString(noteObj, "desc"))
@@ -279,13 +328,13 @@ func buildItemFromNote(noteID string, noteObj map[string]any) *XHSItem {
 	item.InteractInfo = parseInteractInfo(getMap(noteObj, "interactInfo"))
 
 	if user := getMap(noteObj, "user"); user != nil {
-		item.Author = getString(user, "nickname")
+		item.Author = firstNonEmpty(getString(user, "nickname"), getString(user, "name"))
 		item.AuthorID = getString(user, "userId")
 		item.AuthorAvatar = firstNonEmpty(getString(user, "avatar"), getString(user, "avatarUrl"))
 	}
 
 	images := parseImages(noteObj)
-	streams := parseVideoStreams(noteObj)
+	streams := parseVideoStreamsWithBase(noteObj, originVideoBase)
 	noteType := strings.ToLower(getString(noteObj, "type"))
 	isVideo := noteType == "video" || len(streams) > 0
 
@@ -321,19 +370,33 @@ func lookupNote(state map[string]any, noteID string) (map[string]any, bool) {
 	if detailMap == nil {
 		return nil, false
 	}
-	entryAny, ok := detailMap[noteID]
-	if !ok {
-		return nil, false
+	if entryAny, ok := detailMap[noteID]; ok {
+		if entry, ok := entryAny.(map[string]any); ok {
+			if noteObj := getMap(entry, "note"); noteObj != nil {
+				return noteObj, true
+			}
+		}
 	}
-	entry, ok := entryAny.(map[string]any)
-	if !ok {
-		return nil, false
+	keys := make([]string, 0, len(detailMap))
+	for k := range detailMap {
+		keys = append(keys, k)
 	}
-	noteObj := getMap(entry, "note")
-	if noteObj == nil {
-		return nil, false
+	sort.Strings(keys)
+	for _, k := range keys {
+		entry, ok := detailMap[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		noteObj := getMap(entry, "note")
+		if noteObj == nil {
+			continue
+		}
+		candidateID := firstNonEmpty(getString(noteObj, "noteId"), getString(noteObj, "id"))
+		if candidateID != "" && strings.EqualFold(candidateID, noteID) {
+			return noteObj, true
+		}
 	}
-	return noteObj, true
+	return nil, false
 }
 
 // validateNoteData checks that required fields exist and have valid types.
@@ -392,13 +455,18 @@ func parseImages(noteObj map[string]any) []XHSImage {
 		if len(urls) == 0 {
 			continue
 		}
+		livePhoto := getBool(m, "livePhoto")
+		livePhotoURL := ""
+		if livePhoto {
+			livePhotoURL = firstMediaURL(m["stream"])
+		}
 		img := XHSImage{
 			URL:          urls[0],
 			BackupURLs:   urls[1:],
 			TraceId:      getString(m, "traceId"),
 			FileID:       firstNonEmpty(getString(m, "fileId"), getString(m, "fileID")),
-			LivePhoto:    getBool(m, "livePhoto"),
-			LivePhotoURL: firstMediaURL(m["stream"]),
+			LivePhoto:    livePhoto,
+			LivePhotoURL: livePhotoURL,
 		}
 		if w, ok := m["width"].(float64); ok {
 			img.Width = int(w)
@@ -417,77 +485,267 @@ type rawStreamCandidate struct {
 }
 
 func parseVideoStreams(noteObj map[string]any) []XHSStream {
+	return parseVideoStreamsWithBase(noteObj, defaultOriginVideoBase)
+}
+
+func parseVideoStreamsWithBase(noteObj map[string]any, originVideoBase string) []XHSStream {
 	video := getMap(noteObj, "video")
 	if video == nil {
 		return nil
 	}
-	media := getMap(video, "media")
-	if media == nil {
-		return nil
-	}
-	streamAny, ok := media["stream"]
-	if !ok {
-		return nil
-	}
 
-	candidates := make([]rawStreamCandidate, 0, 8)
+	var out []XHSStream
+	if media := getMap(video, "media"); media != nil {
+		if streamAny, ok := media["stream"]; ok {
+			candidates := make([]rawStreamCandidate, 0, 8)
 
-	// Old schema: stream is an array.
-	if streamList, ok := streamAny.([]any); ok {
-		for _, el := range streamList {
-			m, ok := el.(map[string]any)
-			if ok {
-				candidates = append(candidates, rawStreamCandidate{data: m})
-			}
-		}
-	}
-
-	// New schema: stream is an object keyed by codec (e.g. h264/h265/av1).
-	if streamMap, ok := streamAny.(map[string]any); ok {
-		for codecKey, codecAny := range streamMap {
-			list, ok := codecAny.([]any)
-			if !ok {
-				continue
-			}
-			for _, el := range list {
-				m, ok := el.(map[string]any)
-				if ok {
-					candidates = append(candidates, rawStreamCandidate{data: m, codecHint: codecKey})
+			// Old schema: stream is an array.
+			if streamList, ok := streamAny.([]any); ok {
+				for _, el := range streamList {
+					m, ok := el.(map[string]any)
+					if ok {
+						candidates = append(candidates, rawStreamCandidate{data: m})
+					}
 				}
 			}
+
+			// New schema: stream is an object keyed by codec (e.g. h264/h265/av1).
+			if streamMap, ok := streamAny.(map[string]any); ok {
+				for codecKey, codecAny := range streamMap {
+					list, ok := codecAny.([]any)
+					if !ok {
+						continue
+					}
+					for _, el := range list {
+						m, ok := el.(map[string]any)
+						if ok {
+							candidates = append(candidates, rawStreamCandidate{data: m, codecHint: codecKey})
+						}
+					}
+				}
+			}
+
+			bestByKey := make(map[string]XHSStream)
+			for _, candidate := range candidates {
+				stream, ok := parseStreamCandidate(candidate.data, candidate.codecHint)
+				if !ok {
+					continue
+				}
+				key := strings.ToLower(strings.TrimSpace(stream.QualityKey))
+				if key == "" {
+					key = "default"
+					stream.QualityKey = key
+				}
+				if existing, ok := bestByKey[key]; !ok || streamBetterThan(stream, existing) {
+					bestByKey[key] = stream
+				}
+			}
+
+			out = make([]XHSStream, 0, len(bestByKey)+1)
+			for _, s := range bestByKey {
+				out = append(out, s)
+			}
+			sortStreams(out)
 		}
 	}
 
-	if len(candidates) == 0 {
-		return nil
+	if consumer := getMap(video, "consumer"); consumer != nil {
+		if originURL := buildOriginVideoURL(getString(consumer, "originVideoKey"), originVideoBase); originURL != "" {
+			var fallbackURLs []string
+			var width, height int
+			if len(out) > 0 {
+				width = out[0].Width
+				height = out[0].Height
+				fallbackURLs = collectDownloadURLs(out[0].URL, out[0].BackupURLs)
+			}
+			urls := collectDownloadURLs(originURL, fallbackURLs)
+			origin := XHSStream{
+				QualityKey:  "origin",
+				QualityName: "原画",
+				Width:       width,
+				Height:      height,
+				URL:         urls[0],
+				BackupURLs:  urls[1:],
+				Format:      "mp4",
+			}
+			out = append([]XHSStream{origin}, out...)
+		}
 	}
 
-	bestByKey := make(map[string]XHSStream)
-	for _, candidate := range candidates {
-		stream, ok := parseStreamCandidate(candidate.data, candidate.codecHint)
-		if !ok {
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (c *Client) upgradeOriginalImages(item *XHSItem, referer string) {
+	if c == nil || item == nil || len(item.Images) == 0 || strings.TrimSpace(c.originalImageBase) == "" {
+		return
+	}
+	base, err := url.Parse(c.originalImageBase)
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" {
+		return
+	}
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, originalImageProbeWorkers)
+	for i := range item.Images {
+		token := extractImageToken(item.Images[i])
+		if token == "" {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(stream.QualityKey))
-		if key == "" {
-			key = "default"
-			stream.QualityKey = key
+		candidate, err := base.Parse(token)
+		if err != nil {
+			continue
 		}
-		if existing, ok := bestByKey[key]; !ok || streamBetterThan(stream, existing) {
-			bestByKey[key] = stream
+		idx := i
+		candidateURL := candidate.String()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if !c.probeOriginalImage(candidateURL, referer) {
+				return
+			}
+			existing := collectDownloadURLs(item.Images[idx].URL, item.Images[idx].BackupURLs)
+			merged := collectDownloadURLs(candidateURL, existing)
+			if len(merged) > 0 {
+				item.Images[idx].URL = merged[0]
+				item.Images[idx].BackupURLs = merged[1:]
+			}
+		}()
+	}
+	wg.Wait()
+	if len(item.Images) > 0 && strings.TrimSpace(item.Images[0].URL) != "" {
+		item.Cover = item.Images[0].URL
+	}
+}
+
+func (c *Client) probeOriginalImage(candidateURL, referer string) bool {
+	client := c.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	req, err := http.NewRequest(http.MethodHead, candidateURL, nil)
+	if err != nil {
+		return false
+	}
+	ua := strings.TrimSpace(c.userAgent)
+	if ua == "" {
+		ua = defaultUserAgent
+	}
+	ref := strings.TrimSpace(referer)
+	if ref == "" {
+		ref = c.referer
+	}
+	req.Header.Set("User-Agent", ua)
+	if ref != "" {
+		req.Header.Set("Referer", ref)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return false
+	}
+	return imageExtFromContentType(resp.Header.Get("Content-Type")) != ""
+}
+
+func extractImageToken(img XHSImage) string {
+	if token := sanitizeXHSMediaToken(img.FileID); token != "" {
+		return token
+	}
+	for _, raw := range collectDownloadURLs(img.URL, img.BackupURLs) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(u.Hostname())
+		if !isDomainOrSubdomain(host, "xhscdn.com") && !isDomainOrSubdomain(host, "xiaohongshu.com") {
+			continue
+		}
+		rawSegments := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+		segments := make([]string, 0, len(rawSegments))
+		for _, seg := range rawSegments {
+			if seg != "" {
+				segments = append(segments, seg)
+			}
+		}
+		if len(segments) >= 3 {
+			joined := strings.Join(segments[2:], "/")
+			if bang := strings.IndexByte(joined, '!'); bang >= 0 {
+				joined = joined[:bang]
+			}
+			if token := sanitizeXHSMediaToken(joined); token != "" {
+				return token
+			}
 		}
 	}
+	return ""
+}
 
-	if len(bestByKey) == 0 {
-		return nil
+func sanitizeXHSMediaToken(raw string) string {
+	token := strings.TrimLeft(strings.TrimSpace(raw), "/")
+	if token == "" ||
+		strings.Contains(token, "://") ||
+		strings.Contains(token, "..") ||
+		strings.ContainsAny(token, "?#! \t\r\n") {
+		return ""
 	}
+	return token
+}
 
-	out := make([]XHSStream, 0, len(bestByKey))
-	for _, s := range bestByKey {
-		out = append(out, s)
+func buildOriginVideoURL(rawKey, originVideoBase string) string {
+	trimmed := strings.TrimSpace(rawKey)
+	if trimmed == "" {
+		return ""
 	}
-	sortStreams(out)
-	return out
+	if u, err := url.Parse(trimmed); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
+		return u.String()
+	}
+	token := sanitizeXHSMediaToken(trimmed)
+	if token == "" {
+		return ""
+	}
+	if strings.TrimSpace(originVideoBase) == "" {
+		originVideoBase = defaultOriginVideoBase
+	}
+	base, err := url.Parse(originVideoBase)
+	if err != nil {
+		return ""
+	}
+	resolved, err := base.Parse(token)
+	if err != nil {
+		return ""
+	}
+	return resolved.String()
+}
+
+func imageExtFromContentType(contentType string) string {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	switch mediaType {
+	case "image/png":
+		return ".png"
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/heic":
+		return ".heic"
+	case "image/heif":
+		return ".heif"
+	case "image/avif":
+		return ".avif"
+	case "image/gif":
+		return ".gif"
+	case "image/bmp":
+		return ".bmp"
+	default:
+		return ""
+	}
 }
 
 func extractJSONObjectAfterMarker(html []byte, marker []byte) ([]byte, error) {
@@ -951,59 +1209,187 @@ func sortStreams(streams []XHSStream) {
 	}
 }
 
-// jsToJSON converts JavaScript object notation to valid JSON.
-// It handles common JavaScript-specific syntax that isn't valid JSON:
-// - undefined -> null
-// - void 0 -> null
-// - trailing commas in arrays/objects
+// jsToJSON converts JavaScript object notation to valid JSON using a
+// string-aware lexical scanner:
+//   - Escapes unescaped control characters inside double-quoted strings
+//   - Drops trailing commas before } or ]
+//   - Replaces undefined, void 0 with null
+//   - Replaces new Set(...) / new Map(...) with []
 func jsToJSON(js []byte) []byte {
-	s := string(js)
+	output := make([]byte, 0, len(js))
+	index := 0
+	inString := false
+	var prevSig byte
 
-	// Replace undefined and void 0 with null (outside of strings)
-	// This is a simplified approach that handles common cases
-	s = replaceJSKeywords(s)
+	for index < len(js) {
+		b := js[index]
+		if inString {
+			if b == '\\' {
+				output = append(output, b)
+				index++
+				if index < len(js) {
+					output = append(output, js[index])
+					index++
+				}
+				continue
+			}
+			if b == '"' {
+				output = append(output, b)
+				inString = false
+				prevSig = '"'
+				index++
+				continue
+			}
+			if b < 0x20 {
+				switch b {
+				case '\n':
+					output = append(output, '\\', 'n')
+				case '\r':
+					output = append(output, '\\', 'r')
+				case '\t':
+					output = append(output, '\\', 't')
+				default:
+					output = append(output, fmt.Sprintf("\\u%04x", b)...)
+				}
+				index++
+				continue
+			}
+			output = append(output, b)
+			index++
+			continue
+		}
 
-	return []byte(s)
+		if b == '"' {
+			output = append(output, b)
+			inString = true
+			index++
+			continue
+		}
+
+		if b == ',' {
+			lookahead := index + 1
+			for lookahead < len(js) && isASCIIWhitespace(js[lookahead]) {
+				lookahead++
+			}
+			if lookahead < len(js) && (js[lookahead] == '}' || js[lookahead] == ']') {
+				index++
+				continue
+			}
+			output = append(output, b)
+			prevSig = ','
+			index++
+			continue
+		}
+
+		if prevSig == ':' || prevSig == ',' || prevSig == '[' {
+			if end, ok := skipJSCollectionCtor(js, index); ok {
+				output = append(output, '[', ']')
+				prevSig = ']'
+				index = end
+				continue
+			}
+			if bytes.HasPrefix(js[index:], []byte("undefined")) &&
+				(index+9 >= len(js) || !isJSIdentByte(js[index+9])) {
+				output = append(output, "null"...)
+				prevSig = 'l'
+				index += 9
+				continue
+			}
+			if end, ok := skipVoidZero(js, index); ok {
+				output = append(output, "null"...)
+				prevSig = 'l'
+				index = end
+				continue
+			}
+		}
+
+		output = append(output, b)
+		if !isASCIIWhitespace(b) {
+			prevSig = b
+		}
+		index++
+	}
+
+	return output
 }
 
-// replaceJSKeywords replaces JavaScript keywords with JSON equivalents.
-// It's careful to only replace keywords that are values, not inside strings.
-func replaceJSKeywords(s string) string {
-	// Pattern to match undefined or void 0 as a value (not inside a string)
-	// We look for these patterns after : or , or [ or at the start
-	patterns := []struct {
-		re   *regexp.Regexp
-		repl string
-	}{
-		// undefined as a value
-		{regexp.MustCompile(`([:,\[{]\s*)undefined(\s*[,}\]])`), "${1}null${2}"},
-		{regexp.MustCompile(`([:,\[{]\s*)undefined(\s*)$`), "${1}null${2}"},
-		// void 0 as a value
-		{regexp.MustCompile(`([:,\[{]\s*)void\s+0(\s*[,}\]])`), "${1}null${2}"},
-		{regexp.MustCompile(`([:,\[{]\s*)void\s+0(\s*)$`), "${1}null${2}"},
-	}
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
+}
 
-	result := s
-	for _, p := range patterns {
-		// Apply multiple times to handle consecutive occurrences
-		for i := 0; i < 10; i++ {
-			newResult := p.re.ReplaceAllString(result, p.repl)
-			if newResult == result {
-				break
+func isJSIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func skipVoidZero(src []byte, start int) (int, bool) {
+	if !bytes.HasPrefix(src[start:], []byte("void")) {
+		return 0, false
+	}
+	index := start + 4
+	wsStart := index
+	for index < len(src) && isASCIIWhitespace(src[index]) {
+		index++
+	}
+	if index == wsStart || index >= len(src) || src[index] != '0' {
+		return 0, false
+	}
+	index++
+	if index < len(src) && isJSIdentByte(src[index]) {
+		return 0, false
+	}
+	return index, true
+}
+
+func skipJSCollectionCtor(src []byte, start int) (int, bool) {
+	if !bytes.HasPrefix(src[start:], []byte("new")) {
+		return 0, false
+	}
+	index := start + 3
+	wsStart := index
+	for index < len(src) && isASCIIWhitespace(src[index]) {
+		index++
+	}
+	if index == wsStart {
+		return 0, false
+	}
+	if bytes.HasPrefix(src[index:], []byte("Map")) || bytes.HasPrefix(src[index:], []byte("Set")) {
+		index += 3
+	} else {
+		return 0, false
+	}
+	for index < len(src) && isASCIIWhitespace(src[index]) {
+		index++
+	}
+	if index >= len(src) || src[index] != '(' {
+		return 0, false
+	}
+	depth := 0
+	var quote byte
+	for index < len(src) {
+		b := src[index]
+		if quote != 0 {
+			if b == '\\' {
+				index += 2
+				continue
 			}
-			result = newResult
+			if b == quote {
+				quote = 0
+			}
+			index++
+			continue
 		}
-	}
-
-	// Handle trailing commas before } or ]
-	trailingComma := regexp.MustCompile(`,(\s*[}\]])`)
-	for i := 0; i < 10; i++ {
-		newResult := trailingComma.ReplaceAllString(result, "${1}")
-		if newResult == result {
-			break
+		switch b {
+		case '"', '\'':
+			quote = b
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return index + 1, true
+			}
 		}
-		result = newResult
+		index++
 	}
-
-	return result
+	return 0, false
 }

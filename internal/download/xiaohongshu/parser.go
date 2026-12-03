@@ -46,8 +46,13 @@ func NewParser() *Parser {
 		},
 	}
 	return &Parser{
-		client:       client,
-		shortDomains: map[string]struct{}{"xhslink.com": {}, "www.xhslink.com": {}},
+		client: client,
+		shortDomains: map[string]struct{}{
+			"xhslink.com":     {},
+			"www.xhslink.com": {},
+			"xhslink.cn":      {},
+			"www.xhslink.cn":  {},
+		},
 	}
 }
 
@@ -64,8 +69,13 @@ func NewParserWithClient(client *http.Client) *Parser {
 		}
 	}
 	return &Parser{
-		client:       client,
-		shortDomains: map[string]struct{}{"xhslink.com": {}, "www.xhslink.com": {}},
+		client: client,
+		shortDomains: map[string]struct{}{
+			"xhslink.com":     {},
+			"www.xhslink.com": {},
+			"xhslink.cn":      {},
+			"www.xhslink.cn":  {},
+		},
 	}
 }
 
@@ -81,6 +91,8 @@ func (p *Parser) SetShortDomains(domains []string) {
 	if len(p.shortDomains) == 0 {
 		p.shortDomains["xhslink.com"] = struct{}{}
 		p.shortDomains["www.xhslink.com"] = struct{}{}
+		p.shortDomains["xhslink.cn"] = struct{}{}
+		p.shortDomains["www.xhslink.cn"] = struct{}{}
 	}
 }
 
@@ -292,17 +304,27 @@ func (p *Parser) isAcceptableHost(host string) bool {
 	if host == "" {
 		return false
 	}
-	// Host must be xiaohongshu.com itself or one of its subdomains.
+	// Host must be xiaohongshu.com, rednote.com, or one of their subdomains.
 	// Avoid substring checks like "xiaohongshu.com.evil.com".
-	if isDomainOrSubdomain(host, "xiaohongshu.com") {
+	if isDomainOrSubdomain(host, "xiaohongshu.com") || isDomainOrSubdomain(host, "rednote.com") {
 		return true
 	}
 	return p.isShortDomain(host)
 }
 
 func (p *Parser) isShortDomain(host string) bool {
-	_, ok := p.shortDomains[host]
-	return ok
+	if host == "" {
+		return false
+	}
+	if _, ok := p.shortDomains[host]; ok {
+		return true
+	}
+	for domain := range p.shortDomains {
+		if isDomainOrSubdomain(host, domain) {
+			return true
+		}
+	}
+	return false
 }
 
 func looksLikeURL(v string) bool {
@@ -311,7 +333,7 @@ func looksLikeURL(v string) bool {
 }
 
 func trimURL(v string) string {
-	return strings.Trim(v, " \t\r\n\"'<>[]{}()")
+	return strings.Trim(v, " \t\r\n\"'<>[]{}()（）,，.。!！?？;；:：】")
 }
 
 func isDomainOrSubdomain(host, domain string) bool {

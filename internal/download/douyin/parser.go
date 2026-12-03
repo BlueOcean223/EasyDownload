@@ -30,6 +30,9 @@ var (
 // Example: "Check this out https://v.douyin.com/abc123/ #funny" -> extracts the URL.
 var shareURLPattern = regexp.MustCompile(`https?://[^\s]+`)
 
+// bareAwemeIDPattern matches a standalone numeric Douyin aweme_id (10-30 digits).
+var bareAwemeIDPattern = regexp.MustCompile(`^[0-9]{10,30}$`)
+
 // Parser resolves Douyin share links and extracts the aweme_id (unique video/note identifier).
 // It handles multiple URL formats:
 //   - Short links: https://v.douyin.com/xxxxx/
@@ -110,15 +113,20 @@ func (p *Parser) SetShortDomains(domains []string) {
 	}
 }
 
-// Parse extracts the aweme_id from Douyin share text or URLs.
+// Parse extracts the aweme_id from Douyin share text, URLs, or bare numeric IDs.
 // It accepts various input formats:
+//   - Bare numeric aweme_id: "7321234567890123456"
 //   - Raw URLs: "https://www.douyin.com/video/1234567890"
 //   - Share text with URL: "Check this video 7.65 Ohm:/e 点击进入直播间 https://v.douyin.com/xxxxx/"
 //   - Short links that need resolution: "https://v.douyin.com/xxxxx/"
 //
 // Returns the numeric aweme_id string on success, or an error if parsing fails.
 func (p *Parser) Parse(input string) (string, error) {
-	link, err := p.extractShareURL(input)
+	trimmed := strings.TrimSpace(input)
+	if bareAwemeIDPattern.MatchString(trimmed) {
+		return trimmed, nil
+	}
+	link, err := p.extractShareURL(trimmed)
 	if err != nil {
 		return "", err
 	}
@@ -187,6 +195,8 @@ func (p *Parser) resolveShortLink(shortURL string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrShortLinkResolution, err)
 	}
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
 	resp, err := p.client.Do(req)
 	if err != nil {
@@ -285,7 +295,7 @@ func looksLikeURL(v string) bool {
 // Handles characters that may be included when URLs are copied from text,
 // such as quotes, brackets, parentheses, and Chinese punctuation.
 func trimURL(v string) string {
-	return strings.Trim(v, " \t\r\n\"'<>[]{}（）()，,。!?")
+	return strings.Trim(v, " \t\r\n\"'<>[]{}（）()，,。；;：:！!？?】")
 }
 
 // extractAwemeID extracts the numeric aweme_id from a parsed Douyin URL.

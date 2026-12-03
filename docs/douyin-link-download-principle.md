@@ -8,6 +8,7 @@
 
 支持的典型输入包括：
 
+- 裸数字 `aweme_id`（10-30 位数字）
 - 抖音分享文本，文本里混有一条 `https://...` 链接
 - 抖音短链接，例如 `https://v.douyin.com/xxxx/`
 - 抖音完整视频链接，例如 `https://www.douyin.com/video/{aweme_id}`
@@ -45,7 +46,7 @@
 
 解析器先处理用户输入字符串：
 
-- 去掉首尾空白
+- 去掉首尾空白；若整段输入本身就是 10-30 位纯数字 `aweme_id`，直接返回
 - 如果整段文本本身看起来就是 URL，优先直接解析
 - 否则使用正则从分享文本里提取第一个 `http/https` URL
 - 只接受抖音域名或已知短链域名
@@ -92,7 +93,7 @@
 
 拿到 `aweme_id` 后，`Client` 当前采用“分享页优先、接口兜底”的顺序。每条路径返回后都会先做可用性检查：视频必须有可用 `streams`，图集必须有 `images`。如果某条路径能解析出对象但没有可下载媒体，会标记为“不完整”并继续尝试下一条路径。
 
-客户端构造时会确保 `http.Client` 带有 `CookieJar`。优先请求分享页的原因是分享页本来就是官方 WebView/分享场景，带浏览器 `User-Agent` 和 `Referer` 就能拿到 SSR 数据，并且响应会自然下发匿名 `ttwid`，由 `CookieJar` 自动管理；实现不会主动调用额外的 `ttwid` 注册端点，也不依赖登录 Cookie。
+客户端构造时会确保 `http.Client` 带有 `CookieJar`。优先请求分享页的原因是分享页本来就是官方 WebView/分享场景，带浏览器 `User-Agent` 和 `Referer` 通常能直接拿到 SSR 数据并自然下发匿名 `ttwid`；如果分享页响应缺少 `window._ROUTER_DATA`，客户端会自动向 `https://ttwid.bytedance.com/ttwid/union/register/` 注册一次匿名 `ttwid` Cookie 并携带它重试分享页，全程不依赖登录 Cookie。
 
 ### 4.1 第一条路径：分享页 SSR
 
@@ -101,16 +102,16 @@
 - `/share/video/{aweme_id}/?app=aweme`
 - `/share/note/{aweme_id}/?app=aweme`
 
-请求头同样模拟浏览器环境，然后从 HTML 中提取：
+请求头同样模拟浏览器环境，然后使用字符串感知的括号配对扫描器从 HTML 中提取：
 
 - `window._ROUTER_DATA`
 
-解析时会遍历 `loaderData`，找到其中的 `videoInfoRes.item_list[0]`，再继续映射成内部对象。
+相比正则截取，括号配对扫描器能够安全跳过 JSON 字符串字面量中的 `</script>`、`}` 和转义引号。解析时会按确定性顺序遍历 `loaderData`，找到其中的 `videoInfoRes.item_list[0]`，再继续映射成内部对象。
 
 这个路径现在是主路径，原因是：
 
 - 分享页 SSR 对匿名访问更贴近官方分享场景
-- 首次访问即可让服务端下发匿名 `ttwid`
+- 首次访问即可让服务端下发匿名 `ttwid`，缺失时还可自动注册 `ttwid` 重试
 - 普通视频通常能拿到 `play_addr.uri`，后续可用于清晰度探测
 
 如果分享页被限流、返回空壳、页面结构变化，或者解析出的对象没有可用媒体，客户端不会立即失败，而是继续尝试接口兜底。
@@ -119,7 +120,7 @@
 
 分享页不可用时，客户端回退到官方 Web 详情接口：
 
-- `https://www.iesdouyin.com/aweme/v1/web/aweme/detail/`
+- `https://www.douyin.com/aweme/v1/web/aweme/detail/`
 
 请求里会补一组固定查询参数，例如：
 
@@ -127,15 +128,17 @@
 - `aid=6383`
 - `version_name=23.5.0`
 - `device_platform=webapp`
+- `channel=channel_pc_web`
 - `os_version=2333`
 
-请求头会模拟浏览器环境：
+请求头会模拟桌面浏览器 XHR 环境（若未通过 `SetUserAgent` 指定自定义 UA，则自动使用桌面 Chrome `User-Agent`）：
 
 - `User-Agent`
 - `Accept`
 - `Accept-Language`
 - `Origin: https://www.douyin.com`
-- `Referer: https://www.douyin.com/`
+- `Referer: https://www.douyin.com/video/{aweme_id}`
+- `Sec-Fetch-Dest: empty` / `Sec-Fetch-Mode: cors` / `Sec-Fetch-Site: same-origin`
 
 客户端会先尝试解析新格式：
 
@@ -161,7 +164,7 @@
 
 视频流优先来自返回数据里的 `video.bit_rate`：每个条目对应一个清晰度档位，客户端会从 `gear_name` 或宽高推导 `qualityKey`，并优先选择无水印地址。
 
-如果 `bit_rate` 为空，或者最终没有构造出可用 `streams`，客户端会检查 `video.play_addr.uri`。只要有 URI，就按固定阶梯探测 play 端点：
+如果 `bit_rate` 为空，或者最终没有构造出可用 `streams`，客户端会检查 `video.play_addr.uri`。只要有 URI，就按固定阶梯（并受源视频已知分辨率 `resolutionValue(sourceW, sourceH)` 上限约束，避免对 720P 源视频无效探测 1080P）探测 play 端点：
 
 - `1080p`
 - `720p`
@@ -355,10 +358,10 @@ App 层不会自己直接落盘，也不会创建不可持久化的下载闭包�
 
 抖音当前实现的工程特征可以概括为：
 
-- 输入非常宽松，尽量兼容分享文本
-- 抓取阶段优先走分享页 SSR，再用 `aweme/detail` 和 `slidesinfo` 兜底
-- 使用 `CookieJar` 自动管理分享页下发的匿名 `ttwid`，不依赖登录 Cookie
-- 普通视频在 `bit_rate` 缺失时通过 ratio 探测识别真实清晰度，并用 Range GET 补文件大小
+- 输入非常宽松，兼容分享文本、短链、长链和裸数字 `aweme_id`
+- 抓取阶段优先走分享页 SSR（括号配对解析 + 缺失时自动注册匿名 `ttwid` 重试），再用 `www.douyin.com` `aweme/detail` 和 `slidesinfo` 兜底
+- 使用 `CookieJar` 自动管理匿名 `ttwid`，不依赖登录 Cookie
+- 普通视频在 `bit_rate` 缺失时通过受源分辨率上限约束的 ratio 探测识别真实清晰度，并用 Range GET 补文件大小
 - 图集兼容性考虑得比较多，尤其是混合图/视频内容
 - 下载阶段追求吞吐和恢复能力
 - 下载入口设计成“重新解析”，而不是盲信前端结果

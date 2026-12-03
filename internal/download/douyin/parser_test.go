@@ -232,3 +232,33 @@ func TestParseRelativeRedirect(t *testing.T) {
 		t.Fatalf("expected %s, got %s", awemeID, got)
 	}
 }
+
+func TestParseBareAwemeID(t *testing.T) {
+	parser := NewParser()
+
+	got, err := parser.Parse("  7321234567890123456  ")
+	if err != nil {
+		t.Fatalf("expected bare aweme_id to parse, got error: %v", err)
+	}
+	if got != "7321234567890123456" {
+		t.Fatalf("expected 7321234567890123456, got %s", got)
+	}
+
+	if _, err := parser.Parse("12345"); !errors.Is(err, ErrNoDouyinURL) {
+		t.Fatalf("expected ErrNoDouyinURL for short digits, got %v", err)
+	}
+	if _, err := parser.Parse("7321234567890abc"); !errors.Is(err, ErrNoDouyinURL) {
+		t.Fatalf("expected ErrNoDouyinURL for non-numeric input, got %v", err)
+	}
+}
+
+func TestParseShareTextChinesePunctuation(t *testing.T) {
+	parser := NewParser()
+	id, err := parser.Parse("【分享】https://www.douyin.com/video/7321234567890123456】，快看；")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if id != "7321234567890123456" {
+		t.Fatalf("expected 7321234567890123456, got %s", id)
+	}
+}

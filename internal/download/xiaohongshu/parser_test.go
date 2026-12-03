@@ -63,8 +63,9 @@ func TestParserLongLinks(t *testing.T) {
 		{"explore", "https://www.xiaohongshu.com/explore/6411cf99000000001300b6d9", "6411cf99000000001300b6d9"},
 		{"discovery", "https://www.xiaohongshu.com/discovery/item/674051740000000007027a15?xsec_token=foo", "674051740000000007027a15"},
 		{"no-www", "https://xiaohongshu.com/explore/6411cf99000000001300b6d9/", "6411cf99000000001300b6d9"},
+		{"rednote", "https://www.rednote.com/explore/6411cf99000000001300b6d9?xsec_token=abc", "6411cf99000000001300b6d9"},
 		{"uppercase", "https://www.xiaohongshu.com/explore/6579F5C5000000003200C3D2", "6579f5c5000000003200c3d2"},
-		{"share-text", "desc https://www.xiaohongshu.com/explore/6411cf99000000001300b6d9 more", "6411cf99000000001300b6d9"},
+		{"share-text", "desc https://www.xiaohongshu.com/explore/6411cf99000000001300b6d9，更多内容", "6411cf99000000001300b6d9"},
 	}
 
 	for _, tc := range cases {
@@ -149,6 +150,7 @@ func TestNewParserWithClientAddsRedirectCheck(t *testing.T) {
 func TestSetShortDomainsEmpty(t *testing.T) {
 	parser := NewParser()
 	parser.SetShortDomains([]string{})
-	_, ok := parser.shortDomains["xhslink.com"]
-	assert.True(t, ok, "expected default xhslink.com when empty domains provided")
+	assert.True(t, parser.isShortDomain("xhslink.com"), "expected default xhslink.com when empty domains provided")
+	assert.True(t, parser.isShortDomain("xhslink.cn"), "expected default xhslink.cn when empty domains provided")
+	assert.True(t, parser.isShortDomain("m.xhslink.cn"), "expected subdomain of xhslink.cn to match")
 }

@@ -1,9 +1,9 @@
 // Package douyin provides video and album downloading functionality for Douyin (抖音).
 //
 // This package implements the Douyin content parser and downloader, which supports:
-//   - Parsing Douyin share URLs/share text and resolving aweme_id values
-//   - Fetching metadata via share-page SSR first, then aweme/detail and slidesinfo fallbacks
-//   - Probing ratio-based video streams when bit_rate data is unavailable
+//   - Parsing Douyin share URLs/share text, short links, and bare numeric aweme_id values (10-30 digits)
+//   - Fetching metadata via share-page SSR first (using a string-aware brace-balanced window._ROUTER_DATA scanner and automatic anonymous ttwid registration retry), then www.douyin.com aweme/detail and slidesinfo fallbacks
+//   - Probing ratio-based video streams (capped at source resolution) when bit_rate data is unavailable
 //   - Downloading videos with quality selection (720p, 1080p, etc.)
 //   - Downloading image albums with concurrent image fetching
 //   - Validator/sidecar-gated resume and no-progress timeout through shared Fetch

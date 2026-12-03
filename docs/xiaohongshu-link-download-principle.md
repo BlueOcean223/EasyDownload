@@ -9,8 +9,8 @@
 支持的输入包括：
 
 - 小红书分享文本
-- `xhslink.com` 短链
-- 完整笔记链接
+- `xhslink.com` / `xhslink.cn` 短链
+- `xiaohongshu.com` / `rednote.com` 完整笔记链接
 - 直接输入 24 位十六进制 `note_id`
 
 核心代码：
@@ -61,8 +61,8 @@
 
 小红书短链通常是：
 
-- `xhslink.com`
-- `www.xhslink.com`
+- `xhslink.com` / `www.xhslink.com`
+- `xhslink.cn` / `www.xhslink.cn`（及其子域名）
 
 这一步比抖音复杂，因为它不一定总是标准重定向。
 
@@ -143,9 +143,9 @@
 
 1. 检查是否是“笔记不可浏览”之类的错误页
 2. 从页面里提取 `window.__INITIAL_STATE__`
-3. 把 JavaScript 对象修正为合法 JSON
+3. 使用字符串感知的词法扫描器把 JavaScript 对象修正为合法 JSON（处理 `undefined`、`void 0`、尾随逗号、`new Set(...)`/`new Map(...)` 和字符串内未转义控制字符，不破坏字符串字面量内容）
 4. 反序列化为通用 map 结构
-5. 从 `note.noteDetailMap[noteID].note` 中找到目标笔记
+5. 从 `note.noteDetailMap[noteID].note` 中找到目标笔记；若 key 未直接命中，则按字典序遍历 `noteDetailMap`，按 `note.noteId` / `note.id` 兜底匹配
 
 这一步本质上是在利用小红书页面 SSR 或首屏注水数据，而不是调用公开 JSON API。
 
@@ -187,7 +187,7 @@
 
 小红书目前常见的视频 `stream` 字段既可能是旧数组，也可能是按 codec 分组的新对象，例如 `h264`、`h265`、`av1`、`h266`。实现会兼容两种结构，并用 `streamType` 生成更稳定的清晰度 key（例如 `hd_115`），避免多个实际不同的流都被折叠成同一个 `HD`。
 
-流排序优先级是：有可下载 URL > codec（默认只明确偏好 H.265/HEVC，其次 H.264；AV1/H.266 暂不自动排到最前，避免兼容性问题）> 官方 `weight` > 已知 `streamType` 档位 > `defaultStream` > 分辨率 > 码率/大小。这样默认会优先选择同画质下体积更小的 H.265 流，或者同体积下更高分辨率的 H.265 流。
+流排序优先级是：如果 `video.consumer.originVideoKey` 存在，会构造 `https://sns-video-bd.xhscdn.com/{originVideoKey}` 作为无水印原始流（`qualityKey = "origin"`）排在最前，并把常规最高档流的 URL 挂入 `backupUrls` 兜底；常规流按有可下载 URL > codec（默认只明确偏好 H.265/HEVC，其次 H.264；AV1/H.266 暂不自动排到最前，避免兼容性问题）> 官方 `weight` > 已知 `streamType` 档位 > `defaultStream` > 分辨率 > 码率/大小排序。
 
 ### 5.2 图文笔记
 
@@ -195,9 +195,11 @@
 
 - `Type = image`
 
-并附上图片数组。图片 URL 优先级是 `urlDefault > urlPre > url > infoList`，同时会保留其余 URL 作为备用下载地址。第一张图片会作为封面。
+并附上图片数组。图片 URL 优先级是 `urlDefault > urlPre > url > infoList`，同时会保留其余 URL 作为备用下载地址。解析出图片列表后，客户端会并发（最多 6 个 worker）对 `https://sns-img-bd.xhscdn.com/{token}` 发送 `HEAD` 探测，若返回可用图像（2xx 且 `Content-Type` 为 `image/*`）则把该无水印原图地址提升为主 `URL`，同时将原 CDN 地址保留在 `BackupURLs` 中。第一张图片会作为封面。
 
-如果图片带有 Live Photo 视频流，也会解析出 `LivePhotoURL`；下载图集时会在 ZIP 中同时保存静态图和对应的 `_live.mp4` 视频副本。
+仅当图片对象显式标记 `livePhoto == true` 且存在 Live Photo 视频流时，才会解析出 `LivePhotoURL`；下载图集时会在 ZIP 中同时保存静态图和对应的 `_live.mp4` 视频副本。
+
+图文下载落地前还会结合 URL 中的 `!` CDN 处理指令（例如 `!nd_dft_wlteh_webp_3`）、查询参数 `format` 以及下载后临时文件的魔数嗅探（PNG/JPEG/WebP/GIF/BMP/HEIC/HEIF/AVIF）确定准确的文件扩展名，避免无扩展名的原图地址被误判。
 
 ### 5.3 未知类型
 

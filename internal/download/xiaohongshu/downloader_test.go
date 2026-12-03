@@ -595,3 +595,15 @@ func TestDownloadVideoSizeLimit(t *testing.T) {
 	}, &testExecutionContext{fetcher: fetch.New(ts.Client()), finalPath: filepath.Join(outDir, "video.mp4")})
 	require.ErrorIs(t, err, ErrVideoTooLarge)
 }
+
+func TestImageExtHandlesCDNDirectivesQueryAndMagicBytes(t *testing.T) {
+	assert.Equal(t, ".webp", imageExt("https://sns-webpic-qc.xhscdn.com/2026/abc/token!nd_dft_wlteh_webp_3"))
+	assert.Equal(t, ".png", imageExt("https://sns-img-bd.xhscdn.com/token?imageView2/2/format/png"))
+	assert.Equal(t, ".avif", imageExt("https://sns-img-bd.xhscdn.com/token!nd_dft_avif_1"))
+	assert.Equal(t, ".jpg", imageExt("https://sns-img-bd.xhscdn.com/extensionless-token"))
+
+	pngFile := filepath.Join(t.TempDir(), "0.part")
+	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
+	require.NoError(t, os.WriteFile(pngFile, pngMagic, 0600))
+	assert.Equal(t, ".png", resolvedImageExt("https://sns-img-bd.xhscdn.com/extensionless-token", pngFile))
+}

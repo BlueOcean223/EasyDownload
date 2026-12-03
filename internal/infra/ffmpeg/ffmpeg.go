@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 )
 
@@ -273,13 +274,19 @@ func (fm *FFmpegManager) MergeWithContext(ctx context.Context, videoPath, audioP
 
 	logger.Debug("Merging video and audio: %s + %s -> %s", videoPath, audioPath, outputPath)
 
-	cmd := exec.CommandContext(ctx, ffmpegPath,
+	args := []string{
 		"-i", videoPath,
 		"-i", audioPath,
+		"-map", "0:v:0",
+		"-map", "1:a:0",
 		"-c", "copy",
-		"-y",
-		outputPath,
-	)
+	}
+	if strings.EqualFold(filepath.Ext(outputPath), ".mp4") {
+		args = append(args, "-movflags", "+faststart")
+	}
+	args = append(args, "-y", outputPath)
+
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 	applyNoWindow(cmd)
 
 	output, err := cmd.CombinedOutput()
@@ -319,15 +326,21 @@ func (fm *FFmpegManager) MergeWithDecryptionWithContext(ctx context.Context, vid
 
 	logger.Debug("Merging DRM video and audio: %s + %s -> %s", videoPath, audioPath, outputPath)
 
-	cmd := exec.CommandContext(ctx, ffmpegPath,
+	args := []string{
 		"-decryption_key", decryptionKey,
 		"-i", videoPath,
 		"-decryption_key", decryptionKey,
 		"-i", audioPath,
+		"-map", "0:v:0",
+		"-map", "1:a:0",
 		"-c", "copy",
-		"-y",
-		outputPath,
-	)
+	}
+	if strings.EqualFold(filepath.Ext(outputPath), ".mp4") {
+		args = append(args, "-movflags", "+faststart")
+	}
+	args = append(args, "-y", outputPath)
+
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 	applyNoWindow(cmd)
 
 	output, err := cmd.CombinedOutput()

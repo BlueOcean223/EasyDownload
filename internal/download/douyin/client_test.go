@@ -1,6 +1,7 @@
 package douyin
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -992,5 +993,190 @@ func TestClientProbeRatioStreamsWhenBitRateURLsEmpty(t *testing.T) {
 		if item.Streams[i].QualityKey != expected {
 			t.Fatalf("expected stream[%d] to be %s, got %s", i, expected, item.Streams[i].QualityKey)
 		}
+	}
+}
+
+func TestParseSharePageItemWithScriptTagAndBracesInString(t *testing.T) {
+	html := `<html><script>if (window._ROUTER_DATA) { console.log("skip"); }
+window._ROUTER_DATA = {"loaderData":{"video_page":{"videoInfoRes":{"status_code":0,"item_list":[{"aweme_id":"9001","desc":"title with </script> and }; \"quoted\"","aweme_type":0,"author":{"nickname":"bob","uid":"u1"},"duration":5000,"video":{"duration":5000,"cover":{"url_list":["https://example.com/c.jpg"]},"play_addr":{"url_list":["https://example.com/play/v.mp4"],"width":720,"height":1280}}}]}}}};</script></html>`
+
+	item, err := parseSharePageItem([]byte(html))
+	if err != nil {
+		t.Fatalf("parseSharePageItem returned error: %v", err)
+	}
+	if item.AwemeID != "9001" {
+		t.Fatalf("expected aweme_id 9001, got %s", item.AwemeID)
+	}
+	if item.Desc != `title with </script> and }; "quoted"` {
+		t.Fatalf("unexpected desc: %q", item.Desc)
+	}
+}
+
+func TestClientSharePageRegistersTTWIDAndRetries(t *testing.T) {
+	var ttwidCalls int
+	var shareCalls int
+	var apiCalled bool
+	var ts *httptest.Server
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/ttwid/union/register/":
+			ttwidCalls++
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var payload map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if payload["region"] != "cn" || payload["service"] != "www.ixigua.com" || payload["union"] != true {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "ttwid", Value: "anon-ttwid-token", Path: "/"})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status_code":0}`))
+		case strings.HasPrefix(r.URL.Path, "/share/video/"):
+			shareCalls++
+			if !strings.Contains(r.Header.Get("Cookie"), "ttwid=anon-ttwid-token") {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = io.WriteString(w, `<html><body>missing router data</body></html>`)
+				return
+			}
+			shareResponse := fmt.Sprintf(`{"status_code":0,"item_list":[{"aweme_id":"tt1","desc":"ttwid recovered","aweme_type":0,"author":{"nickname":"bob","uid":"u1"},"duration":1000,"video":{"duration":1000,"cover":{"url_list":["%s/cover.jpg"]},"play_addr":{"url_list":["%s/media/v.mp4"],"width":720,"height":1280}}}]}`, ts.URL, ts.URL)
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprintf(w, `<html><script>window._ROUTER_DATA = {"loaderData":{"video_page":{"videoInfoRes":%s}}};</script></html>`, shareResponse)
+		case strings.HasPrefix(r.URL.Path, "/media/"):
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Range", "bytes 0-1/4321")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("ok"))
+		default:
+			if r.URL.Query().Get("aweme_id") != "" {
+				apiCalled = true
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := newTestClient(ts)
+	client.SetTTWIDURL(ts.URL + "/ttwid/union/register/")
+
+	item, err := client.GetItemInfo("tt1")
+	if err != nil {
+		t.Fatalf("GetItemInfo returned error: %v", err)
+	}
+	if ttwidCalls != 1 {
+		t.Fatalf("expected 1 ttwid registration, got %d", ttwidCalls)
+	}
+	if shareCalls != 2 {
+		t.Fatalf("expected 2 share page attempts (initial + retry), got %d", shareCalls)
+	}
+	if apiCalled {
+		t.Fatal("expected share page ttwid retry to succeed without calling web detail API")
+	}
+	if item.ID != "tt1" || item.Title != "ttwid recovered" {
+		t.Fatalf("unexpected item: %+v", item)
+	}
+}
+
+func TestClientProbeRatioStreamsCapsAtSourceResolution(t *testing.T) {
+	const response720p = `{"status_code":0,"item_list":[{"aweme_id":"cap720","desc":"720p source","aweme_type":0,"author":{"nickname":"bob","uid":"u1"},"duration":15000,"video":{"duration":15000,"width":720,"height":1280,"cover":{"url_list":["https://example.com/cover.jpg"]},"play_addr":{"url_list":["https://example.com/playwm/base"],"width":720,"height":1280,"uri":"v0200fg10000cap720"}}}]}`
+
+	var probedRatios []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/aweme/v1/play/") {
+			ratio := r.URL.Query().Get("ratio")
+			probedRatios = append(probedRatios, ratio)
+			sizes := map[string]string{
+				"720p": "200",
+				"540p": "100",
+			}
+			size := sizes[ratio]
+			if size == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Range", "bytes 0-1/"+size)
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("ok"))
+			return
+		}
+		if r.URL.Query().Get("aweme_id") != "" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, response720p)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	client := newTestClient(ts)
+	client.playBaseURL = ts.URL + "/aweme/v1/play/"
+
+	item, err := client.GetItemInfo("cap720")
+	if err != nil {
+		t.Fatalf("GetItemInfo returned error: %v", err)
+	}
+	for _, r := range probedRatios {
+		if r == "1080p" {
+			t.Fatalf("expected 1080p not to be probed for 720x1280 source, probed=%v", probedRatios)
+		}
+	}
+	if len(item.Streams) != 2 || item.Streams[0].QualityKey != "720p" || item.Streams[1].QualityKey != "540p" {
+		t.Fatalf("unexpected streams: %+v", item.Streams)
+	}
+}
+
+func TestClientWebDetailAPIParamsAndHeaders(t *testing.T) {
+	c := NewClient()
+	built, err := c.buildItemInfoURL("7321234567890123456")
+	if err != nil {
+		t.Fatalf("buildItemInfoURL error: %v", err)
+	}
+	if !strings.HasPrefix(built, "https://www.douyin.com/aweme/v1/web/aweme/detail/?") {
+		t.Fatalf("expected www.douyin.com web detail endpoint, got %s", built)
+	}
+	if !strings.Contains(built, "channel=channel_pc_web") {
+		t.Fatalf("expected channel=channel_pc_web in URL, got %s", built)
+	}
+
+	var seenUA, seenReferer, seenChannel, seenSecFetchMode string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/share/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		seenUA = r.Header.Get("User-Agent")
+		seenReferer = r.Header.Get("Referer")
+		seenSecFetchMode = r.Header.Get("Sec-Fetch-Mode")
+		seenChannel = r.URL.Query().Get("channel")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, videoDetailResponse)
+	}))
+	defer ts.Close()
+
+	client := newTestClient(ts)
+	item, err := client.GetItemInfo("123456")
+	if err != nil {
+		t.Fatalf("GetItemInfo error: %v", err)
+	}
+	if item.ID != "123456" {
+		t.Fatalf("unexpected item ID: %s", item.ID)
+	}
+	if seenUA != defaultDesktopUserAgent {
+		t.Fatalf("expected desktop UA on web detail fallback, got %q", seenUA)
+	}
+	if seenReferer != "https://www.douyin.com/video/123456" {
+		t.Fatalf("expected video-specific referer, got %q", seenReferer)
+	}
+	if seenSecFetchMode != "cors" {
+		t.Fatalf("expected Sec-Fetch-Mode=cors, got %q", seenSecFetchMode)
+	}
+	if seenChannel != "channel_pc_web" {
+		t.Fatalf("expected channel_pc_web, got %q", seenChannel)
 	}
 }

@@ -1,11 +1,13 @@
 // Package xiaohongshu provides content downloading functionality for XiaoHongShu (小红书).
 //
 // This package implements the XiaoHongShu content parser and downloader, which supports:
-//   - Parsing XiaoHongShu share URLs and extracting note metadata
-//   - Downloading videos with codec/weight-aware quality selection
+//   - Parsing XiaoHongShu share URLs (xiaohongshu.com, rednote.com, xhslink.com, xhslink.cn) and bare 24-hex note IDs
+//   - String-aware lexical JS-to-JSON extraction of window.__INITIAL_STATE__
+//   - Downloading videos with originVideoKey watermark-free priority and codec/weight-aware quality selection
 //   - Byte-equivalent backup CDN mirrors with validator-aware resume
-//   - Downloading image albums with resumable support and image URL fallback
-//   - ZIP packaging for album downloads, including Live Photo video sidecars when present
+//   - Upgrading album images to watermark-free originals via concurrent HEAD probing with backup URL fallback
+//   - Sniffing downloaded image magic bytes and CDN directives for accurate ZIP entry extensions
+//   - ZIP packaging for album downloads, including Live Photo video sidecars when livePhoto is true
 //   - Platform adapter integration for unified task management
 //
 // Supported Content Types:

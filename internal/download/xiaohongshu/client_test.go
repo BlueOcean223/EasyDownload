@@ -448,6 +448,11 @@ func TestJsToJSON(t *testing.T) {
 			input:    `{"key": "value", "num": 123}`,
 			expected: `{"key": "value", "num": 123}`,
 		},
+		{
+			name:     "preserves undefined and commas inside strings while sanitizing new Set/Map and control chars",
+			input:    "{\"desc\": \"literal undefined, void 0,\nline2\", \"seen\": new Set([\"a\"]), \"meta\": new Map(),}",
+			expected: `{"desc": "literal undefined, void 0,\nline2", "seen": [], "meta": []}`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -456,4 +461,100 @@ func TestJsToJSON(t *testing.T) {
 			assert.Equal(t, tt.expected, string(result))
 		})
 	}
+}
+
+func TestClientOriginVideoKeyAndFallbackLookup(t *testing.T) {
+	const noteID = "0123456789abcdef01234572"
+	state := fmt.Sprintf(`{
+  "note": {
+    "noteDetailMap": {
+      "aliased-key": {
+        "note": {
+          "noteId": %q,
+          "type": "video",
+          "title": "origin-video",
+          "seen": new Set(),
+          "video": {
+            "consumer": { "originVideoKey": "stream/origin-key.mp4" },
+            "media": {
+              "stream": {
+                "h264": [{"qualityType": "HD", "masterUrl": "https://example.com/hd.mp4", "width": 1080, "height": 1920}]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`, noteID)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, wrapInitialState(state))
+	}))
+	defer ts.Close()
+
+	c := newTestClient(ts)
+	c.SetOriginVideoBase("https://sns-video-bd.xhscdn.com/")
+	item, err := c.GetNoteInfo(noteID)
+	require.NoError(t, err)
+	require.Len(t, item.Streams, 2)
+	assert.Equal(t, "origin", item.Streams[0].QualityKey)
+	assert.Equal(t, "https://sns-video-bd.xhscdn.com/stream/origin-key.mp4", item.Streams[0].URL)
+	assert.Equal(t, []string{"https://example.com/hd.mp4"}, item.Streams[0].BackupURLs)
+	assert.Equal(t, 1080, item.Streams[0].Width)
+	assert.Equal(t, 1920, item.Streams[0].Height)
+}
+
+func TestClientUpgradesOriginalImagesAndGuardsLivePhoto(t *testing.T) {
+	const noteID = "0123456789abcdef01234573"
+	var ts *httptest.Server
+	state := fmt.Sprintf(`{
+  "note": {
+    "noteDetailMap": {
+      %q: {
+        "note": {
+          "title": "album",
+          "imageList": [
+            {
+              "urlDefault": "https://sns-webpic-qc.xhscdn.com/2026/a/token-ok!nd_dft_wlteh_webp_3",
+              "fileId": "token-ok",
+              "livePhoto": false,
+              "stream": {"h264": [{"masterUrl": "https://example.com/not-live.mp4"}]}
+            },
+            {
+              "urlDefault": "https://sns-webpic-qc.xhscdn.com/2026/a/token-miss!nd_dft_wlteh_webp_3",
+              "fileId": "token-miss"
+            }
+          ]
+        }
+      }
+    }
+  }
+}`, noteID)
+
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/explore/"+noteID:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, wrapInitialState(state))
+		case r.Method == http.MethodHead && r.URL.Path == "/orig/token-ok":
+			w.Header().Set("Content-Type", "image/png")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	c := newTestClient(ts)
+	c.SetOriginalImageBase(ts.URL + "/orig/")
+	item, err := c.GetNoteInfo(noteID)
+	require.NoError(t, err)
+	require.Len(t, item.Images, 2)
+	assert.Equal(t, ts.URL+"/orig/token-ok", item.Images[0].URL)
+	assert.Equal(t, []string{"https://sns-webpic-qc.xhscdn.com/2026/a/token-ok!nd_dft_wlteh_webp_3"}, item.Images[0].BackupURLs)
+	assert.Empty(t, item.Images[0].LivePhotoURL, "livePhoto=false must not emit LivePhotoURL")
+	assert.Equal(t, "https://sns-webpic-qc.xhscdn.com/2026/a/token-miss!nd_dft_wlteh_webp_3", item.Images[1].URL)
+	assert.Equal(t, ts.URL+"/orig/token-ok", item.Cover)
 }

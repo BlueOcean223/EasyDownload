@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -353,16 +354,135 @@ func albumAssetsComplete(tempDir string, index int, img XHSImage) bool {
 
 func mediaExt(raw string, fallback string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err == nil {
-		if ext := path.Ext(u.Path); ext != "" && len(ext) <= 6 {
-			return ext
-		}
+	if err != nil {
+		return fallback
+	}
+	basePath := u.Path
+	directive := ""
+	if bang := strings.LastIndexByte(u.Path, '!'); bang >= 0 {
+		basePath = u.Path[:bang]
+		directive = u.Path[bang+1:]
+	}
+	if ext := formatHintFromTokenStr(directive); ext != "" {
+		return "." + ext
+	}
+	if ext := strings.TrimPrefix(path.Ext(basePath), "."); ext != "" && len(ext) <= 8 && isASCIIAlphaNumeric(ext) {
+		return "." + strings.ToLower(ext)
+	}
+	if ext := formatHintFromQuery(u.RawQuery); ext != "" {
+		return "." + ext
 	}
 	return fallback
 }
 
+func formatHintFromTokenStr(value string) string {
+	if value == "" {
+		return ""
+	}
+	fields := strings.FieldsFunc(value, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
+	})
+	for _, token := range fields {
+		if ext := knownMediaExtension(token); ext != "" {
+			return ext
+		}
+	}
+	return ""
+}
+
+func formatHintFromQuery(query string) string {
+	if query == "" {
+		return ""
+	}
+	segments := strings.FieldsFunc(query, func(r rune) bool {
+		return r == '&' || r == '/' || r == '='
+	})
+	for i := 0; i < len(segments)-1; i++ {
+		if strings.EqualFold(segments[i], "format") {
+			if ext := knownMediaExtension(segments[i+1]); ext != "" {
+				return ext
+			}
+		}
+	}
+	return ""
+}
+
+func knownMediaExtension(token string) string {
+	switch strings.ToLower(strings.TrimSpace(token)) {
+	case "webp":
+		return "webp"
+	case "jpg":
+		return "jpg"
+	case "jpeg":
+		return "jpeg"
+	case "png":
+		return "png"
+	case "gif":
+		return "gif"
+	case "heic":
+		return "heic"
+	case "heif":
+		return "heif"
+	case "avif":
+		return "avif"
+	case "bmp":
+		return "bmp"
+	case "mp4":
+		return "mp4"
+	case "mov":
+		return "mov"
+	case "webm":
+		return "webm"
+	default:
+		return ""
+	}
+}
+
+func isASCIIAlphaNumeric(value string) bool {
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func sniffImageFileExt(filePath string) string {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var buf [512]byte
+	n, err := f.Read(buf[:])
+	if n == 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		return ""
+	}
+	head := buf[:n]
+	if n >= 12 && string(head[4:8]) == "ftyp" {
+		brand := strings.ToLower(string(head[8:12]))
+		switch {
+		case strings.HasPrefix(brand, "avif"), strings.HasPrefix(brand, "avis"):
+			return ".avif"
+		case strings.HasPrefix(brand, "heic"), strings.HasPrefix(brand, "heix"), strings.HasPrefix(brand, "hevc"):
+			return ".heic"
+		case strings.HasPrefix(brand, "mif1"), strings.HasPrefix(brand, "msf1"):
+			return ".heif"
+		}
+	}
+	return imageExtFromContentType(http.DetectContentType(head))
+}
+
 func imageExt(raw string) string {
 	return mediaExt(raw, ".jpg")
+}
+
+func resolvedImageExt(raw, tempFilePath string) string {
+	if ext := sniffImageFileExt(tempFilePath); ext != "" {
+		return ext
+	}
+	return imageExt(raw)
 }
 
 func videoExt(raw string) string {
@@ -459,9 +579,10 @@ func writeAlbumZip(destPath, tempDir string, images []XHSImage, indices []int) (
 		if idx < 0 || idx >= len(images) {
 			return fmt.Errorf("index out of range: %d", idx)
 		}
+		imageTempPath := utils.AlbumImageTempPath(tempDir, idx)
 		files = append(files, utils.ZipFile{
-			Path: utils.AlbumImageTempPath(tempDir, idx),
-			Name: fmt.Sprintf("%03d%s", idx+1, imageExt(images[idx].URL)),
+			Path: imageTempPath,
+			Name: fmt.Sprintf("%03d%s", idx+1, resolvedImageExt(images[idx].URL, imageTempPath)),
 		})
 		if strings.TrimSpace(images[idx].LivePhotoURL) != "" {
 			files = append(files, utils.ZipFile{

@@ -33,27 +33,28 @@ var (
 	ErrAPIError = errors.New("douyin api error")
 	// errIncompleteItem indicates that one fetch path found the item but did not expose usable media.
 	errIncompleteItem = errors.New("douyin item incomplete")
+	// errRouterDataNotFound indicates that the SSR share page did not embed window._ROUTER_DATA.
+	errRouterDataNotFound = errors.New("douyin share page router data not found")
 )
 
 // Default values for API requests.
 const (
-	// defaultUserAgent mimics an iPhone Safari browser for API compatibility.
+	// defaultUserAgent mimics an iPhone Safari browser for mobile share-page compatibility.
 	defaultUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1"
-	// defaultBaseURL is the primary API endpoint for fetching video details.
-	defaultBaseURL = "https://www.iesdouyin.com/aweme/v1/web/aweme/detail/"
+	// defaultDesktopUserAgent mimics desktop Chrome for the web aweme detail endpoint.
+	defaultDesktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+	// defaultBaseURL is the web detail API endpoint for fetching video details.
+	defaultBaseURL = "https://www.douyin.com/aweme/v1/web/aweme/detail/"
 	// defaultPlayURL is the play endpoint used for ratio probing.
 	defaultPlayURL = "https://aweme.snssdk.com/aweme/v1/play/"
+	// defaultTTWIDURL registers an anonymous ByteDance ttwid cookie when share SSR omits router data.
+	defaultTTWIDURL = "https://ttwid.bytedance.com/ttwid/union/register/"
 )
-
-// shareRouterDataPattern matches the embedded JSON data in Douyin share pages.
-// The share page embeds video info in a <script> tag as window._ROUTER_DATA = {...};
-// This regex captures the JSON object for parsing.
-var shareRouterDataPattern = regexp.MustCompile(`(?s)window\._ROUTER_DATA\s*=\s*({.*?})\s*;?\s*</script>`)
 
 // Client is an API client for fetching Douyin video/album information.
 // It supports multiple methods of fetching data:
-//  1. Share page HTML parsing (preferred method)
-//  2. Direct API endpoint (fallback method)
+//  1. Share page HTML parsing (preferred method, with ttwid retry)
+//  2. Direct web detail API endpoint (fallback method)
 //  3. Slidesinfo endpoint (final fallback for slide/mixed posts)
 type Client struct {
 	httpClient  *http.Client // HTTP client for making requests
@@ -61,6 +62,7 @@ type Client struct {
 	baseURL     string       // Base URL for the video detail API
 	shareBase   string       // Base URL for share page fallback
 	playBaseURL string       // Base URL for ratio probing
+	ttwidURL    string       // Endpoint for registering anonymous ttwid cookie
 }
 
 // NewClient creates a new Client with default settings.
@@ -88,6 +90,7 @@ func NewClientWithClient(client *http.Client) *Client {
 		baseURL:     defaultBaseURL,
 		shareBase:   "https://www.iesdouyin.com/share",
 		playBaseURL: defaultPlayURL,
+		ttwidURL:    defaultTTWIDURL,
 	}
 }
 
@@ -127,13 +130,24 @@ func (c *Client) SetBaseURL(baseURL string) {
 }
 
 // SetShareBaseURL sets a custom base URL for the share page fallback.
-// Empty strings are ignored.
+// Empty strings are ignored. When pointed at a non-Douyin host (such as a local
+// mock test server), automatic external ttwid registration is disabled unless
+// re-enabled explicitly via SetTTWIDURL.
 func (c *Client) SetShareBaseURL(baseURL string) {
 	baseURL = strings.TrimSpace(baseURL)
 	if baseURL == "" {
 		return
 	}
 	c.shareBase = baseURL
+	if u, err := url.Parse(baseURL); err == nil && u.Hostname() != "" && !isDouyinContentDomain(u.Hostname()) {
+		c.ttwidURL = ""
+	}
+}
+
+// SetTTWIDURL sets the endpoint used to register an anonymous ttwid cookie when
+// share SSR pages omit window._ROUTER_DATA. Pass an empty string to disable.
+func (c *Client) SetTTWIDURL(rawURL string) {
+	c.ttwidURL = strings.TrimSpace(rawURL)
 }
 
 // GetItemInfo fetches detailed information about a Douyin video or album.
@@ -237,8 +251,8 @@ func (c *Client) fetchContentSize(client *http.Client, rawURL string) int64 {
 	return 0
 }
 
-// fetchItemInfoAPI fetches video/album info from the direct API endpoint.
-// API endpoint: https://www.iesdouyin.com/aweme/v1/web/aweme/detail/?aweme_id=xxx
+// fetchItemInfoAPI fetches video/album info from the direct web detail API endpoint.
+// API endpoint: https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=xxx
 func (c *Client) fetchItemInfoAPI(awemeID string) (*DouyinItem, error) {
 	client := c.httpClient
 	if client == nil {
@@ -254,7 +268,7 @@ func (c *Client) fetchItemInfoAPI(awemeID string) (*DouyinItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.applyHeaders(req)
+	c.applyWebDetailHeaders(req, awemeID)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -314,7 +328,8 @@ func (c *Client) fetchItemInfoAPI(awemeID string) (*DouyinItem, error) {
 }
 
 // fetchItemInfoFromSharePage fetches video/album info by parsing the share page HTML.
-// It tries both /video/ and /note/ URL patterns.
+// It tries both /video/ and /note/ URL patterns. If the share page omits
+// window._ROUTER_DATA, it registers an anonymous ttwid cookie once and retries.
 func (c *Client) fetchItemInfoFromSharePage(awemeID string) (*DouyinItem, error) {
 	shareBase := strings.TrimRight(strings.TrimSpace(c.shareBase), "/")
 	if shareBase == "" {
@@ -323,9 +338,18 @@ func (c *Client) fetchItemInfoFromSharePage(awemeID string) (*DouyinItem, error)
 	// Try both video and note share page URLs.
 	// Videos use /share/video/, notes (image posts) use /share/note/.
 	var firstErr error
+	var ttwidCookie string
+	var ttwidAttempted bool
 	for _, kind := range []string{"video", "note"} {
 		endpoint := fmt.Sprintf("%s/%s/%s/?app=aweme", shareBase, kind, awemeID)
-		item, err := c.fetchSharePageItem(endpoint)
+		item, err := c.fetchSharePageItem(endpoint, ttwidCookie)
+		if errors.Is(err, errRouterDataNotFound) && !ttwidAttempted && strings.TrimSpace(c.ttwidURL) != "" {
+			ttwidAttempted = true
+			if cookie := c.registerTTWIDCookie(); cookie != "" {
+				ttwidCookie = cookie
+				item, err = c.fetchSharePageItem(endpoint, ttwidCookie)
+			}
+		}
 		if err == nil {
 			return c.buildDouyinItem(*item), nil
 		}
@@ -437,7 +461,7 @@ func (c *Client) shareOrigin() (string, error) {
 
 // fetchSharePageItem fetches and parses a single share page.
 // The share page contains embedded JSON data in a script tag that we parse.
-func (c *Client) fetchSharePageItem(endpoint string) (*itemInfoItem, error) {
+func (c *Client) fetchSharePageItem(endpoint, extraCookie string) (*itemInfoItem, error) {
 	client := c.httpClient
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
@@ -448,6 +472,13 @@ func (c *Client) fetchSharePageItem(endpoint string) (*itemInfoItem, error) {
 		return nil, err
 	}
 	c.applyHeaders(req)
+	if extraCookie = strings.TrimSpace(extraCookie); extraCookie != "" {
+		if existing := strings.TrimSpace(req.Header.Get("Cookie")); existing != "" {
+			req.Header.Set("Cookie", existing+"; "+extraCookie)
+		} else {
+			req.Header.Set("Cookie", extraCookie)
+		}
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -477,9 +508,61 @@ func (c *Client) fetchSharePageItem(endpoint string) (*itemInfoItem, error) {
 	return item, nil
 }
 
+// registerTTWIDCookie registers an anonymous ttwid cookie via ByteDance's union
+// register endpoint and returns "ttwid=<token>" if present in Set-Cookie.
+func (c *Client) registerTTWIDCookie() string {
+	endpoint := strings.TrimSpace(c.ttwidURL)
+	if endpoint == "" {
+		return ""
+	}
+	client := c.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	payload := map[string]any{
+		"region":        "cn",
+		"aid":           1768,
+		"needFid":       false,
+		"service":       "www.ixigua.com",
+		"migrate_info":  map[string]string{"ticket": "", "source": "node"},
+		"cbUrlProtocol": "https",
+		"union":         true,
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(rawBody))
+	if err != nil {
+		return ""
+	}
+	ua := strings.TrimSpace(c.userAgent)
+	if ua == "" {
+		ua = defaultUserAgent
+	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return ""
+	}
+	for _, cookie := range resp.Cookies() {
+		if strings.EqualFold(cookie.Name, "ttwid") && strings.TrimSpace(cookie.Value) != "" {
+			return "ttwid=" + strings.TrimSpace(cookie.Value)
+		}
+	}
+	return ""
+}
+
 // buildItemInfoURL constructs the full API URL with required query parameters.
-// Parameters like aid, version_name, device_platform, and os_version are required
-// by the Douyin API to return proper responses.
+// Parameters like aid, version_name, device_platform, channel, and os_version
+// are required by the Douyin web detail API to return proper responses.
 func (c *Client) buildItemInfoURL(awemeID string) (string, error) {
 	baseURL := strings.TrimSpace(c.baseURL)
 	if baseURL == "" {
@@ -494,6 +577,7 @@ func (c *Client) buildItemInfoURL(awemeID string) (string, error) {
 	q.Set("aid", "6383")
 	q.Set("version_name", "23.5.0")
 	q.Set("device_platform", "webapp")
+	q.Set("channel", "channel_pc_web")
 	q.Set("os_version", "2333")
 	u.RawQuery = q.Encode()
 	return u.String(), nil
@@ -511,6 +595,20 @@ func (c *Client) applyHeaders(req *http.Request) {
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 	req.Header.Set("Origin", "https://www.douyin.com")
 	req.Header.Set("Referer", "https://www.douyin.com/")
+}
+
+// applyWebDetailHeaders sets desktop web headers for the aweme detail fallback.
+// A custom User-Agent configured via SetUserAgent is preserved.
+func (c *Client) applyWebDetailHeaders(req *http.Request, awemeID string) {
+	c.applyHeaders(req)
+	ua := strings.TrimSpace(c.userAgent)
+	if ua == "" || ua == defaultUserAgent {
+		req.Header.Set("User-Agent", defaultDesktopUserAgent)
+	}
+	req.Header.Set("Referer", fmt.Sprintf("https://www.douyin.com/video/%s", awemeID))
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
 }
 
 type contentSizeProbe struct {
@@ -584,25 +682,30 @@ func isVideoLikeContentType(contentType string) bool {
 //
 //	window._ROUTER_DATA = {"loaderData": {"video_id_xxx": {"videoInfoRes": {...}}}}
 //
-// This function parses that embedded JSON to extract video information.
+// This function uses a string-aware brace-balanced scanner to extract that
+// embedded JSON object safely even when string literals contain </script> or }.
 func parseSharePageItem(body []byte) (*itemInfoItem, error) {
-	// Use regex to extract the JSON object from the script tag.
-	match := shareRouterDataPattern.FindSubmatch(body)
-	if len(match) < 2 {
-		return nil, fmt.Errorf("douyin share page router data not found")
+	rawJSON, err := extractObjectAfterMarker(body, "window._ROUTER_DATA")
+	if err != nil {
+		return nil, err
 	}
 
 	// Parse the outer structure containing loaderData.
 	var payload struct {
 		LoaderData map[string]json.RawMessage `json:"loaderData"`
 	}
-	if err := json.Unmarshal(match[1], &payload); err != nil {
+	if err := json.Unmarshal(rawJSON, &payload); err != nil {
 		return nil, err
 	}
 
-	// Search through loaderData entries for videoInfoRes.
-	// The key is dynamic (contains video ID), so we iterate over all entries.
-	for _, raw := range payload.LoaderData {
+	// Search through loaderData entries in deterministic key order for videoInfoRes.
+	keys := make([]string, 0, len(payload.LoaderData))
+	for k := range payload.LoaderData {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		raw := payload.LoaderData[k]
 		var container struct {
 			VideoInfoRes *itemInfoResponse `json:"videoInfoRes"`
 		}
@@ -616,6 +719,72 @@ func parseSharePageItem(body []byte) (*itemInfoItem, error) {
 	}
 
 	return nil, ErrItemNotFound
+}
+
+// extractObjectAfterMarker locates `marker = { ... }` in body and returns the
+// balanced JSON object slice, ignoring braces inside double-quoted strings.
+func extractObjectAfterMarker(body []byte, marker string) ([]byte, error) {
+	markerBytes := []byte(marker)
+	searchFrom := 0
+	for searchFrom < len(body) {
+		rel := bytes.Index(body[searchFrom:], markerBytes)
+		if rel < 0 {
+			return nil, errRouterDataNotFound
+		}
+		pos := searchFrom + rel + len(markerBytes)
+		searchFrom = pos
+
+		for pos < len(body) && isJSONSpace(body[pos]) {
+			pos++
+		}
+		if pos >= len(body) || body[pos] != '=' {
+			continue
+		}
+		pos++
+		for pos < len(body) && isJSONSpace(body[pos]) {
+			pos++
+		}
+		if pos >= len(body) || body[pos] != '{' {
+			continue
+		}
+
+		start := pos
+		depth := 0
+		inString := false
+		escaped := false
+		for i := start; i < len(body); i++ {
+			b := body[i]
+			if inString {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if b == '\\' {
+					escaped = true
+				} else if b == '"' {
+					inString = false
+				}
+				continue
+			}
+			switch b {
+			case '"':
+				inString = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					return body[start : i+1], nil
+				}
+			}
+		}
+		return nil, errRouterDataNotFound
+	}
+	return nil, errRouterDataNotFound
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 // itemInfoResponse represents the legacy API response format with item_list array.
@@ -740,9 +909,13 @@ func (c *Client) probeRatioStreams(uri string, sourceW, sourceH int) []Stream {
 	}
 
 	ratios := []string{"1080p", "720p", "540p", "480p", "360p"}
+	maxSourceRes := resolutionValue(sourceW, sourceH)
 	streams := make([]Stream, 0, len(ratios))
 	seenSizes := make(map[int64]struct{}, len(ratios))
 	for _, ratio := range ratios {
+		if maxSourceRes > 0 && qualityRank(ratio) > maxSourceRes {
+			continue
+		}
 		playURL := c.buildPlayURL(uri, ratio)
 		if playURL == "" {
 			continue
