@@ -692,7 +692,7 @@ async function clearLogs() {
         <div class="space-y-2">
           <div class="flex items-center justify-between">
             <span class="text-sm text-text-secondary">版本</span>
-            <span class="text-sm">{{ store.appInfo?.version || '1.0.0' }}</span>
+            <span class="text-sm">{{ store.appInfo?.version || '1.1.0' }}</span>
           </div>
           <div class="flex items-center justify-between">
             <span class="text-sm text-text-secondary">技术栈</span>
