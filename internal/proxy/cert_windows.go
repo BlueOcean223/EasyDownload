@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -15,6 +16,9 @@ import (
 // IsCertInstalled checks if the CA certificate is installed in the system trust store
 // using Windows CryptoAPI. Checks both LocalMachine and CurrentUser stores.
 func (cm *CertManager) IsCertInstalled() bool {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
 	// Load our certificate to get its data for comparison
 	certPEM, err := os.ReadFile(cm.CertPath)
 	if err != nil {
@@ -104,6 +108,9 @@ func (cm *CertManager) isCertInStore(cert *x509.Certificate, storeLocation uint3
 // InstallCert installs the CA certificate to the system trust store
 // using Windows CryptoAPI. This requires administrator privileges.
 func (cm *CertManager) InstallCert() error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
 	// Read and parse the certificate
 	certPEM, err := os.ReadFile(cm.CertPath)
 	if err != nil {
@@ -163,10 +170,14 @@ func (cm *CertManager) InstallCert() error {
 	return nil
 }
 
-// UninstallCert removes the CA certificate from the system trust store
-// using Windows CryptoAPI. This requires administrator privileges.
+// UninstallCert removes the CA certificate from the Windows ROOT trust stores
+// (checking both LocalMachine and CurrentUser). Only certificates matching our
+// exact DER bytes are deleted.
 func (cm *CertManager) UninstallCert() error {
-	// Read and parse the certificate to get its data
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	// Read and parse the certificate to get its exact DER bytes.
 	certPEM, err := os.ReadFile(cm.CertPath)
 	if err != nil {
 		return fmt.Errorf("failed to read certificate file: %w", err)
@@ -182,35 +193,58 @@ func (cm *CertManager) UninstallCert() error {
 		return fmt.Errorf("failed to parse certificate: %w", err)
 	}
 
-	// Open the LocalMachine Root certificate store
+	var deletedAny bool
+	var firstErr error
+	for _, loc := range []uint32{
+		windows.CERT_SYSTEM_STORE_LOCAL_MACHINE,
+		windows.CERT_SYSTEM_STORE_CURRENT_USER,
+	} {
+		deleted, storeErr := cm.uninstallCertFromStore(cert, loc)
+		if deleted {
+			deletedAny = true
+		}
+		if storeErr != nil && firstErr == nil {
+			firstErr = storeErr
+		}
+	}
+
+	if deletedAny {
+		return nil
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return fmt.Errorf("certificate not found in store")
+}
+
+func (cm *CertManager) uninstallCertFromStore(cert *x509.Certificate, storeLocation uint32) (bool, error) {
 	rootStorePtr, err := windows.UTF16PtrFromString("ROOT")
 	if err != nil {
-		return fmt.Errorf("failed to create store name: %w", err)
+		return false, fmt.Errorf("failed to create store name: %w", err)
 	}
 
 	store, err := windows.CertOpenStore(
 		windows.CERT_STORE_PROV_SYSTEM,
 		0,
 		0,
-		windows.CERT_SYSTEM_STORE_LOCAL_MACHINE,
+		storeLocation,
 		uintptr(unsafe.Pointer(rootStorePtr)),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to open certificate store (需要管理员权限): %w", err)
+		return false, fmt.Errorf("failed to open certificate store (需要管理员权限): %w", err)
 	}
 	defer windows.CertCloseStore(store, 0)
 
-	// Search for our certificate by subject name
 	subjectPtr, err := windows.UTF16PtrFromString(cert.Subject.CommonName)
 	if err != nil {
-		return fmt.Errorf("failed to create subject name: %w", err)
+		return false, fmt.Errorf("failed to create subject name: %w", err)
 	}
 
-	// Find and delete all matching certificates
 	deleted := false
+	var deleteErr error
 	var prevContext *windows.CertContext
 	for {
-		certContext, err := windows.CertFindCertificateInStore(
+		certContext, findErr := windows.CertFindCertificateInStore(
 			store,
 			windows.X509_ASN_ENCODING|windows.PKCS_7_ASN_ENCODING,
 			0,
@@ -218,31 +252,37 @@ func (cm *CertManager) UninstallCert() error {
 			unsafe.Pointer(subjectPtr),
 			prevContext,
 		)
-		if err != nil || certContext == nil {
+		if findErr != nil || certContext == nil {
 			break
 		}
 
-		// Duplicate the context before deleting (CertDeleteCertificateFromStore frees the context)
+		storedCertData := unsafe.Slice(certContext.EncodedCert, certContext.Length)
+		if !bytes.Equal(storedCertData, cert.Raw) {
+			prevContext = certContext
+			continue
+		}
+
+		// Duplicate before deleting because CertDeleteCertificateFromStore frees its input context.
 		dupContext := windows.CertDuplicateCertificateContext(certContext)
 		if dupContext == nil {
 			prevContext = certContext
 			continue
 		}
 
-		// Delete the certificate from store
-		err = windows.CertDeleteCertificateFromStore(dupContext)
-		if err == nil {
-			deleted = true
+		if err := windows.CertDeleteCertificateFromStore(dupContext); err != nil {
+			if deleteErr == nil {
+				deleteErr = fmt.Errorf("failed to delete certificate from store (需要管理员权限): %w", err)
+			}
+			// Keep advancing prevContext so we never spin forever on an undeletable match.
+			prevContext = certContext
+			continue
 		}
 
-		// Don't update prevContext since we deleted this one
-		// The next search will start fresh
+		deleted = true
+		// Free certContext before resetting prevContext to nil for a clean re-scan.
+		_ = windows.CertFreeCertificateContext(certContext)
 		prevContext = nil
 	}
 
-	if !deleted {
-		return fmt.Errorf("certificate not found in store")
-	}
-
-	return nil
+	return deleted, deleteErr
 }

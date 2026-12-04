@@ -57,9 +57,11 @@ type App struct {
 	detectionStore     detection.Store
 	settingsModule     *settings.Module
 	settingsRuntimeMu  sync.Mutex
+	douyinInitMu       sync.Mutex
 
 	// Close behavior
 	quitRequested atomic.Bool
+	shuttingDown  atomic.Bool
 }
 
 type appFFmpegLocator struct{ manager *ffmpeg.FFmpegManager }
@@ -321,6 +323,39 @@ func (a *App) initTray() {
 
 // shutdown is called when the app is closing
 func (a *App) shutdown(ctx context.Context) {
+	a.shuttingDown.Store(true)
+
+	// Cancel any active Douyin comment scan first so subprocesses exit promptly.
+	a.douyinInitMu.Lock()
+	comments := a.douyinComments
+	a.douyinInitMu.Unlock()
+	if comments != nil {
+		comments.CancelActive()
+	}
+
+	// Stop internal API server before tearing down proxy/downloads.
+	if a.internalAPI != nil {
+		_ = a.internalAPI.Stop()
+	}
+
+	// Disable system proxy BEFORE stopping the local proxy server so OS traffic
+	// never hits a dead proxy listener during shutdown. Serialize with StartProxy/StopProxy.
+	a.settingsRuntimeMu.Lock()
+	if a.systemProxy != nil {
+		if err := a.systemProxy.Disable(); err != nil {
+			logger.Warn("Failed to disable system proxy on shutdown: %v", err)
+		}
+	}
+	if a.proxyServer != nil && a.proxyServer.IsRunning() {
+		_ = a.proxyServer.Stop()
+	}
+	a.settingsRuntimeMu.Unlock()
+
+	// Stop tray manager
+	if a.trayManager != nil {
+		a.trayManager.Stop()
+	}
+
 	if a.downloadManager != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		result := a.downloadManager.Shutdown(shutdownCtx)
@@ -331,24 +366,6 @@ func (a *App) shutdown(ctx context.Context) {
 		if err := a.downloadManager.SaveState(); err != nil {
 			logger.Warn("Failed to save download state on shutdown: %v", err)
 		}
-	}
-
-	// Stop tray manager
-	if a.trayManager != nil {
-		a.trayManager.Stop()
-	}
-
-	// Stop services
-	if a.proxyServer != nil && a.proxyServer.IsRunning() {
-		a.proxyServer.Stop()
-	}
-
-	if a.systemProxy != nil {
-		a.systemProxy.Disable()
-	}
-
-	if a.internalAPI != nil {
-		a.internalAPI.Stop()
 	}
 
 	logger.Debug("App shutdown complete")
@@ -703,6 +720,10 @@ func (a *App) StartProxy() error {
 	a.settingsRuntimeMu.Lock()
 	defer a.settingsRuntimeMu.Unlock()
 
+	if a.shuttingDown.Load() {
+		return fmt.Errorf("application is shutting down")
+	}
+
 	current := a.currentSettings()
 	if err := prepareProxyRuntimeForStart(a.proxyServer, current); err != nil {
 		return fmt.Errorf("prepare proxy listener: %w", err)
@@ -767,12 +788,12 @@ func (a *App) IsCertInstalled() bool {
 
 // InstallCert installs the CA certificate to the system trust store
 func (a *App) InstallCert() error {
-	// Generate CA certificate if not exists
-	if !a.certManager.CertExists() {
-		logger.Info("Generating CA certificate...")
-		if err := a.certManager.GenerateCACert(); err != nil {
-			return fmt.Errorf("failed to generate CA certificate: %w", err)
-		}
+	if a.certManager == nil {
+		return fmt.Errorf("certificate manager is not initialized")
+	}
+	// Atomically ensure CA certificate exists before installing.
+	if err := a.certManager.EnsureCACert(); err != nil {
+		return fmt.Errorf("failed to generate CA certificate: %w", err)
 	}
 
 	err := a.certManager.InstallCert()
@@ -786,6 +807,16 @@ func (a *App) InstallCert() error {
 
 // UninstallCert removes the CA certificate from the system trust store
 func (a *App) UninstallCert() error {
+	if a.certManager == nil {
+		return fmt.Errorf("certificate manager is not initialized")
+	}
+	a.settingsRuntimeMu.Lock()
+	proxyRunning := a.proxyServer != nil && a.proxyServer.IsRunning()
+	a.settingsRuntimeMu.Unlock()
+	if proxyRunning {
+		return fmt.Errorf("请先停止代理服务再卸载 CA 证书")
+	}
+
 	err := a.certManager.UninstallCert()
 	if err == nil {
 		// Cache the uninstallation status immediately
@@ -1227,16 +1258,38 @@ func (a *App) DownloadDouyinAlbumPartial(shareText string, indices []int) (strin
 	return id, nil
 }
 
-// GetDouyinCLIStatus returns whether douyin-open-cli is installed and authorized.
-func (a *App) GetDouyinCLIStatus() (*douyincli.AuthStatus, error) {
+func (a *App) ensureDouyinCLIManager() *douyincli.Manager {
+	a.douyinInitMu.Lock()
+	defer a.douyinInitMu.Unlock()
 	if a.douyinCLIManager == nil {
 		a.douyinCLIManager = douyincli.NewManager()
 	}
+	return a.douyinCLIManager
+}
+
+func (a *App) ensureDouyinComments() *douyin.CommentScanner {
+	a.douyinInitMu.Lock()
+	defer a.douyinInitMu.Unlock()
+	if a.douyinComments == nil {
+		if a.douyinCLIManager == nil {
+			a.douyinCLIManager = douyincli.NewManager()
+		}
+		if a.douyinParser == nil {
+			a.douyinParser = douyin.NewParser()
+		}
+		a.douyinComments = douyin.NewCommentScanner(a.douyinParser, a.douyinCLIManager)
+	}
+	return a.douyinComments
+}
+
+// GetDouyinCLIStatus returns whether douyin-open-cli is installed and authorized.
+func (a *App) GetDouyinCLIStatus() (*douyincli.AuthStatus, error) {
+	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	status, err := a.douyinCLIManager.Status(ctx)
+	status, err := mgr.Status(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1249,14 +1302,12 @@ func (a *App) GetDouyinCLIStatus() (*douyincli.AuthStatus, error) {
 
 // InstallDouyinCLI locates or installs the official douyin-open-cli binary.
 func (a *App) InstallDouyinCLI() (string, error) {
-	if a.douyinCLIManager == nil {
-		a.douyinCLIManager = douyincli.NewManager()
-	}
+	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	path, err := a.douyinCLIManager.EnsureAvailable(ctx)
+	path, err := mgr.EnsureAvailable(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -1269,57 +1320,43 @@ func (a *App) InstallDouyinCLI() (string, error) {
 
 // BeginDouyinLogin starts a QR code login session via douyin-open-cli.
 func (a *App) BeginDouyinLogin() (*douyincli.QRLoginSession, error) {
-	if a.douyinCLIManager == nil {
-		a.douyinCLIManager = douyincli.NewManager()
-	}
+	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return a.douyinCLIManager.BeginLogin(ctx)
+	return mgr.BeginLogin(ctx)
 }
 
 // PollDouyinLogin checks the pending QR code login state once.
 func (a *App) PollDouyinLogin() (*douyincli.LoginPollResult, error) {
-	if a.douyinCLIManager == nil {
-		a.douyinCLIManager = douyincli.NewManager()
-	}
+	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return a.douyinCLIManager.CompleteLogin(ctx)
+	return mgr.CompleteLogin(ctx)
 }
 
 // DouyinLogout clears the local douyin-open-cli authorization state.
 func (a *App) DouyinLogout() error {
-	if a.douyinCLIManager == nil {
-		a.douyinCLIManager = douyincli.NewManager()
-	}
+	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return a.douyinCLIManager.Logout(ctx)
+	return mgr.Logout(ctx)
 }
 
 // ScanDouyinCommentImages scans comments and reply threads via douyin-open-cli for watermark-free images.
 // Stickers are intentionally excluded. Progress updates are emitted on "douyin:comments:progress".
 func (a *App) ScanDouyinCommentImages(shareText string, opts douyin.CommentScanOptions) (*douyin.CommentScanResult, error) {
-	if a.douyinComments == nil {
-		if a.douyinCLIManager == nil {
-			a.douyinCLIManager = douyincli.NewManager()
-		}
-		if a.douyinParser == nil {
-			a.douyinParser = douyin.NewParser()
-		}
-		a.douyinComments = douyin.NewCommentScanner(a.douyinParser, a.douyinCLIManager)
-	}
+	scanner := a.ensureDouyinComments()
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return a.douyinComments.Scan(ctx, shareText, opts, func(progress douyin.CommentScanProgress) {
+	return scanner.Scan(ctx, shareText, opts, func(progress douyin.CommentScanProgress) {
 		if a.ctx != nil {
 			runtime.EventsEmit(a.ctx, "douyin:comments:progress", progress)
 		}
@@ -1328,17 +1365,23 @@ func (a *App) ScanDouyinCommentImages(shareText string, opts douyin.CommentScanO
 
 // CancelDouyinCommentScan cancels an active comment image scan, if any.
 func (a *App) CancelDouyinCommentScan() {
-	if a.douyinComments != nil {
-		a.douyinComments.CancelActive()
+	a.douyinInitMu.Lock()
+	scanner := a.douyinComments
+	a.douyinInitMu.Unlock()
+	if scanner != nil {
+		scanner.CancelActive()
 	}
 }
 
 // DownloadDouyinCommentImages queues a ZIP download task for scanned comment images (all or selected 0-based indices).
 func (a *App) DownloadDouyinCommentImages(scanID string, selectedIndices []int, dedupe bool) (string, error) {
-	if a.douyinComments == nil {
+	a.douyinInitMu.Lock()
+	scanner := a.douyinComments
+	a.douyinInitMu.Unlock()
+	if scanner == nil {
 		return "", fmt.Errorf("评论扫描器未初始化")
 	}
-	scan, ok := a.douyinComments.LookupScan(scanID)
+	scan, ok := scanner.LookupScan(scanID)
 	if !ok {
 		return "", fmt.Errorf("评论扫描结果已过期，请重新扫描")
 	}

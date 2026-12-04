@@ -4,6 +4,7 @@
 package wechatadapter
 
 import (
+	"math"
 	"strings"
 	"time"
 
@@ -11,18 +12,26 @@ import (
 	"EasyDownload/internal/download/wechat"
 )
 
+const maxFutureSkew = 5 * time.Minute
+
 // FromVideoInfo converts a WeChat boundary DTO into the private detection
 // domain model. Media URLs, request headers and decode keys remain private.
 func FromVideoInfo(video wechat.VideoInfo, observedAt time.Time) detection.Video {
-	seenAt := observedAt.UTC()
-	if seenAt.IsZero() {
-		seenAt = time.Now().UTC()
+	now := observedAt.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
+	seenAt := now
 	if video.TS > 0 {
+		var parsed time.Time
 		if video.TS > 1_000_000_000_000 {
-			seenAt = time.UnixMilli(video.TS).UTC()
+			parsed = time.UnixMilli(video.TS).UTC()
 		} else {
-			seenAt = time.Unix(video.TS, 0).UTC()
+			parsed = time.Unix(video.TS, 0).UTC()
+		}
+		// Prevent untrusted client timestamps from pinning records ahead of eviction.
+		if !parsed.After(now.Add(maxFutureSkew)) {
+			seenAt = parsed
 		}
 	}
 	contentID := strings.TrimSpace(video.ID)
@@ -61,10 +70,14 @@ func FromVideoInfo(video wechat.VideoInfo, observedAt time.Time) detection.Video
 	}
 
 	headers := map[string]string{"Referer": "https://channels.weixin.qq.com/"}
+	fileSize := int64(0)
+	if !math.IsNaN(video.FileSize) && !math.IsInf(video.FileSize, 0) && video.FileSize > 0 && video.FileSize <= float64(math.MaxInt64) {
+		fileSize = int64(video.FileSize)
+	}
 	detected.Candidates = append(detected.Candidates, detection.Resource{
 		ID: "original", URL: video.URL, Headers: headers, DecodeKey: video.DecodeKey,
 		Width: video.Width, Height: video.Height, DurationMS: video.Duration,
-		SizeBytes: int64(video.FileSize), Default: true,
+		SizeBytes: fileSize, Default: true,
 	})
 	seenFormats := make(map[string]struct{}, len(video.Specs)+len(video.FileFormats))
 	for _, spec := range video.Specs {

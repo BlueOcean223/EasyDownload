@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // EmbeddedFS is the interface for embedded file system
@@ -20,12 +21,22 @@ type EmbeddedFS interface {
 	ReadFile(name string) ([]byte, error)
 }
 
-// embeddedFFmpeg holds the embedded FFmpeg binary (to be set by SetEmbeddedFS)
-var embeddedFFmpeg EmbeddedFS
+var (
+	embeddedFFmpegMu sync.RWMutex
+	embeddedFFmpeg   EmbeddedFS
+)
 
 // SetEmbeddedFS sets the embedded file system for FFmpeg extraction
 func SetEmbeddedFS(efs fs.FS) {
+	embeddedFFmpegMu.Lock()
 	embeddedFFmpeg = &fsWrapper{efs}
+	embeddedFFmpegMu.Unlock()
+}
+
+func getEmbeddedFFmpeg() EmbeddedFS {
+	embeddedFFmpegMu.RLock()
+	defer embeddedFFmpegMu.RUnlock()
+	return embeddedFFmpeg
 }
 
 // fsWrapper wraps fs.FS to implement EmbeddedFS
@@ -106,8 +117,7 @@ func (fm *FFmpegManager) IsEmbedded() bool {
 // findFFmpeg searches for FFmpeg in common locations
 func (fm *FFmpegManager) findFFmpeg() string {
 	// First check if we have an extracted embedded version
-	if fm.extractDir != "" {
-		extractedPath := fm.getExtractedPath()
+	if extractedPath := fm.getExtractedPath(); extractedPath != "" {
 		if _, err := os.Stat(extractedPath); err == nil {
 			if fm.verifyFFmpeg(extractedPath) {
 				fm.mu.Lock()
@@ -152,11 +162,17 @@ func (fm *FFmpegManager) findFFmpeg() string {
 
 // getExtractedPath returns the path where embedded FFmpeg should be extracted
 func (fm *FFmpegManager) getExtractedPath() string {
+	fm.mu.RLock()
+	dir := fm.extractDir
+	fm.mu.RUnlock()
+	if dir == "" {
+		return ""
+	}
 	ffmpegName := "ffmpeg"
 	if runtime.GOOS == "windows" {
 		ffmpegName = "ffmpeg.exe"
 	}
-	return filepath.Join(fm.extractDir, ffmpegName)
+	return filepath.Join(dir, ffmpegName)
 }
 
 // verifyFFmpeg checks if the FFmpeg binary exists and is valid
@@ -172,9 +188,10 @@ func (fm *FFmpegManager) verifyFFmpeg(path string) bool {
 		return false
 	}
 
-	// Try to run ffmpeg -version with full absolute path
-	// exec.Command handles absolute paths correctly regardless of working directory
-	cmd := exec.Command(path, "-version")
+	// Try to run ffmpeg -version with a bounded timeout so hung binaries do not stall callers.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "-version")
 	applyNoWindow(cmd)
 	// Set working directory to the directory containing ffmpeg
 	cmd.Dir = filepath.Dir(path)
@@ -185,11 +202,15 @@ func (fm *FFmpegManager) verifyFFmpeg(path string) bool {
 
 // ExtractEmbedded extracts the embedded FFmpeg binary to the extract directory
 func (fm *FFmpegManager) ExtractEmbedded() error {
-	if fm.extractDir == "" {
+	fm.mu.RLock()
+	extractDir := fm.extractDir
+	fm.mu.RUnlock()
+	if extractDir == "" {
 		return fmt.Errorf("extract directory not set")
 	}
 
-	if embeddedFFmpeg == nil {
+	efs := getEmbeddedFFmpeg()
+	if efs == nil {
 		return fmt.Errorf("embedded FFmpeg FS not set")
 	}
 
@@ -202,18 +223,18 @@ func (fm *FFmpegManager) ExtractEmbedded() error {
 	embeddedPath := "ffmpeg/" + embeddedName
 
 	// Try to read from embedded FS
-	data, err := embeddedFFmpeg.ReadFile(embeddedPath)
+	data, err := efs.ReadFile(embeddedPath)
 	if err != nil {
 		logger.Debug("No embedded FFmpeg found: %v", err)
 		return fmt.Errorf("embedded FFmpeg not available: %w", err)
 	}
 
 	// Ensure extract directory exists
-	if err := os.MkdirAll(fm.extractDir, 0755); err != nil {
+	if err := os.MkdirAll(extractDir, 0755); err != nil {
 		return fmt.Errorf("failed to create extract directory: %w", err)
 	}
 
-	extractPath := fm.getExtractedPath()
+	extractPath := filepath.Join(extractDir, embeddedName)
 
 	// Check if already extracted and valid
 	if _, err := os.Stat(extractPath); err == nil {
@@ -450,7 +471,9 @@ func (fm *FFmpegManager) GetVersion() (string, error) {
 		return "", fmt.Errorf("FFmpeg not available")
 	}
 
-	cmd := exec.Command(ffmpegPath, "-version")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegPath, "-version")
 	applyNoWindow(cmd)
 	output, err := cmd.Output()
 	if err != nil {
@@ -477,8 +500,10 @@ func CopyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer destFile.Close()
 
-	_, err = io.Copy(destFile, sourceFile)
-	return err
+	if _, err := io.Copy(destFile, sourceFile); err != nil {
+		_ = destFile.Close()
+		return err
+	}
+	return destFile.Close()
 }

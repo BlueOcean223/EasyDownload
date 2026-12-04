@@ -82,6 +82,10 @@ func escapeAppleScriptString(s string) string {
 	replacer := strings.NewReplacer(
 		"\\", "\\\\",
 		"\"", "\\\"",
+		"\r", "\\r",
+		"\n", "\\n",
+		"\t", "\\t",
+		"\x00", "",
 	)
 	return replacer.Replace(s)
 }

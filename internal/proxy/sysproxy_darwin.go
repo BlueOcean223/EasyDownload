@@ -7,6 +7,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type proxyEndpointState struct {
@@ -35,6 +36,7 @@ type proxyServiceState struct {
 
 // SystemProxy manages macOS system proxy settings using networksetup.
 type SystemProxy struct {
+	mu             sync.Mutex
 	originalStates map[string]proxyServiceState
 	currentProxy   string
 }
@@ -46,8 +48,41 @@ func NewSystemProxy() *SystemProxy {
 	}
 }
 
+func mergeDarwinBypassDomains(existing []string, required ...string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(required))
+	result := make([]string, 0, len(existing)+len(required))
+	for _, domain := range existing {
+		d := strings.TrimSpace(domain)
+		if d == "" {
+			continue
+		}
+		key := strings.ToLower(d)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, d)
+	}
+	for _, domain := range required {
+		d := strings.TrimSpace(domain)
+		if d == "" {
+			continue
+		}
+		key := strings.ToLower(d)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, d)
+	}
+	return result
+}
+
 // Enable enables web and secure web proxies for all active network services.
 func (sp *SystemProxy) Enable(proxyAddress string) error {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+
 	host, portText, err := net.SplitHostPort(proxyAddress)
 	if err != nil {
 		return fmt.Errorf("invalid proxy address %q: %w", proxyAddress, err)
@@ -65,14 +100,24 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 		return fmt.Errorf("no active macOS network services found")
 	}
 
+	captureOriginal := len(sp.originalStates) == 0
 	states := make(map[string]proxyServiceState, len(services))
 	commands := make([][]string, 0, len(services)*6)
 	for _, service := range services {
-		state, err := readDarwinProxyState(service)
-		if err != nil {
-			return err
+		var existingBypass []string
+		if captureOriginal {
+			state, err := readDarwinProxyState(service)
+			if err != nil {
+				return err
+			}
+			states[service] = state
+			existingBypass = state.BypassDomains
+		} else if prev, ok := sp.originalStates[service]; ok {
+			existingBypass = prev.BypassDomains
 		}
-		states[service] = state
+
+		bypassCmd := []string{"/usr/sbin/networksetup", "-setproxybypassdomains", service}
+		bypassCmd = append(bypassCmd, mergeDarwinBypassDomains(existingBypass, "localhost", "127.0.0.1", "::1")...)
 
 		commands = append(commands,
 			[]string{"/usr/sbin/networksetup", "-setwebproxy", service, host, portText, "off"},
@@ -80,7 +125,7 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 			[]string{"/usr/sbin/networksetup", "-setsocksfirewallproxystate", service, "off"},
 			[]string{"/usr/sbin/networksetup", "-setautoproxystate", service, "off"},
 			[]string{"/usr/sbin/networksetup", "-setproxyautodiscovery", service, "off"},
-			[]string{"/usr/sbin/networksetup", "-setproxybypassdomains", service, "localhost", "127.0.0.1", "::1"},
+			bypassCmd,
 		)
 	}
 
@@ -88,13 +133,18 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 		return err
 	}
 
-	sp.originalStates = states
+	if captureOriginal {
+		sp.originalStates = states
+	}
 	sp.currentProxy = net.JoinHostPort(host, strconv.Itoa(port))
 	return nil
 }
 
 // Disable restores the previous proxy state when possible.
 func (sp *SystemProxy) Disable() error {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+
 	if len(sp.originalStates) == 0 {
 		sp.currentProxy = ""
 		return nil

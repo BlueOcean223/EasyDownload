@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -563,13 +564,35 @@ func Validate(snapshot SettingsSnapshot) error {
 	}
 	if upstreamProxy != "" {
 		u, err := url.Parse(upstreamProxy)
-		if err != nil || u.Host == "" {
+		if err != nil || u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
 			return fmt.Errorf("upstreamProxy must be a valid proxy URL")
 		}
-		switch strings.ToLower(u.Scheme) {
+		scheme := strings.ToLower(u.Scheme)
+		switch scheme {
 		case "http", "https", "socks5", "socks5h":
 		default:
 			return fmt.Errorf("upstreamProxy scheme must be http, https, socks5, or socks5h")
+		}
+		upstreamPort := 0
+		if portText := u.Port(); portText != "" {
+			parsedPort, convErr := strconv.Atoi(portText)
+			if convErr != nil || parsedPort < 1 || parsedPort > 65535 {
+				return fmt.Errorf("upstreamProxy port must be between 1 and 65535")
+			}
+			upstreamPort = parsedPort
+		} else {
+			switch scheme {
+			case "http":
+				upstreamPort = 80
+			case "https":
+				upstreamPort = 443
+			case "socks5", "socks5h":
+				upstreamPort = 1080
+			}
+		}
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if (host == "localhost" || host == "127.0.0.1" || host == "::1") && upstreamPort == snapshot.ProxyPort {
+			return fmt.Errorf("upstreamProxy cannot point to the local EasyDownload proxy port (%d)", snapshot.ProxyPort)
 		}
 	}
 	return nil

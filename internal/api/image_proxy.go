@@ -37,17 +37,26 @@ func NewImageProxyHandler() *ImageProxyHandler {
 	return iph
 }
 
-// ProxyImage proxies an external image request and returns the image data
+// ProxyImage proxies an external image request and returns the image data.
 // Returns: image data, content type, error
 func (iph *ImageProxyHandler) ProxyImage(imageURL string) ([]byte, string, error) {
+	return iph.ProxyImageContext(context.Background(), imageURL)
+}
+
+// ProxyImageContext proxies an external image request using ctx for cancellation.
+// Only safe raster image types are allowed (SVG and HTML/script responses are rejected).
+func (iph *ImageProxyHandler) ProxyImageContext(ctx context.Context, imageURL string) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if imageURL == "" {
 		return nil, "", fmt.Errorf("image URL is empty")
 	}
-	if err := iph.validateImageURL(imageURL); err != nil {
+	if err := iph.validateImageURLWithContext(ctx, imageURL); err != nil {
 		return nil, "", err
 	}
 
-	req, err := http.NewRequest(http.MethodGet, imageURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create request: %w", err)
 	}
@@ -76,19 +85,77 @@ func (iph *ImageProxyHandler) ProxyImage(imageURL string) ([]byte, string, error
 		return nil, "", fmt.Errorf("image too large")
 	}
 
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "image/jpeg" // Default content type
-	}
-	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
-	if mediaType != "" && !strings.HasPrefix(mediaType, "image/") {
-		return nil, "", fmt.Errorf("proxied resource is not an image")
+	mediaType := normalizeImageMediaType(resp.Header.Get("Content-Type"), data)
+	if mediaType == "" {
+		return nil, "", fmt.Errorf("proxied resource is not an allowed raster image")
 	}
 
-	return data, contentType, nil
+	return data, mediaType, nil
+}
+
+func normalizeImageMediaType(headerContentType string, data []byte) string {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(headerContentType, ";")[0]))
+	if mediaType == "" || mediaType == "application/octet-stream" {
+		mediaType = sniffRasterImageType(data)
+	}
+	if !isAllowedRasterImageType(mediaType) {
+		return ""
+	}
+	if mediaType == "image/jpg" {
+		return "image/jpeg"
+	}
+	return mediaType
+}
+
+func sniffRasterImageType(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		brand := string(data[8:12])
+		switch brand {
+		case "avif", "avis":
+			return "image/avif"
+		case "heic", "heix", "hevc", "hevx", "mif1", "msf1":
+			return "image/heic"
+		}
+	}
+	detected := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0]))
+	if isAllowedRasterImageType(detected) {
+		return detected
+	}
+	return ""
+}
+
+func isAllowedRasterImageType(mediaType string) bool {
+	switch mediaType {
+	case "image/jpeg",
+		"image/jpg",
+		"image/png",
+		"image/webp",
+		"image/gif",
+		"image/avif",
+		"image/bmp",
+		"image/x-icon",
+		"image/vnd.microsoft.icon",
+		"image/apng",
+		"image/heic",
+		"image/heif",
+		"image/tiff":
+		return true
+	default:
+		return false
+	}
 }
 
 func (iph *ImageProxyHandler) validateImageURL(raw string) error {
+	return iph.validateImageURLWithContext(context.Background(), raw)
+}
+
+func (iph *ImageProxyHandler) validateImageURLWithContext(parent context.Context, raw string) error {
 	if !isHTTPURL(raw) {
 		return fmt.Errorf("unsupported image URL")
 	}
@@ -96,7 +163,10 @@ func (iph *ImageProxyHandler) validateImageURL(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid image URL: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	if _, err := iph.lookupSafeIPs(ctx, u.Hostname()); err != nil {
 		return err
@@ -200,9 +270,9 @@ func isUnsafeProxyIP(ip net.IP) bool {
 
 // SetRequestHeaders sets appropriate headers for the image request based on the URL
 func (iph *ImageProxyHandler) SetRequestHeaders(req *http.Request, imageURL string) {
-	// Set common headers
+	// Set common headers (exclude image/svg+xml to prevent active SVG/script responses)
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-	req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+	req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/png,image/jpeg,image/gif,image/*;q=0.8")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
 	// Set Bilibili-specific headers

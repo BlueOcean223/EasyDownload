@@ -253,6 +253,17 @@ func defaultRunCommand(ctx context.Context, binary string, args []string) ([]byt
 }
 
 func (m *Manager) runJSON(ctx context.Context, args ...string) (map[string]any, error) {
+	return m.runJSONWithAttempts(ctx, 3, args...)
+}
+
+func (m *Manager) runJSONNoRetry(ctx context.Context, args ...string) (map[string]any, error) {
+	return m.runJSONWithAttempts(ctx, 1, args...)
+}
+
+func (m *Manager) runJSONWithAttempts(ctx context.Context, maxAttempts int, args ...string) (map[string]any, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
 	binary := m.GetPath()
 	if binary == "" {
 		return nil, ErrNotInstalled
@@ -263,13 +274,13 @@ func (m *Manager) runJSON(ctx context.Context, args ...string) (map[string]any, 
 	}
 	var lastPayload map[string]any
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		stdout, stderr, err := runner(ctx, binary, args)
 		if parsed, ok := ParseCLIJSON(stdout); ok {
-			if isTransientCLIPayload(parsed) && attempt < 2 {
+			if isTransientCLIPayload(parsed) && attempt < maxAttempts-1 {
 				lastPayload = parsed
 				if sleepErr := sleepWithContext(ctx, time.Duration(attempt+1)*500*time.Millisecond); sleepErr != nil {
 					return nil, sleepErr
@@ -294,7 +305,7 @@ func (m *Manager) runJSON(ctx context.Context, args ...string) (map[string]any, 
 		} else {
 			lastErr = errors.New("douyin-open-cli 未返回有效 JSON")
 		}
-		if attempt < 2 {
+		if attempt < maxAttempts-1 {
 			if sleepErr := sleepWithContext(ctx, time.Duration(attempt+1)*500*time.Millisecond); sleepErr != nil {
 				return nil, sleepErr
 			}
@@ -304,6 +315,25 @@ func (m *Manager) runJSON(ctx context.Context, args ...string) (map[string]any, 
 		return lastPayload, nil
 	}
 	return nil, lastErr
+}
+
+func validateCLIParam(name, value string, required bool) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		if required {
+			return "", fmt.Errorf("invalid %s: empty", name)
+		}
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return "", fmt.Errorf("invalid %s: must not start with '-'", name)
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+			return "", fmt.Errorf("invalid %s: contains illegal characters", name)
+		}
+	}
+	return trimmed, nil
 }
 
 func isTransientCLIPayload(payload map[string]any) bool {
@@ -471,7 +501,7 @@ func parseUserProfile(payload map[string]any) (nickname, avatar, uniqueID string
 
 // BeginLogin starts or reuses a pending QR code login session.
 func (m *Manager) BeginLogin(ctx context.Context) (*QRLoginSession, error) {
-	payload, err := m.runJSON(ctx, "auth", "login", "--begin")
+	payload, err := m.runJSONNoRetry(ctx, "auth", "login", "--begin")
 	if err != nil {
 		return nil, err
 	}
@@ -546,7 +576,7 @@ func (m *Manager) CompleteLogin(ctx context.Context) (*LoginPollResult, error) {
 
 // Logout clears the local douyin-open-cli login state.
 func (m *Manager) Logout(ctx context.Context) error {
-	payload, err := m.runJSON(ctx, "auth", "logout")
+	payload, err := m.runJSONNoRetry(ctx, "auth", "logout")
 	if err != nil {
 		return err
 	}
@@ -559,6 +589,10 @@ func (m *Manager) Logout(ctx context.Context) error {
 
 // GetVideoMeta fetches video title, cover, author OpenUserId, and comment count.
 func (m *Manager) GetVideoMeta(ctx context.Context, videoID string) (*VideoMeta, error) {
+	videoID, err := validateCLIParam("videoID", videoID, true)
+	if err != nil {
+		return nil, err
+	}
 	payload, err := m.runJSON(ctx, "video", "get", "--video-id", videoID)
 	if err != nil {
 		return nil, err
@@ -603,10 +637,18 @@ func (m *Manager) GetVideoMeta(ctx context.Context, videoID string) (*VideoMeta,
 
 // CommentList fetches one page of top-level comments for a video.
 func (m *Manager) CommentList(ctx context.Context, videoID string, pageSize int, cursor string) (*CommentPage, error) {
+	videoID, err := validateCLIParam("videoID", videoID, true)
+	if err != nil {
+		return nil, err
+	}
 	if pageSize <= 0 || pageSize > 50 {
 		pageSize = 50
 	}
-	if strings.TrimSpace(cursor) == "" {
+	cursor, err = validateCLIParam("cursor", cursor, false)
+	if err != nil {
+		return nil, err
+	}
+	if cursor == "" {
 		cursor = "0"
 	}
 	payload, err := m.runJSON(
@@ -624,10 +666,22 @@ func (m *Manager) CommentList(ctx context.Context, videoID string, pageSize int,
 
 // CommentReplyList fetches one page of replies for a parent comment.
 func (m *Manager) CommentReplyList(ctx context.Context, videoID, commentID string, pageSize int, cursor string) (*CommentPage, error) {
+	videoID, err := validateCLIParam("videoID", videoID, true)
+	if err != nil {
+		return nil, err
+	}
+	commentID, err = validateCLIParam("commentID", commentID, true)
+	if err != nil {
+		return nil, err
+	}
 	if pageSize <= 0 || pageSize > 50 {
 		pageSize = 50
 	}
-	if strings.TrimSpace(cursor) == "" {
+	cursor, err = validateCLIParam("cursor", cursor, false)
+	if err != nil {
+		return nil, err
+	}
+	if cursor == "" {
 		cursor = "0"
 	}
 	payload, err := m.runJSON(

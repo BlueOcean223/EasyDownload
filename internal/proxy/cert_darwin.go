@@ -3,14 +3,23 @@
 package proxy
 
 import (
+	"crypto/sha1"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"os"
+	"strings"
 )
 
 // IsCertInstalled checks whether the generated certificate is trusted by macOS.
 func (cm *CertManager) IsCertInstalled() bool {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	return cm.isCertInstalledLocked()
+}
+
+func (cm *CertManager) isCertInstalledLocked() bool {
 	if _, err := cm.loadCertificate(); err != nil {
 		return false
 	}
@@ -26,10 +35,13 @@ func buildDarwinCertTrustCommand(certPath string) []string {
 
 // InstallCert installs the CA certificate into the macOS System keychain.
 func (cm *CertManager) InstallCert() error {
-	if cm.IsCertInstalled() {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	if cm.isCertInstalledLocked() {
 		return nil
 	}
-	if !cm.CertExists() {
+	if !cm.certExistsLocked() {
 		return fmt.Errorf("certificate file does not exist")
 	}
 
@@ -47,20 +59,66 @@ func (cm *CertManager) InstallCert() error {
 	)
 }
 
-// UninstallCert removes the CA certificate from the macOS System keychain.
+// UninstallCert removes the CA certificate trust settings and deletes the
+// certificate entry from the macOS System keychain when present.
 func (cm *CertManager) UninstallCert() error {
-	if !cm.CertExists() || !cm.IsCertInstalled() {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	if !cm.certExistsLocked() {
+		return nil
+	}
+	cert, err := cm.loadCertificate()
+	if err != nil {
+		return nil
+	}
+	trusted := cm.isCertInstalledLocked()
+	sum := sha1.Sum(cert.Raw)
+	sha1Hex := strings.ToUpper(hex.EncodeToString(sum[:]))
+	inSystemKeychain := isCertInDarwinSystemKeychain(sha1Hex)
+
+	if !trusted && !inSystemKeychain {
 		return nil
 	}
 
-	return runDarwinPrivilegedCommands(
-		[]string{
+	commands := make([][]string, 0, 2)
+	if trusted {
+		commands = append(commands, []string{
 			"/usr/bin/security",
 			"remove-trusted-cert",
 			"-d",
 			cm.CertPath,
-		},
+		})
+	}
+	if inSystemKeychain {
+		commands = append(commands, []string{
+			"/usr/bin/security",
+			"delete-certificate",
+			"-Z",
+			sha1Hex,
+			"/Library/Keychains/System.keychain",
+		})
+	}
+	return runDarwinPrivilegedCommands(commands...)
+}
+
+func isCertInDarwinSystemKeychain(sha1Hex string) bool {
+	if sha1Hex == "" {
+		return false
+	}
+	output, err := runDarwinCommand(
+		"/usr/bin/security",
+		"find-certificate",
+		"-a",
+		"-Z",
+		"-c",
+		"EasyDownload Root CA",
+		"/Library/Keychains/System.keychain",
 	)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToUpper(output), sha1Hex)
 }
 
 func (cm *CertManager) loadCertificate() (*x509.Certificate, error) {

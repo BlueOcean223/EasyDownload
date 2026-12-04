@@ -10,12 +10,20 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	maxDetectBodyBytes     = 1 << 20 // 1 MiB cap on /api/detect payloads
+	maxFutureTimestampSkew = 5 * time.Minute
 )
 
 // ProxyVideoSpec is the legacy browser callback representation. It is a
@@ -65,12 +73,12 @@ type InternalAPI struct {
 	// Callback for new videos
 	onVideoDetected func(detection.Change)
 
-	// Image proxy handler
-	imageProxy *ImageProxyHandler
+	// Image proxy handler and SSRF-safe media streaming client
+	imageProxy  *ImageProxyHandler
+	mediaClient *http.Client
 }
 
 // NewInternalAPI creates a new internal API server
-
 func NewInternalAPI(port int, stores ...detection.Store) *InternalAPI {
 	var store detection.Store
 	if len(stores) > 0 {
@@ -79,11 +87,31 @@ func NewInternalAPI(port int, stores ...detection.Store) *InternalAPI {
 	if store == nil {
 		store = detection.NewMemoryStore(100)
 	}
+	imgProxy := NewImageProxyHandler()
+	mediaClient := &http.Client{
+		Timeout: 0, // Streaming video can run arbitrarily long; ctx cancellation terminates it.
+		Transport: &http.Transport{
+			DialContext:           imgProxy.safeDialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if !isAllowedMediaDomain(req.URL.String()) {
+				return fmt.Errorf("redirect target domain not allowed")
+			}
+			return nil
+		},
+	}
 	return &InternalAPI{
 		port:           port,
 		token:          generateAPIToken(),
 		detectionStore: store,
-		imageProxy:     NewImageProxyHandler(),
+		imageProxy:     imgProxy,
+		mediaClient:    mediaClient,
 	}
 }
 
@@ -103,13 +131,13 @@ func (api *InternalAPI) GetToken() string {
 	return api.token
 }
 
-func (api *InternalAPI) isAuthorized(r *http.Request) bool {
+func (api *InternalAPI) isAuthorized(r *http.Request, allowQueryToken bool) bool {
 	token := api.GetToken()
 	if token == "" {
 		return true
 	}
 	provided := r.Header.Get("X-EasyDownload-Token")
-	if provided == "" {
+	if provided == "" && allowQueryToken {
 		provided = r.URL.Query().Get("token")
 	}
 	if provided == "" || len(provided) != len(token) {
@@ -120,7 +148,17 @@ func (api *InternalAPI) isAuthorized(r *http.Request) bool {
 
 func (api *InternalAPI) authHandler(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !api.isAuthorized(r) {
+		if !api.isAuthorized(r, false) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (api *InternalAPI) authHandlerAllowQuery(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !api.isAuthorized(r, true) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -189,6 +227,10 @@ func (api *InternalAPI) Start() error {
 	api.mu.Lock()
 	defer api.mu.Unlock()
 
+	if api.server != nil {
+		return fmt.Errorf("internal API server is already running")
+	}
+
 	mux := http.NewServeMux()
 
 	// CORS middleware. Do not use '*' here: only the desktop frontend,
@@ -203,7 +245,7 @@ func (api *InternalAPI) Start() error {
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Range, X-EasyDownload-Token")
 			w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")
 
-			if r.Method == "OPTIONS" {
+			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusOK)
 				return
 			}
@@ -211,29 +253,45 @@ func (api *InternalAPI) Start() error {
 			h(w, r)
 		}
 	}
-	secure := func(h http.HandlerFunc) http.HandlerFunc {
+	secureHeaderOnly := func(h http.HandlerFunc) http.HandlerFunc {
 		return corsHandler(api.authHandler(h))
 	}
-
-	// Routes
-	mux.HandleFunc("/api/detect", secure(api.handleDetect))
-	mux.HandleFunc("/api/videos", secure(api.handleGetVideos))
-	mux.HandleFunc("/api/clear", secure(api.handleClear))
-	mux.HandleFunc("/api/health", corsHandler(api.handleHealth))
-	mux.HandleFunc("/api/proxy-image", secure(api.handleProxyImage))
-	mux.HandleFunc("/api/proxy-media", secure(api.handleProxyMedia))
-
-	api.server = &http.Server{
-		Addr:    fmt.Sprintf("127.0.0.1:%d", api.port),
-		Handler: mux,
+	secureMedia := func(h http.HandlerFunc) http.HandlerFunc {
+		return corsHandler(api.authHandlerAllowQuery(h))
 	}
 
-	go func() {
-		logger.Debug("Internal API server started on 127.0.0.1:%d", api.port)
-		if err := api.server.ListenAndServe(); err != http.ErrServerClosed {
+	// Routes: header-only auth for API mutations/queries; query token allowed only
+	// for <img>/<video> element proxy endpoints that cannot attach custom headers.
+	mux.HandleFunc("/api/detect", secureHeaderOnly(api.handleDetect))
+	mux.HandleFunc("/api/videos", secureHeaderOnly(api.handleGetVideos))
+	mux.HandleFunc("/api/clear", secureHeaderOnly(api.handleClear))
+	mux.HandleFunc("/api/health", corsHandler(api.handleHealth))
+	mux.HandleFunc("/api/proxy-image", secureMedia(api.handleProxyImage))
+	mux.HandleFunc("/api/proxy-media", secureMedia(api.handleProxyMedia))
+
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", api.port))
+	if err != nil {
+		return fmt.Errorf("failed to bind internal API listener: %w", err)
+	}
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && api.port == 0 {
+		api.port = tcpAddr.Port
+	}
+
+	srv := &http.Server{
+		Addr:              ln.Addr().String(),
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	api.server = srv
+	port := api.port
+
+	go func(server *http.Server, listener net.Listener, boundPort int) {
+		logger.Debug("Internal API server started on 127.0.0.1:%d", boundPort)
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			logger.Error("Internal API server error: %v", err)
 		}
-	}()
+	}(srv, ln, port)
 
 	return nil
 }
@@ -241,16 +299,20 @@ func (api *InternalAPI) Start() error {
 // Stop stops the internal API server
 func (api *InternalAPI) Stop() error {
 	api.mu.Lock()
-	defer api.mu.Unlock()
+	srv := api.server
+	api.server = nil
+	api.mu.Unlock()
 
-	if api.server != nil {
-		return api.server.Close()
+	if srv != nil {
+		return srv.Close()
 	}
 	return nil
 }
 
 // GetPort returns the API server port
 func (api *InternalAPI) GetPort() int {
+	api.mu.RLock()
+	defer api.mu.RUnlock()
 	return api.port
 }
 
@@ -261,8 +323,14 @@ func (api *InternalAPI) handleDetect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxDetectBodyBytes)
 	var request ProxyDetectedVideoRequest
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "Payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "Invalid JSON", http.StatusBadRequest)
 		return
 	}
@@ -329,7 +397,7 @@ func (api *InternalAPI) handleProxyImage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	data, contentType, err := api.imageProxy.ProxyImage(imageURL)
+	data, contentType, err := api.imageProxy.ProxyImageContext(r.Context(), imageURL)
 	if err != nil {
 		logger.Debug("Image proxy error: %v", err)
 		http.Error(w, "Failed to fetch image", http.StatusBadGateway)
@@ -337,8 +405,10 @@ func (api *InternalAPI) handleProxyImage(w http.ResponseWriter, r *http.Request)
 	}
 
 	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "public, max-age=86400") // Cache for 24 hours
-	w.Write(data)
+	_, _ = w.Write(data)
 }
 
 // allowedMediaDomains contains domains allowed for media proxy.
@@ -416,9 +486,8 @@ func (api *InternalAPI) handleProxyMedia(w http.ResponseWriter, r *http.Request)
 	req.Header.Set("Referer", "https://www.douyin.com/")
 	req.Header.Set("Origin", "https://www.douyin.com")
 
-	// Use a client with no timeout for streaming
-	client := &http.Client{Timeout: 0}
-	resp, err := client.Do(req)
+	// Use shared SSRF-safe client that validates redirect hops and private IPs.
+	resp, err := api.mediaClient.Do(req)
 	if err != nil {
 		logger.Debug("Media proxy error: %v", err)
 		http.Error(w, "Failed to fetch media", http.StatusBadGateway)
@@ -426,8 +495,10 @@ func (api *InternalAPI) handleProxyMedia(w http.ResponseWriter, r *http.Request)
 	}
 	defer resp.Body.Close()
 
-	// Forward response headers
-	for _, k := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+	// Forward safe response headers only; restrict Content-Type to media types.
+	w.Header().Set("Content-Type", sanitizeProxyMediaContentType(resp.Header.Get("Content-Type")))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	for _, k := range []string{"Content-Length", "Content-Range", "Accept-Ranges"} {
 		if v := resp.Header.Get(k); v != "" {
 			w.Header().Set(k, v)
 		}
@@ -438,16 +509,32 @@ func (api *InternalAPI) handleProxyMedia(w http.ResponseWriter, r *http.Request)
 	// Stream the response
 	buf := make([]byte, 32*1024) // 32KB buffer
 	for {
-		n, err := resp.Body.Read(buf)
+		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
-			w.Write(buf[:n])
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				break
+			}
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
 		}
-		if err != nil {
+		if readErr != nil {
 			break
 		}
+	}
+}
+
+func sanitizeProxyMediaContentType(raw string) string {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(raw, ";")[0]))
+	switch {
+	case strings.HasPrefix(mediaType, "video/"),
+		strings.HasPrefix(mediaType, "audio/"),
+		mediaType == "application/octet-stream",
+		mediaType == "application/vnd.apple.mpegurl",
+		mediaType == "application/x-mpegurl":
+		return mediaType
+	default:
+		return "application/octet-stream"
 	}
 }
 
@@ -547,7 +634,7 @@ func (request ProxyDetectedVideoRequest) toDomain(now time.Time) detection.Video
 		coverURL = request.Cover
 	}
 	size := int64(0)
-	if request.FileSize > 0 {
+	if !math.IsNaN(request.FileSize) && !math.IsInf(request.FileSize, 0) && request.FileSize > 0 && request.FileSize <= float64(math.MaxInt64) {
 		size = int64(request.FileSize)
 	}
 	video := detection.Video{
@@ -607,8 +694,14 @@ func timestampTime(value int64, fallback time.Time) time.Time {
 	if value <= 0 {
 		return fallback
 	}
+	var parsed time.Time
 	if value > 1_000_000_000_000 {
-		return time.UnixMilli(value).UTC()
+		parsed = time.UnixMilli(value).UTC()
+	} else {
+		parsed = time.Unix(value, 0).UTC()
 	}
-	return time.Unix(value, 0).UTC()
+	if !fallback.IsZero() && parsed.After(fallback.Add(maxFutureTimestampSkew)) {
+		return fallback
+	}
+	return parsed
 }

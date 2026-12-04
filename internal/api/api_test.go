@@ -61,6 +61,35 @@ func TestInternalAPIAuthMiddleware(t *testing.T) {
 	if authorizedW.Code != http.StatusNoContent {
 		t.Fatalf("authorized status=%d, want %d", authorizedW.Code, http.StatusNoContent)
 	}
+
+	// Non-media API routes must reject query-string tokens to avoid leaking secrets in URLs.
+	queryTokenReq := httptest.NewRequest(http.MethodGet, "/api/videos?token="+api.GetToken(), nil)
+	queryTokenW := httptest.NewRecorder()
+	handler(queryTokenW, queryTokenReq)
+	if queryTokenW.Code != http.StatusUnauthorized {
+		t.Fatalf("query token on header-only route status=%d, want %d", queryTokenW.Code, http.StatusUnauthorized)
+	}
+
+	// Media proxy routes allow query tokens for <img>/<video> elements.
+	mediaHandler := api.authHandlerAllowQuery(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mediaReq := httptest.NewRequest(http.MethodGet, "/api/proxy-image?token="+api.GetToken(), nil)
+	mediaW := httptest.NewRecorder()
+	mediaHandler(mediaW, mediaReq)
+	if mediaW.Code != http.StatusNoContent {
+		t.Fatalf("query token on media route status=%d, want %d", mediaW.Code, http.StatusNoContent)
+	}
+}
+
+func TestHandleProxyMediaBlocksRedirectToPrivateOrDisallowedHost(t *testing.T) {
+	api := NewInternalAPI(18899)
+	req := httptest.NewRequest(http.MethodGet, "https://v1.douyinvod.com/video.mp4", nil)
+	redirectTarget := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/internal", nil)
+	err := api.mediaClient.CheckRedirect(redirectTarget, []*http.Request{req})
+	if err == nil {
+		t.Fatal("expected mediaClient CheckRedirect to reject private/non-allowlisted redirect target")
+	}
 }
 
 func TestInternalAPIAllowedOriginNoWildcard(t *testing.T) {

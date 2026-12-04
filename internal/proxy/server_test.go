@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"EasyDownload/internal/download/wechat"
+	"bufio"
 	"bytes"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -345,4 +347,121 @@ func TestMITMDomainConfigurationProperty(t *testing.T) {
 	))
 
 	properties.TestingRun(t)
+}
+
+func TestInjectDownloadButtonScriptUnicodeNoPanic(t *testing.T) {
+	ps := NewProxyServer(nil, 0)
+	// Turkish capital I with dot above ('İ' U+0130) expands byte length under strings.ToLower.
+	html := "<html><!-- İİİİİİİİİİ --><HEAD data-x=\"İ\"><title>Test</title></HEAD><body>hello İ</body></html>"
+	out := ps.injectDownloadButtonScript(html)
+	if !strings.Contains(out, `<HEAD data-x="İ"><script>`) {
+		t.Fatalf("expected script injected immediately after <HEAD ...>, got prefix: %q", out[:min(len(out), 160)])
+	}
+	if !strings.Contains(out, "window.__easydownload_token__=") {
+		t.Fatalf("expected session anti-CSRF token injected into script")
+	}
+}
+
+func TestHandleWeChatAPIRequestRequiresSessionTokenAndAllowedHTTPSHost(t *testing.T) {
+	ps := NewProxyServer(nil, 0)
+	token := ps.jsInjector.GetSessionToken()
+	if token == "" {
+		t.Fatal("expected initial proxy session token")
+	}
+
+	makeReq := func(rawURL, host, headerToken string) *http.Request {
+		req, err := http.NewRequest(http.MethodPost, rawURL, strings.NewReader(`{"ts":1}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if host != "" {
+			req.Host = host
+		}
+		if headerToken != "" {
+			req.Header.Set(wechatAPITokenHeader, headerToken)
+		}
+		return req
+	}
+
+	// 1. Missing token -> 403 Forbidden
+	_, resp := ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", ""), nil)
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing token, got %v", resp)
+	}
+
+	// 2. Wrong token -> 403 Forbidden
+	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", "wrong-token"), nil)
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong token, got %v", resp)
+	}
+
+	// 3. Plain HTTP -> ignored (nil response, not intercepted)
+	_, resp = ps.handleWeChatAPIRequest(makeReq("http://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", token), nil)
+	if resp != nil {
+		t.Fatalf("expected plain HTTP request not to be intercepted, got status %d", resp.StatusCode)
+	}
+
+	// 4. Unanchored evil host -> ignored
+	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com.evil.example/res-downloader/wechat?type=ping", "channels.weixin.qq.com.evil.example", token), nil)
+	if resp != nil {
+		t.Fatalf("expected evil lookalike host not to be intercepted, got status %d", resp.StatusCode)
+	}
+
+	// 5. Valid HTTPS + exact host + valid session token -> 200 OK
+	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", token), nil)
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for valid WeChat API request, got %v", resp)
+	}
+}
+
+func TestDialUpstreamConnectChainsThroughHTTPProxy(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var receivedTarget string
+	var receivedAuth string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		req, readErr := http.ReadRequest(bufio.NewReader(conn))
+		if readErr != nil {
+			return
+		}
+		receivedTarget = req.Host
+		receivedAuth = req.Header.Get("Proxy-Authorization")
+		_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\nhello-tunnel"))
+	}()
+
+	ps := NewProxyServer(nil, 0)
+	ps.SetUpstreamProxy("http://alice:secret@" + ln.Addr().String())
+
+	conn, err := ps.dialUpstreamConnect(nil, "tcp", "example.com:443")
+	if err != nil {
+		t.Fatalf("dialUpstreamConnect failed: %v", err)
+	}
+	defer conn.Close()
+
+	buf := make([]byte, len("hello-tunnel"))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("read tunnel payload failed: %v", err)
+	}
+	<-done
+
+	if string(buf) != "hello-tunnel" {
+		t.Fatalf("tunnel payload = %q, want hello-tunnel", string(buf))
+	}
+	if receivedTarget != "example.com:443" {
+		t.Fatalf("CONNECT target = %q, want example.com:443", receivedTarget)
+	}
+	if !strings.HasPrefix(receivedAuth, "Basic ") {
+		t.Fatalf("expected Basic Proxy-Authorization header, got %q", receivedAuth)
+	}
 }

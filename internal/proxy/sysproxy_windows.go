@@ -5,6 +5,7 @@ package proxy
 import (
 	"fmt"
 	"os/exec"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/windows"
@@ -23,10 +24,14 @@ var (
 
 // SystemProxy manages Windows system proxy settings
 type SystemProxy struct {
-	originalEnabled  uint64
-	originalServer   string
-	originalOverride string
-	isSet            bool
+	mu                  sync.Mutex
+	originalEnabled     uint64
+	originalServer      string
+	originalOverride    string
+	hadOriginalServer   bool
+	hadOriginalOverride bool
+	currentProxy        string
+	isSet               bool
 }
 
 // NewSystemProxy creates a new SystemProxy instance
@@ -36,6 +41,9 @@ func NewSystemProxy() *SystemProxy {
 
 // Enable enables the system proxy with the given address
 func (sp *SystemProxy) Enable(proxyAddress string) error {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+
 	// Open the Internet Settings registry key
 	key, err := registry.OpenKey(registry.CURRENT_USER,
 		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`,
@@ -45,26 +53,52 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 	}
 	defer key.Close()
 
-	// Save original settings
-	sp.originalEnabled, _, _ = key.GetIntegerValue("ProxyEnable")
-	sp.originalServer, _, _ = key.GetStringValue("ProxyServer")
-	sp.originalOverride, _, _ = key.GetStringValue("ProxyOverride")
-
-	// Set new proxy settings
-	if err := key.SetDWordValue("ProxyEnable", 1); err != nil {
-		return fmt.Errorf("failed to enable proxy: %w", err)
+	// Snapshot original settings only on the first transition from unset -> set
+	// so re-enabling does not clobber the user's pre-existing proxy configuration.
+	if !sp.isSet {
+		sp.originalEnabled, _, _ = key.GetIntegerValue("ProxyEnable")
+		origServer, _, srvErr := key.GetStringValue("ProxyServer")
+		sp.originalServer = origServer
+		sp.hadOriginalServer = srvErr == nil
+		origOverride, _, ovrErr := key.GetStringValue("ProxyOverride")
+		sp.originalOverride = origOverride
+		sp.hadOriginalOverride = ovrErr == nil
 	}
 
+	rollbackRegistry := func() {
+		_ = key.SetDWordValue("ProxyEnable", uint32(sp.originalEnabled))
+		if sp.hadOriginalServer {
+			_ = key.SetStringValue("ProxyServer", sp.originalServer)
+		} else {
+			_ = key.DeleteValue("ProxyServer")
+		}
+		if sp.hadOriginalOverride {
+			_ = key.SetStringValue("ProxyOverride", sp.originalOverride)
+		} else {
+			_ = key.DeleteValue("ProxyOverride")
+		}
+		sp.notifyProxyChange()
+	}
+
+	// Set Server & Override before flipping ProxyEnable to 1 so clients never see a half-configured proxy.
 	if err := key.SetStringValue("ProxyServer", proxyAddress); err != nil {
+		rollbackRegistry()
 		return fmt.Errorf("failed to set proxy server: %w", err)
 	}
 
 	// Set bypass list (localhost should not go through proxy)
 	if err := key.SetStringValue("ProxyOverride", "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>"); err != nil {
+		rollbackRegistry()
 		return fmt.Errorf("failed to set proxy override: %w", err)
 	}
 
+	if err := key.SetDWordValue("ProxyEnable", 1); err != nil {
+		rollbackRegistry()
+		return fmt.Errorf("failed to enable proxy: %w", err)
+	}
+
 	sp.isSet = true
+	sp.currentProxy = proxyAddress
 
 	// Notify the system of the change
 	sp.notifyProxyChange()
@@ -72,8 +106,16 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 	return nil
 }
 
-// Disable disables the system proxy and restores original settings
+// Disable disables the system proxy and restores original settings when EasyDownload enabled it.
 func (sp *SystemProxy) Disable() error {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+
+	// Do not clobber unrelated system proxy configurations if we never enabled ours.
+	if !sp.isSet {
+		return nil
+	}
+
 	key, err := registry.OpenKey(registry.CURRENT_USER,
 		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`,
 		registry.ALL_ACCESS)
@@ -82,31 +124,28 @@ func (sp *SystemProxy) Disable() error {
 	}
 	defer key.Close()
 
-	// Restore original settings
-	if sp.isSet {
-		if err := key.SetDWordValue("ProxyEnable", uint32(sp.originalEnabled)); err != nil {
-			return fmt.Errorf("failed to restore proxy enable: %w", err)
-		}
-
-		if sp.originalServer != "" {
-			if err := key.SetStringValue("ProxyServer", sp.originalServer); err != nil {
-				return fmt.Errorf("failed to restore proxy server: %w", err)
-			}
-		}
-
-		if sp.originalOverride != "" {
-			if err := key.SetStringValue("ProxyOverride", sp.originalOverride); err != nil {
-				return fmt.Errorf("failed to restore proxy override: %w", err)
-			}
-		}
-
-		sp.isSet = false
-	} else {
-		// Just disable proxy
-		if err := key.SetDWordValue("ProxyEnable", 0); err != nil {
-			return fmt.Errorf("failed to disable proxy: %w", err)
-		}
+	if err := key.SetDWordValue("ProxyEnable", uint32(sp.originalEnabled)); err != nil {
+		return fmt.Errorf("failed to restore proxy enable: %w", err)
 	}
+
+	if sp.hadOriginalServer {
+		if err := key.SetStringValue("ProxyServer", sp.originalServer); err != nil {
+			return fmt.Errorf("failed to restore proxy server: %w", err)
+		}
+	} else {
+		_ = key.DeleteValue("ProxyServer")
+	}
+
+	if sp.hadOriginalOverride {
+		if err := key.SetStringValue("ProxyOverride", sp.originalOverride); err != nil {
+			return fmt.Errorf("failed to restore proxy override: %w", err)
+		}
+	} else {
+		_ = key.DeleteValue("ProxyOverride")
+	}
+
+	sp.isSet = false
+	sp.currentProxy = ""
 
 	// Notify the system of the change
 	sp.notifyProxyChange()
@@ -154,7 +193,7 @@ func (sp *SystemProxy) notifyProxyChange() {
 		_, _, _ = procInternetSetOption.Call(0, internetOptionRefresh, 0, 0)
 	}
 
-	cmd := exec.Command("cmd", "/c", "netsh", "winhttp", "import", "proxy", "source=ie")
+	cmd := exec.Command("netsh", "winhttp", "import", "proxy", "source=ie")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	_ = cmd.Run()
 }

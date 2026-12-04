@@ -46,3 +46,33 @@ func TestImageProxyBilibiliDomainValidation(t *testing.T) {
 		t.Fatal("lookalike Bilibili host should not be detected")
 	}
 }
+
+func TestImageProxyRejectsSVGAndAllowsPNG(t *testing.T) {
+	svgServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`))
+	}))
+	defer svgServer.Close()
+
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
+	pngServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer pngServer.Close()
+
+	handler := NewImageProxyHandler()
+	handler.allowPrivateNetworks = true
+
+	if _, _, err := handler.ProxyImage(svgServer.URL); err == nil {
+		t.Fatal("expected image/svg+xml to be rejected")
+	}
+
+	got, ct, err := handler.ProxyImage(pngServer.URL)
+	if err != nil {
+		t.Fatalf("expected image/png to succeed, got %v", err)
+	}
+	if ct != "image/png" || len(got) != len(pngBytes) {
+		t.Fatalf("unexpected png proxy result: ct=%q len=%d", ct, len(got))
+	}
+}

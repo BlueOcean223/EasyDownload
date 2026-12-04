@@ -4,6 +4,7 @@ package tray
 
 import (
 	"EasyDownload/internal/infra/logger"
+	"runtime"
 	"sync"
 
 	"github.com/getlantern/systray"
@@ -11,12 +12,14 @@ import (
 
 // TrayManager manages the system tray icon and menu
 type TrayManager struct {
-	icon       []byte
-	activeIcon []byte
-	tooltip    string
-	running    bool
-	ready      bool
-	mu         sync.RWMutex
+	icon          []byte
+	activeIcon    []byte
+	tooltip       string
+	running       bool
+	ready         bool
+	stopRequested bool
+	stopCh        chan struct{}
+	mu            sync.RWMutex
 
 	// Menu items
 	mShow    *systray.MenuItem
@@ -87,7 +90,13 @@ func (tm *TrayManager) Start() {
 		return
 	}
 	tm.running = true
+	tm.ready = false
+	tm.stopRequested = false
+	tm.stopCh = make(chan struct{})
 	tm.mu.Unlock()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	logger.Debug("Starting system tray...")
 	systray.Run(tm.onReady, tm.onQuit)
@@ -105,9 +114,13 @@ func (tm *TrayManager) Stop() {
 		tm.mu.Unlock()
 		return
 	}
+	tm.stopRequested = true
+	ready := tm.ready
 	tm.mu.Unlock()
 
-	systray.Quit()
+	if ready {
+		systray.Quit()
+	}
 }
 
 // onReady is called when the systray is ready
@@ -115,8 +128,14 @@ func (tm *TrayManager) onReady() {
 	logger.Debug("System tray ready, initializing menu...")
 
 	tm.mu.Lock()
+	if tm.stopRequested {
+		tm.mu.Unlock()
+		systray.Quit()
+		return
+	}
 	icon := tm.icon
 	tooltip := tm.tooltip
+	stopCh := tm.stopCh
 	tm.ready = true
 	tm.mu.Unlock()
 
@@ -139,7 +158,7 @@ func (tm *TrayManager) onReady() {
 	logger.Debug("Tray menu created successfully")
 
 	// Handle menu clicks
-	go tm.handleMenuClicks()
+	go tm.handleMenuClicks(stopCh)
 }
 
 // onQuit is called when the systray is quitting
@@ -147,21 +166,37 @@ func (tm *TrayManager) onQuit() {
 	tm.mu.Lock()
 	tm.running = false
 	tm.ready = false
+	tm.stopRequested = false
+	if tm.stopCh != nil {
+		close(tm.stopCh)
+		tm.stopCh = nil
+	}
 	tm.mu.Unlock()
 	logger.Debug("System tray stopped")
 }
 
 // handleMenuClicks handles menu item clicks
-func (tm *TrayManager) handleMenuClicks() {
+func (tm *TrayManager) handleMenuClicks(stopCh <-chan struct{}) {
 	for {
 		select {
-		case <-tm.mShow.ClickedCh:
+		case <-stopCh:
+			return
+		case _, ok := <-tm.mShow.ClickedCh:
+			if !ok {
+				return
+			}
 			logger.Debug("Tray menu: Show window clicked")
 			tm.showWindow()
-		case <-tm.mSetting.ClickedCh:
+		case _, ok := <-tm.mSetting.ClickedCh:
+			if !ok {
+				return
+			}
 			logger.Debug("Tray menu: Settings clicked")
 			tm.openSetting()
-		case <-tm.mQuit.ClickedCh:
+		case _, ok := <-tm.mQuit.ClickedCh:
+			if !ok {
+				return
+			}
 			logger.Debug("Tray menu: Quit clicked")
 			tm.quit()
 			return
@@ -212,25 +247,22 @@ func (tm *TrayManager) quit() {
 
 // SetProxyStatus updates the tray icon based on proxy status
 func (tm *TrayManager) SetProxyStatus(running bool) {
-	tm.mu.Lock()
-	icon := tm.icon
-	activeIcon := tm.activeIcon
-	ready := tm.ready
-	tm.mu.Unlock()
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
 
-	if !ready {
+	if !tm.ready || tm.stopRequested {
 		return
 	}
 
 	// Update icon based on proxy status
 	if running {
-		if len(activeIcon) > 0 {
-			systray.SetIcon(activeIcon)
+		if len(tm.activeIcon) > 0 {
+			systray.SetIcon(tm.activeIcon)
 		}
 		systray.SetTooltip("EasyDownload - 代理运行中")
 	} else {
-		if len(icon) > 0 {
-			systray.SetIcon(icon)
+		if len(tm.icon) > 0 {
+			systray.SetIcon(tm.icon)
 		}
 		systray.SetTooltip("EasyDownload")
 	}

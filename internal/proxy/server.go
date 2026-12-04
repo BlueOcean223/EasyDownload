@@ -3,12 +3,18 @@ package proxy
 import (
 	"EasyDownload/internal/download/wechat"
 	"EasyDownload/internal/infra/logger"
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
+	"crypto/rand"
 	"crypto/rsa"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,14 +32,26 @@ import (
 	"github.com/elazarl/goproxy"
 )
 
+const (
+	maxWeChatAPIBodyBytes    = 4 << 20  // 4 MiB cap on /res-downloader/wechat POST payloads
+	maxProxyInspectBodyBytes = 32 << 20 // 32 MiB cap on MITM HTML/JS inspection and decompression
+)
+
+var errProxyBodyTooLarge = errors.New("proxy response body exceeds inspection limit")
+
 // ProxyServer represents the MITM proxy server using goproxy
 type ProxyServer struct {
 	proxy       *goproxy.ProxyHttpServer
+	httpServer  *http.Server
 	certManager *CertManager
 	listener    net.Listener
 	port        int
 	running     bool
 	mu          sync.RWMutex
+
+	// Per-instance CONNECT actions to avoid mutating goproxy package globals.
+	okConnect   *goproxy.ConnectAction
+	mitmConnect *goproxy.ConnectAction
 
 	// Callback for detected videos
 	onVideoDetected func(wechat.VideoInfo)
@@ -52,6 +71,21 @@ type ProxyServer struct {
 	// proxy starts fresh.
 	injectedJSMu    sync.Mutex
 	injectedJSPaths map[string]struct{}
+	sessionToken    string
+}
+
+type readCloser struct {
+	io.Reader
+	io.Closer
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
 }
 
 // NewProxyServer creates a new proxy server instance
@@ -66,6 +100,7 @@ func NewProxyServer(certManager *CertManager, port int) *ProxyServer {
 	ps.jsInjector = NewJSInjector()
 	ps.wechatHandler = wechat.NewHandler()
 	ps.injectedJSPaths = make(map[string]struct{})
+	ps.resetInjectionSession()
 
 	// Forward the boundary model to the composition root. It is converted to
 	// detection.Video before entering the DetectionStore.
@@ -180,8 +215,9 @@ func (ps *ProxyServer) Start() error {
 	// Create goproxy instance
 	ps.proxy = goproxy.NewProxyHttpServer()
 	ps.proxy.Verbose = false
+	ps.proxy.KeepAcceptEncoding = true
 
-	// Set up CA certificate for MITM
+	// Set up CA certificate for MITM without mutating goproxy package globals.
 	goproxyCa, err := tls.X509KeyPair(
 		pemEncodeCert(caCert.Raw),
 		pemEncodeKey(caKey),
@@ -190,15 +226,12 @@ func (ps *ProxyServer) Start() error {
 		return fmt.Errorf("failed to create TLS certificate: %w", err)
 	}
 
-	// Configure goproxy to use our CA
 	goproxyCa.Leaf = caCert
-	goproxy.GoproxyCa = goproxyCa
-	goproxy.OkConnect = &goproxy.ConnectAction{Action: goproxy.ConnectAccept, TLSConfig: goproxy.TLSConfigFromCA(&goproxyCa)}
-	goproxy.MitmConnect = &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: goproxy.TLSConfigFromCA(&goproxyCa)}
-	goproxy.HTTPMitmConnect = &goproxy.ConnectAction{Action: goproxy.ConnectHTTPMitm, TLSConfig: goproxy.TLSConfigFromCA(&goproxyCa)}
-	goproxy.RejectConnect = &goproxy.ConnectAction{Action: goproxy.ConnectReject, TLSConfig: goproxy.TLSConfigFromCA(&goproxyCa)}
+	tlsConfig := goproxy.TLSConfigFromCA(&goproxyCa)
+	ps.okConnect = &goproxy.ConnectAction{Action: goproxy.ConnectAccept, TLSConfig: tlsConfig}
+	ps.mitmConnect = &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: tlsConfig}
 
-	// Reset per-session JS injection tracking and refresh cache-busting version.
+	// Reset per-session JS injection tracking, anti-CSRF token, and cache-busting version.
 	ps.resetInjectionSession()
 
 	// Set up request/response handlers
@@ -206,6 +239,9 @@ func (ps *ProxyServer) Start() error {
 
 	// Configure optimized transport (always, regardless of upstream proxy)
 	ps.setupTransport()
+	// Route pass-through HTTPS CONNECT tunnels through upstreamProxy when configured.
+	ps.proxy.ConnectDial = nil
+	ps.proxy.ConnectDialWithReq = ps.dialUpstreamConnect
 
 	// Start listening on localhost only. This proxy is intended for the local
 	// desktop app/system proxy and must not become reachable from the LAN.
@@ -213,15 +249,20 @@ func (ps *ProxyServer) Start() error {
 	if err != nil {
 		return fmt.Errorf("failed to start listener: %w", err)
 	}
+	srv := &http.Server{
+		Handler:           ps.proxy,
+		ReadHeaderTimeout: 30 * time.Second,
+	}
 	ps.listener = listener
+	ps.httpServer = srv
 	ps.running = true
 
-	// Start serving in a goroutine
-	go func() {
-		if err := http.Serve(listener, ps.proxy); err != nil && !errors.Is(err, net.ErrClosed) {
+	// Start serving in a goroutine using local snapshots to avoid races with Stop().
+	go func(server *http.Server, ln net.Listener) {
+		if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			logger.Error("Proxy server stopped with error: %v", err)
 		}
-	}()
+	}(srv, listener)
 
 	logger.Info("Proxy server started on 127.0.0.1:%d", ps.port)
 	return nil
@@ -230,15 +271,29 @@ func (ps *ProxyServer) Start() error {
 // Stop stops the proxy server
 func (ps *ProxyServer) Stop() error {
 	ps.mu.Lock()
-	defer ps.mu.Unlock()
-
 	if !ps.running {
+		ps.mu.Unlock()
 		return nil
 	}
 
 	ps.running = false
-	if ps.listener != nil {
-		ps.listener.Close()
+	srv := ps.httpServer
+	listener := ps.listener
+	var transport *http.Transport
+	if ps.proxy != nil {
+		transport = ps.proxy.Tr
+	}
+	ps.httpServer = nil
+	ps.listener = nil
+	ps.mu.Unlock()
+
+	if srv != nil {
+		_ = srv.Close()
+	} else if listener != nil {
+		_ = listener.Close()
+	}
+	if transport != nil {
+		transport.CloseIdleConnections()
 	}
 
 	logger.Info("Proxy server stopped")
@@ -337,6 +392,15 @@ func PassThroughDomains() []string {
 
 // setupHandlers configures the goproxy request and response handlers
 func (ps *ProxyServer) setupHandlers() {
+	mitmConnect := ps.mitmConnect
+	if mitmConnect == nil {
+		mitmConnect = goproxy.MitmConnect
+	}
+	okConnect := ps.okConnect
+	if okConnect == nil {
+		okConnect = goproxy.OkConnect
+	}
+
 	// Use strict selective MITM: only domains listed in MITMDomains are decrypted.
 	// Everything else is passed through as a direct CONNECT tunnel to avoid
 	// breaking unrelated traffic and to keep the privacy boundary narrow.
@@ -345,12 +409,12 @@ func (ps *ProxyServer) setupHandlers() {
 			if ps.debug.Load() {
 				logger.Info("[proxy-debug] CONNECT MITM: %s", host)
 			}
-			return goproxy.MitmConnect, host
+			return mitmConnect, host
 		}
 		if ps.debug.Load() {
 			logger.Info("[proxy-debug] CONNECT pass-through (outside MITM allowlist): %s", host)
 		}
-		return goproxy.OkConnect, host
+		return okConnect, host
 	})
 	logger.Info("Configured CONNECT handling: strict MITM allowlist")
 
@@ -411,8 +475,7 @@ func readResponseBody(resp *http.Response) (body []byte, decoded bool, err error
 // setupWeChatHandlers configures WeChat-specific request and response handlers
 func (ps *ProxyServer) setupWeChatHandlers() {
 	// Video streaming domains - pass through without any modification
-	// This is critical for smooth video playback with AlwaysMitm strategy
-	videoStreamingPattern := regexp.MustCompile(`(finder\.video\.qq\.com|findermp\.video\.qq\.com|szextshort\.weixin\.qq\.com|mpvideo\.qpic\.cn)`)
+	videoStreamingPattern := regexp.MustCompile(`^(?i)(?:.+\.)?(?:finder\.video\.qq\.com|findermp\.video\.qq\.com|szextshort\.weixin\.qq\.com|mpvideo\.qpic\.cn)(?::\d+)?$`)
 	ps.proxy.OnResponse(goproxy.ReqHostMatches(videoStreamingPattern)).
 		DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
 			// Return response as-is without any modification
@@ -422,35 +485,35 @@ func (ps *ProxyServer) setupWeChatHandlers() {
 	// Strip conditional cache validators and unsupported encodings (such as zstd in
 	// WeChat 4.x embedded Chromium/XWeb) on MITM allowlisted HTML/JS domains so
 	// responses are always inspectable and do not short-circuit with 304.
-	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`(channels\.weixin\.qq\.com|res\.wx\.qq\.com)`))).
+	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?(?:channels\.weixin\.qq\.com|res\.wx\.qq\.com)(?::\d+)?$`))).
 		DoFunc(ps.prepareWeChatAssetRequest)
 
 	// Handle requests to /res-downloader/wechat endpoint (from injected JS)
-	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`wxapp\.tc\.qq\.com`))).
+	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?wxapp\.tc\.qq\.com(?::\d+)?$`))).
 		DoFunc(ps.handleWeChatAPIRequest)
 
 	// Handle same-origin requests to /res-downloader/wechat from channels.weixin.qq.com
 	// (We inject a script into Channels pages and post back to the same origin.)
-	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`channels\.weixin\.qq\.com`))).
+	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?channels\.weixin\.qq\.com(?::\d+)?$`))).
 		DoFunc(ps.handleWeChatAPIRequest)
 
 	// Diagnostics: capture WeChat page error reports (contains useful JS error details)
-	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`channels\.weixin\.qq\.com`))).
+	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?channels\.weixin\.qq\.com(?::\d+)?$`))).
 		DoFunc(ps.handleWeChatReportRequest)
 
 	// Handle JS responses from res.wx.qq.com for injection
-	ps.proxy.OnResponse(goproxy.ReqHostMatches(regexp.MustCompile(`res\.wx\.qq\.com`))).
+	ps.proxy.OnResponse(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?res\.wx\.qq\.com(?::\d+)?$`))).
 		DoFunc(ps.handleWeChatJSResponse)
 
 	// Handle HTML responses from channels.weixin.qq.com for version injection
-	ps.proxy.OnResponse(goproxy.ReqHostMatches(regexp.MustCompile(`channels\.weixin\.qq\.com`))).
+	ps.proxy.OnResponse(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?channels\.weixin\.qq\.com(?::\d+)?$`))).
 		DoFunc(ps.handleWeChatHTMLResponse)
 }
 
 // handleWeChatReportRequest logs request bodies for /web/report-error and /web/report-perf
 // to help diagnose why the Channels page fails under MITM.
 func (ps *ProxyServer) handleWeChatReportRequest(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
-	if !ps.debug.Load() || r == nil {
+	if !ps.debug.Load() || r == nil || r.URL == nil {
 		return r, nil
 	}
 	if !strings.Contains(r.URL.Path, "/web/report-") {
@@ -462,29 +525,32 @@ func (ps *ProxyServer) handleWeChatReportRequest(r *http.Request, ctx *goproxy.P
 		return r, nil
 	}
 
-	var bodyBytes []byte
+	// Avoid buffering huge bodies; peek at most maxLog+1 bytes and stream the rest untouched.
+	const maxLog = 8 * 1024
+	var peeked []byte
+	truncated := false
 	if r.Body != nil {
-		b, err := io.ReadAll(r.Body)
+		origBody := r.Body
+		b, err := io.ReadAll(io.LimitReader(origBody, maxLog+1))
 		if err == nil {
-			bodyBytes = b
+			peeked = b
 		}
-		_ = r.Body.Close()
-		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		r.Body = readCloser{
+			Reader: io.MultiReader(bytes.NewReader(peeked), origBody),
+			Closer: origBody,
+		}
 	}
 
-	// Avoid dumping huge bodies; keep first 8KB
-	const maxLog = 8 * 1024
-	logBody := bodyBytes
-	truncated := false
+	logBody := peeked
 	if len(logBody) > maxLog {
 		logBody = logBody[:maxLog]
 		truncated = true
 	}
-	logger.Info("[proxy-debug] REPORT %s %s ct=%q len=%d truncated=%v body=%s",
+	logger.Info("[proxy-debug] REPORT %s %s ct=%q peekLen=%d truncated=%v body=%s",
 		r.Method,
 		r.URL.String(),
 		r.Header.Get("Content-Type"),
-		len(bodyBytes),
+		len(logBody),
 		truncated,
 		string(logBody),
 	)
@@ -492,17 +558,43 @@ func (ps *ProxyServer) handleWeChatReportRequest(r *http.Request, ctx *goproxy.P
 	return r, nil
 }
 
+func isAllowedWeChatAPIHost(host string) bool {
+	return hostMatchesDomain(host, "channels.weixin.qq.com") || hostMatchesDomain(host, "wxapp.tc.qq.com")
+}
+
 // handleWeChatAPIRequest handles POST requests to /res-downloader/wechat
 // Supports type=1/2 (video detection) and type=download (trigger download)
 func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
-	// Only handle requests to our fake endpoint
-	if !strings.Contains(r.URL.Path, "/res-downloader/wechat") {
+	if r == nil || r.URL == nil {
+		return r, nil
+	}
+	// Only handle requests to our virtual endpoint
+	if r.URL.Path != "/res-downloader/wechat" && !strings.HasSuffix(r.URL.Path, "/res-downloader/wechat") {
+		return r, nil
+	}
+
+	// Never intercept plain HTTP proxy requests or unallowlisted hosts.
+	if strings.EqualFold(r.URL.Scheme, "http") {
+		return r, nil
+	}
+	if !isAllowedWeChatAPIHost(r.Host) || (r.URL.Host != "" && !isAllowedWeChatAPIHost(r.URL.Host)) {
 		return r, nil
 	}
 
 	// Only handle POST requests
-	if r.Method != "POST" {
+	if r.Method != http.MethodPost {
 		return r, nil
+	}
+
+	// Require per-session anti-CSRF token injected into WeChat pages so other
+	// origins/local processes cannot forge detections or downloads through the proxy.
+	if expectedToken := ps.getSessionToken(); expectedToken != "" {
+		providedToken := strings.TrimSpace(r.Header.Get(wechatAPITokenHeader))
+		if len(providedToken) != len(expectedToken) ||
+			subtle.ConstantTimeCompare([]byte(providedToken), []byte(expectedToken)) != 1 {
+			logger.Warn("Rejected unauthorized /res-downloader/wechat request from host=%q", r.Host)
+			return r, goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusForbidden, "Forbidden")
+		}
 	}
 
 	// Get request type from query parameter
@@ -511,13 +603,20 @@ func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.Prox
 		reqType = "1" // Default to video detection
 	}
 
-	// Read request body
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		logger.Error("Failed to read WeChat request body: %v", err)
-		return r, goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusBadRequest, "Bad Request")
+	// Read bounded request body
+	var body []byte
+	if r.Body != nil {
+		var err error
+		body, err = io.ReadAll(io.LimitReader(r.Body, maxWeChatAPIBodyBytes+1))
+		_ = r.Body.Close()
+		if err != nil {
+			logger.Error("Failed to read WeChat request body: %v", err)
+			return r, goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusBadRequest, "Bad Request")
+		}
+		if len(body) > maxWeChatAPIBodyBytes {
+			return r, goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusRequestEntityTooLarge, "Payload Too Large")
+		}
 	}
-	r.Body.Close()
 
 	if ps.debug.Load() {
 		// Avoid dumping huge bodies; keep first 2KB
@@ -565,14 +664,31 @@ func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.Prox
 	return r, goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusOK, "OK")
 }
 
+func generateProxySessionToken() string {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err == nil {
+		return hex.EncodeToString(buf)
+	}
+	return fmt.Sprintf("session-%d", time.Now().UnixNano())
+}
+
+func (ps *ProxyServer) getSessionToken() string {
+	ps.injectedJSMu.Lock()
+	defer ps.injectedJSMu.Unlock()
+	return ps.sessionToken
+}
+
 // resetInjectionSession resets per-session JS injection tracking and refreshes
-// the cache-busting version parameter on each proxy Start.
+// the cache-busting version parameter and anti-CSRF token on each proxy Start.
 func (ps *ProxyServer) resetInjectionSession() {
+	token := generateProxySessionToken()
 	ps.injectedJSMu.Lock()
 	ps.injectedJSPaths = make(map[string]struct{})
+	ps.sessionToken = token
 	ps.injectedJSMu.Unlock()
 	if ps.jsInjector != nil {
 		ps.jsInjector.SetVersion(time.Now().Format("20060102150405"))
+		ps.jsInjector.SetSessionToken(token)
 	}
 }
 
@@ -657,6 +773,10 @@ func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.
 	// Prevent HTTP/3 (QUIC) upgrades that would bypass the local TCP MITM proxy.
 	resp.Header.Del("Alt-Svc")
 
+	if ctx.Req.Method == http.MethodHead || resp.StatusCode != http.StatusOK {
+		return resp
+	}
+
 	requestPath := ctx.Req.URL.String()
 	basePath := strings.Split(requestPath, "?")[0]
 	if ps.debug.Load() {
@@ -675,7 +795,9 @@ func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.
 	// Read raw bytes first so we can keep pass-through responses unchanged if we decide not to inject.
 	rawBody, err := readResponseBodyRaw(resp)
 	if err != nil {
-		logger.Error("Failed to read JS response body: %v", err)
+		if !errors.Is(err, errProxyBodyTooLarge) {
+			logger.Error("Failed to read JS response body: %v", err)
+		}
 		return resp
 	}
 
@@ -766,16 +888,33 @@ func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.
 	return resp
 }
 
-// readResponseBodyRaw reads the response body as-is and restores it, so we can decide later whether to modify.
+// readResponseBodyRaw reads up to maxProxyInspectBodyBytes from resp.Body and
+// restores resp.Body so pass-through responses remain intact. Responses larger
+// than the cap return errProxyBodyTooLarge while preserving the full stream.
 func readResponseBodyRaw(resp *http.Response) ([]byte, error) {
 	if resp.Body == nil {
 		return []byte{}, nil
 	}
-	raw, err := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
+	origBody := resp.Body
+	raw, err := io.ReadAll(io.LimitReader(origBody, maxProxyInspectBodyBytes+1))
+	if err != nil {
+		resp.Body = readCloser{
+			Reader: io.MultiReader(bytes.NewReader(raw), origBody),
+			Closer: origBody,
+		}
+		return raw, err
+	}
+	if len(raw) > maxProxyInspectBodyBytes {
+		resp.Body = readCloser{
+			Reader: io.MultiReader(bytes.NewReader(raw), origBody),
+			Closer: origBody,
+		}
+		return nil, errProxyBodyTooLarge
+	}
+	_ = origBody.Close()
 	// Restore the original bytes for pass-through
 	resp.Body = io.NopCloser(bytes.NewReader(raw))
-	return raw, err
+	return raw, nil
 }
 
 // decodeBodyBytes decodes gzip/br response bodies from raw bytes for inspection/modification.
@@ -788,12 +927,24 @@ func decodeBodyBytes(raw []byte, encoding string) ([]byte, bool, error) {
 			return nil, false, err
 		}
 		defer gr.Close()
-		b, err := io.ReadAll(gr)
-		return b, err == nil, err
+		b, err := io.ReadAll(io.LimitReader(gr, maxProxyInspectBodyBytes+1))
+		if err != nil {
+			return nil, false, err
+		}
+		if len(b) > maxProxyInspectBodyBytes {
+			return nil, false, errProxyBodyTooLarge
+		}
+		return b, true, nil
 	case "br":
 		br := brotli.NewReader(bytes.NewReader(raw))
-		b, err := io.ReadAll(br)
-		return b, err == nil, err
+		b, err := io.ReadAll(io.LimitReader(br, maxProxyInspectBodyBytes+1))
+		if err != nil {
+			return nil, false, err
+		}
+		if len(b) > maxProxyInspectBodyBytes {
+			return nil, false, errProxyBodyTooLarge
+		}
+		return b, true, nil
 	default:
 		// no encoding
 		return raw, false, nil
@@ -809,6 +960,10 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 
 	// Prevent HTTP/3 (QUIC) upgrades that would bypass the local TCP MITM proxy.
 	resp.Header.Del("Alt-Svc")
+
+	if resp.StatusCode != http.StatusOK || (ctx != nil && ctx.Req != nil && ctx.Req.Method == http.MethodHead) {
+		return resp
+	}
 
 	contentType := resp.Header.Get("Content-Type")
 	if ps.debug.Load() && ctx != nil && ctx.Req != nil {
@@ -827,7 +982,9 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 	// the original body for pass-through.
 	rawBody, err := readResponseBodyRaw(resp)
 	if err != nil {
-		logger.Error("Failed to read HTML response body: %v", err)
+		if !errors.Is(err, errProxyBodyTooLarge) {
+			logger.Error("Failed to read HTML response body: %v", err)
+		}
 		return resp
 	}
 	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
@@ -838,8 +995,8 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 		}
 		return resp
 	}
-	// If Content-Encoding exists but we didn't decode it, do NOT modify this response.
-	if !decoded && encoding != "" {
+	// If Content-Encoding exists (other than identity) and we didn't decode it, do NOT modify this response.
+	if !decoded && encoding != "" && encoding != "identity" {
 		if ps.debug.Load() && ctx != nil && ctx.Req != nil {
 			logger.Info("[proxy-debug] SKIP html (cannot decode enc=%q): %s", resp.Header.Get("Content-Encoding"), ctx.Req.URL.String())
 		}
@@ -859,8 +1016,8 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 	resp.ContentLength = int64(len(modifiedBody))
 	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(modifiedBody)))
 	setNoStoreHeaders(resp.Header)
-	// Remove encoding only if we decoded it
-	if decoded {
+	// Remove encoding only if we decoded it or stripped identity
+	if decoded || encoding == "identity" {
 		resp.Header.Del("Content-Encoding")
 	}
 	if ps.debug.Load() && ctx != nil && ctx.Req != nil {
@@ -868,6 +1025,63 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 	}
 
 	return resp
+}
+
+// indexASCIIFold finds the first byte index of ASCII lowercase needle in s using
+// ASCII-only case folding so byte offsets always match s even with multi-byte Unicode.
+func indexASCIIFold(s, lowerNeedle string) int {
+	nLen := len(lowerNeedle)
+	if nLen == 0 {
+		return 0
+	}
+	if nLen > len(s) {
+		return -1
+	}
+	for i := 0; i <= len(s)-nLen; i++ {
+		matched := true
+		for j := 0; j < nLen; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// lastIndexASCIIFold finds the last byte index of ASCII lowercase needle in s.
+func lastIndexASCIIFold(s, lowerNeedle string) int {
+	nLen := len(lowerNeedle)
+	if nLen == 0 {
+		return len(s)
+	}
+	if nLen > len(s) {
+		return -1
+	}
+	for i := len(s) - nLen; i >= 0; i-- {
+		matched := true
+		for j := 0; j < nLen; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
 }
 
 // injectDownloadButtonScript injects the download button JavaScript into HTML content
@@ -880,32 +1094,266 @@ func (ps *ProxyServer) injectDownloadButtonScript(htmlContent string) string {
 	scriptTag := fmt.Sprintf("<script>%s</script>", downloadScript)
 
 	// Prefer injecting early (inside <head>) so fetch/XHR hooks are installed
-	// before the page's main bundles execute.
-	lowerHTML := strings.ToLower(htmlContent)
-
-	// Insert right after <head ...> if present
-	if headIdx := strings.Index(lowerHTML, "<head"); headIdx != -1 {
-		if gtIdx := strings.Index(lowerHTML[headIdx:], ">"); gtIdx != -1 {
+	// before the page's main bundles execute. Use ASCII-only case folding so
+	// Unicode characters (e.g. Turkish İ) never shift byte offsets.
+	if headIdx := indexASCIIFold(htmlContent, "<head"); headIdx != -1 {
+		if gtIdx := strings.IndexByte(htmlContent[headIdx:], '>'); gtIdx != -1 {
 			insertAt := headIdx + gtIdx + 1
 			return htmlContent[:insertAt] + scriptTag + htmlContent[insertAt:]
 		}
 	}
 
 	// Fallback: insert before the first <script ...> to be as early as possible
-	if scriptIdx := strings.Index(lowerHTML, "<script"); scriptIdx != -1 {
+	if scriptIdx := indexASCIIFold(htmlContent, "<script"); scriptIdx != -1 {
 		return htmlContent[:scriptIdx] + scriptTag + htmlContent[scriptIdx:]
 	}
 
 	// Last resorts: before </body> / </html> / append
-	if idx := strings.LastIndex(lowerHTML, "</body>"); idx != -1 {
+	if idx := lastIndexASCIIFold(htmlContent, "</body>"); idx != -1 {
 		return htmlContent[:idx] + scriptTag + htmlContent[idx:]
 	}
-	if idx := strings.LastIndex(lowerHTML, "</html>"); idx != -1 {
+	if idx := lastIndexASCIIFold(htmlContent, "</html>"); idx != -1 {
 		return htmlContent[:idx] + scriptTag + htmlContent[idx:]
 	}
 
 	// If no closing tags found, append to end
 	return htmlContent + scriptTag
+}
+
+// dialUpstreamConnect dials pass-through CONNECT tunnels through the configured
+// upstream proxy (HTTP/HTTPS CONNECT or SOCKS5/SOCKS5h), or directly when unset.
+func (ps *ProxyServer) dialUpstreamConnect(req *http.Request, network, addr string) (net.Conn, error) {
+	ctx := context.Background()
+	if req != nil && req.Context() != nil {
+		ctx = req.Context()
+	}
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
+	upstreamURL, err := ps.upstreamProxyForRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	if upstreamURL == nil {
+		return dialer.DialContext(ctx, network, addr)
+	}
+
+	scheme := strings.ToLower(upstreamURL.Scheme)
+	switch scheme {
+	case "http", "https":
+		return dialViaHTTPConnectProxy(ctx, dialer, upstreamURL, network, addr)
+	case "socks5", "socks5h":
+		return dialViaSOCKS5Proxy(ctx, dialer, upstreamURL, network, addr)
+	default:
+		return dialer.DialContext(ctx, network, addr)
+	}
+}
+
+func dialViaHTTPConnectProxy(ctx context.Context, dialer *net.Dialer, proxyURL *url.URL, network, targetAddr string) (net.Conn, error) {
+	proxyAddr := proxyURL.Host
+	if _, _, err := net.SplitHostPort(proxyAddr); err != nil {
+		defaultPort := "80"
+		if strings.EqualFold(proxyURL.Scheme, "https") {
+			defaultPort = "443"
+		}
+		proxyAddr = net.JoinHostPort(proxyURL.Hostname(), defaultPort)
+	}
+
+	conn, err := dialer.DialContext(ctx, network, proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(proxyURL.Scheme, "https") {
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: proxyURL.Hostname()})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = tlsConn
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+
+	connectReq := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Opaque: targetAddr},
+		Host:   targetAddr,
+		Header: make(http.Header),
+	}
+	if proxyURL.User != nil {
+		password, _ := proxyURL.User.Password()
+		cred := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + password))
+		connectReq.Header.Set("Proxy-Authorization", "Basic "+cred)
+	}
+	if err := connectReq.Write(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, connectReq)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = conn.Close()
+		return nil, fmt.Errorf("upstream proxy CONNECT %s failed: %s", targetAddr, resp.Status)
+	}
+	_ = conn.SetDeadline(time.Time{})
+
+	if br.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, r: br}, nil
+	}
+	return conn, nil
+}
+
+func dialViaSOCKS5Proxy(ctx context.Context, dialer *net.Dialer, proxyURL *url.URL, network, targetAddr string) (net.Conn, error) {
+	proxyAddr := proxyURL.Host
+	if _, _, err := net.SplitHostPort(proxyAddr); err != nil {
+		proxyAddr = net.JoinHostPort(proxyURL.Hostname(), "1080")
+	}
+
+	targetHost, targetPortText, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid target address %q: %w", targetAddr, err)
+	}
+	targetPort, err := strconv.Atoi(targetPortText)
+	if err != nil || targetPort < 1 || targetPort > 65535 {
+		return nil, fmt.Errorf("invalid target port %q", targetPortText)
+	}
+
+	conn, err := dialer.DialContext(ctx, network, proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			_ = conn.Close()
+		}
+	}()
+
+	deadline := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+
+	hasAuth := proxyURL.User != nil && proxyURL.User.Username() != ""
+	var greeting []byte
+	if hasAuth {
+		greeting = []byte{0x05, 0x02, 0x00, 0x02}
+	} else {
+		greeting = []byte{0x05, 0x01, 0x00}
+	}
+	if _, err := conn.Write(greeting); err != nil {
+		return nil, err
+	}
+
+	methodReply := make([]byte, 2)
+	if _, err := io.ReadFull(conn, methodReply); err != nil {
+		return nil, err
+	}
+	if methodReply[0] != 0x05 {
+		return nil, fmt.Errorf("unsupported SOCKS version: %d", methodReply[0])
+	}
+	switch methodReply[1] {
+	case 0x00:
+		// No authentication required
+	case 0x02:
+		if !hasAuth {
+			return nil, fmt.Errorf("SOCKS5 proxy requires authentication")
+		}
+		username := proxyURL.User.Username()
+		password, _ := proxyURL.User.Password()
+		if len(username) > 255 || len(password) > 255 {
+			return nil, fmt.Errorf("SOCKS5 credentials too long")
+		}
+		authReq := make([]byte, 0, 3+len(username)+len(password))
+		authReq = append(authReq, 0x01, byte(len(username)))
+		authReq = append(authReq, username...)
+		authReq = append(authReq, byte(len(password)))
+		authReq = append(authReq, password...)
+		if _, err := conn.Write(authReq); err != nil {
+			return nil, err
+		}
+		authReply := make([]byte, 2)
+		if _, err := io.ReadFull(conn, authReply); err != nil {
+			return nil, err
+		}
+		if authReply[1] != 0x00 {
+			return nil, fmt.Errorf("SOCKS5 authentication failed")
+		}
+	default:
+		return nil, fmt.Errorf("SOCKS5 proxy rejected authentication methods (%d)", methodReply[1])
+	}
+
+	req := make([]byte, 0, 7+len(targetHost))
+	req = append(req, 0x05, 0x01, 0x00)
+	if ip := net.ParseIP(targetHost); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			req = append(req, 0x01)
+			req = append(req, v4...)
+		} else {
+			req = append(req, 0x04)
+			req = append(req, ip.To16()...)
+		}
+	} else {
+		if len(targetHost) > 255 {
+			return nil, fmt.Errorf("target hostname too long for SOCKS5")
+		}
+		req = append(req, 0x03, byte(len(targetHost)))
+		req = append(req, targetHost...)
+	}
+	var portBuf [2]byte
+	binary.BigEndian.PutUint16(portBuf[:], uint16(targetPort))
+	req = append(req, portBuf[:]...)
+	if _, err := conn.Write(req); err != nil {
+		return nil, err
+	}
+
+	header := make([]byte, 4)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		return nil, err
+	}
+	if header[0] != 0x05 {
+		return nil, fmt.Errorf("invalid SOCKS5 connect reply version: %d", header[0])
+	}
+	if header[1] != 0x00 {
+		return nil, fmt.Errorf("SOCKS5 connect to %s failed with status 0x%02x", targetAddr, header[1])
+	}
+
+	var addrBytes int
+	switch header[3] {
+	case 0x01:
+		addrBytes = 4
+	case 0x04:
+		addrBytes = 16
+	case 0x03:
+		var lenByte [1]byte
+		if _, err := io.ReadFull(conn, lenByte[:]); err != nil {
+			return nil, err
+		}
+		addrBytes = int(lenByte[0])
+	default:
+		return nil, fmt.Errorf("unsupported SOCKS5 reply address type: %d", header[3])
+	}
+	discard := make([]byte, addrBytes+2)
+	if _, err := io.ReadFull(conn, discard); err != nil {
+		return nil, err
+	}
+
+	_ = conn.SetDeadline(time.Time{})
+	closeOnErr = false
+	return conn, nil
 }
 
 // GetWeChatHandler returns the WeChat handler instance

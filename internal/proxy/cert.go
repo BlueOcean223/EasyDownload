@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"EasyDownload/internal/utils"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -10,11 +11,13 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
 // CertManager handles CA certificate generation and installation
 type CertManager struct {
+	mu       sync.Mutex
 	CertDir  string
 	CertPath string
 	KeyPath  string
@@ -29,20 +32,46 @@ func NewCertManager(certDir string) *CertManager {
 	}
 }
 
-// EnsureCertDir ensures the certificate directory exists
+// EnsureCertDir ensures the certificate directory exists with owner-only permissions.
 func (cm *CertManager) EnsureCertDir() error {
-	return os.MkdirAll(cm.CertDir, 0755)
+	if err := os.MkdirAll(cm.CertDir, 0700); err != nil {
+		return err
+	}
+	_ = os.Chmod(cm.CertDir, 0700)
+	return nil
 }
 
 // CertExists checks if CA certificate already exists
 func (cm *CertManager) CertExists() bool {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	return cm.certExistsLocked()
+}
+
+func (cm *CertManager) certExistsLocked() bool {
 	_, certErr := os.Stat(cm.CertPath)
 	_, keyErr := os.Stat(cm.KeyPath)
 	return certErr == nil && keyErr == nil
 }
 
-// GenerateCACert generates a new CA certificate and private key
+// GenerateCACert generates a new CA certificate and private key atomically.
 func (cm *CertManager) GenerateCACert() error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	return cm.generateCACertLocked()
+}
+
+// EnsureCACert generates a CA certificate and private key if either file is missing.
+func (cm *CertManager) EnsureCACert() error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if cm.certExistsLocked() {
+		return nil
+	}
+	return cm.generateCACertLocked()
+}
+
+func (cm *CertManager) generateCACertLocked() error {
 	if err := cm.EnsureCertDir(); err != nil {
 		return fmt.Errorf("failed to create cert directory: %w", err)
 	}
@@ -84,34 +113,62 @@ func (cm *CertManager) GenerateCACert() error {
 		return fmt.Errorf("failed to create certificate: %w", err)
 	}
 
-	// Save certificate
-	certFile, err := os.Create(cm.CertPath)
-	if err != nil {
-		return fmt.Errorf("failed to create cert file: %w", err)
-	}
-	defer certFile.Close()
-
-	if err := pem.Encode(certFile, &pem.Block{Type: "CERTIFICATE", Bytes: certDER}); err != nil {
-		return fmt.Errorf("failed to write cert file: %w", err)
-	}
-
-	// Save private key
-	keyFile, err := os.Create(cm.KeyPath)
-	if err != nil {
-		return fmt.Errorf("failed to create key file: %w", err)
-	}
-	defer keyFile.Close()
-
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 	keyDER := x509.MarshalPKCS1PrivateKey(privateKey)
-	if err := pem.Encode(keyFile, &pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER}); err != nil {
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: keyDER})
+
+	// Write private key atomically with 0600 permissions before publishing certificate.
+	if err := writeCertFileAtomic(cm.KeyPath, keyPEM, 0600); err != nil {
 		return fmt.Errorf("failed to write key file: %w", err)
+	}
+	if err := writeCertFileAtomic(cm.CertPath, certPEM, 0644); err != nil {
+		return fmt.Errorf("failed to write cert file: %w", err)
 	}
 
 	return nil
 }
 
+func writeCertFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".cert-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := utils.AtomicReplaceFile(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // LoadCACert loads the CA certificate and private key
 func (cm *CertManager) LoadCACert() (*x509.Certificate, *rsa.PrivateKey, error) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
 	// Load certificate
 	certPEM, err := os.ReadFile(cm.CertPath)
 	if err != nil {

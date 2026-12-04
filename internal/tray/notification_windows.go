@@ -3,41 +3,41 @@
 package tray
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
 )
 
-// showNotification displays a Windows notification using PowerShell
-// This is a simple cross-compatible approach that works on Windows 10+
-func showNotification(title, message string) {
-	// Escape special characters for PowerShell
-	title = escapeForPowerShell(title)
-	message = escapeForPowerShell(message)
-
-	// Use PowerShell to show a toast notification
-	script := `
+const windowsToastScript = `
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 
-$template = @"
-<toast>
-    <visual>
-        <binding template="ToastText02">
-            <text id="1">` + title + `</text>
-            <text id="2">` + message + `</text>
-        </binding>
-    </visual>
-</toast>
-"@
-
-$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml($template)
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$texts = $xml.GetElementsByTagName("text")
+if ($texts.Length -ge 1) {
+    $texts.Item(0).AppendChild($xml.CreateTextNode($env:EASYDOWNLOAD_NOTIFY_TITLE)) | Out-Null
+}
+if ($texts.Length -ge 2) {
+    $texts.Item(1).AppendChild($xml.CreateTextNode($env:EASYDOWNLOAD_NOTIFY_MESSAGE)) | Out-Null
+}
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("EasyDownload").Show($toast)
 `
 
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+// showNotification displays a Windows notification using PowerShell.
+// Title and message are passed via environment variables and inserted as XML
+// text nodes so untrusted content can never be interpreted as PowerShell code
+// or XML markup.
+func showNotification(title, message string) {
+	title = sanitizeNotificationEnvValue(title)
+	message = sanitizeNotificationEnvValue(message)
+
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", windowsToastScript)
+	cmd.Env = append(os.Environ(),
+		"EASYDOWNLOAD_NOTIFY_TITLE="+title,
+		"EASYDOWNLOAD_NOTIFY_MESSAGE="+message,
+	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow: true,
 	}
@@ -45,13 +45,6 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 	go cmd.Run()
 }
 
-// escapeForPowerShell escapes special characters for PowerShell strings
-func escapeForPowerShell(s string) string {
-	// Replace characters that could break the XML or PowerShell
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	s = strings.ReplaceAll(s, "\"", "&quot;")
-	s = strings.ReplaceAll(s, "'", "&apos;")
-	return s
+func sanitizeNotificationEnvValue(s string) string {
+	return strings.ReplaceAll(s, "\x00", "")
 }

@@ -1,8 +1,8 @@
 package utils
 
 import (
+	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -39,36 +39,38 @@ func FileExists(path string) bool {
 	return err == nil
 }
 
-// OpenFolder opens a folder in the system file manager
+// OpenFolder opens an existing local directory in the system file manager.
 func OpenFolder(path string) error {
-	var cmd *exec.Cmd
-
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("explorer", path)
-	case "darwin":
-		cmd = exec.Command("open", path)
-	default:
-		cmd = exec.Command("xdg-open", path)
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath == "" {
+		return fmt.Errorf("folder path is empty")
 	}
-
-	return cmd.Start()
+	cleanPath = filepath.Clean(cleanPath)
+	info, err := os.Stat(cleanPath)
+	if err != nil {
+		return fmt.Errorf("folder does not exist: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("path is not a directory: %s", cleanPath)
+	}
+	return openFolderPlatform(cleanPath)
 }
 
-// OpenFile opens a file with the default application
+// OpenFile opens an existing local file with the default application.
 func OpenFile(path string) error {
-	var cmd *exec.Cmd
-
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", "", path)
-	case "darwin":
-		cmd = exec.Command("open", path)
-	default:
-		cmd = exec.Command("xdg-open", path)
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath == "" {
+		return fmt.Errorf("file path is empty")
 	}
-
-	return cmd.Start()
+	cleanPath = filepath.Clean(cleanPath)
+	info, err := os.Stat(cleanPath)
+	if err != nil {
+		return fmt.Errorf("file does not exist: %w", err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("path is a directory, not a file: %s", cleanPath)
+	}
+	return openFilePlatform(cleanPath)
 }
 
 // FormatBytes formats bytes to human readable string

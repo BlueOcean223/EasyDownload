@@ -2,13 +2,19 @@ package proxy
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
+const wechatAPITokenHeader = "X-EasyDownload-WeChat-Token"
+
 // JSInjector handles JavaScript injection for WeChat video capture
 type JSInjector struct {
-	version string // Used for JS file version control to force cache refresh
+	mu           sync.RWMutex
+	version      string // Used for JS file version control to force cache refresh
+	sessionToken string // Per-session anti-CSRF token for /res-downloader/wechat
 }
 
 // NewJSInjector creates a new JSInjector instance
@@ -39,7 +45,10 @@ const downloadButtonScript = `
     try {
       fetch("/res-downloader/wechat?type=ping", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-EasyDownload-WeChat-Token": (window.__easydownload_token__ || "")
+        },
         body: JSON.stringify({
           ts: Date.now(),
           href: (function(){ try { return location.href; } catch(e){ return ""; } })(),
@@ -700,7 +709,10 @@ const downloadButtonScript = `
   function __ed_postVideoInfo(payload) {
     fetch("/res-downloader/wechat?type=1", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-EasyDownload-WeChat-Token": (window.__easydownload_token__ || "")
+      },
       body: JSON.stringify(payload)
     }).catch(function(err) {
       if (window.__easydownload_trace__) window.__easydownload_trace__('video:send:fail', { err: String(err || '') });
@@ -1481,7 +1493,10 @@ const downloadButtonScript = `
         count++;
         fetch("/res-downloader/wechat?type=trace", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-EasyDownload-WeChat-Token": (window.__easydownload_token__ || "")
+          },
           body: JSON.stringify({
             ts: now,
             event: String(eventName),
@@ -1507,7 +1522,10 @@ const downloadButtonScript = `
         count++;
         fetch("/res-downloader/wechat?type=trace", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-EasyDownload-WeChat-Token": (window.__easydownload_token__ || "")
+          },
           body: JSON.stringify({
             ts: now,
             event: String(reason),
@@ -2308,7 +2326,10 @@ const downloadButtonScript = `
     showToast('正在准备下载...');
     fetch("/res-downloader/wechat?type=download", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-EasyDownload-WeChat-Token": (window.__easydownload_token__ || "")
+      },
       body: JSON.stringify(payload)
     }).catch(function(err) {
       if (window.__easydownload_trace__) window.__easydownload_trace__('download:send:fail', { err: String(err || '') });
@@ -2526,7 +2547,11 @@ var (
 
 // GetDownloadButtonScript returns the JavaScript code for download button injection
 func (ji *JSInjector) GetDownloadButtonScript() string {
-	return downloadButtonScript
+	token := ji.GetSessionToken()
+	if token == "" {
+		return downloadButtonScript
+	}
+	return "window.__easydownload_token__=" + strconv.Quote(token) + ";\n" + downloadButtonScript
 }
 
 // InjectMediaCapture injects capture code into the get media() getter
@@ -2558,7 +2583,10 @@ func (ji *JSInjector) InjectMediaCapture(jsContent string) string {
 										};
 										fetch("/res-downloader/wechat?type=1", {
 										  method: "POST",
-										  headers: { "Content-Type": "application/json" },
+										  headers: {
+										    "Content-Type": "application/json",
+										    "X-EasyDownload-WeChat-Token": (window.__easydownload_token__ || "")
+										  },
 										  body: JSON.stringify(_payload),
 										});
 									}
@@ -2751,7 +2779,10 @@ func (ji *JSInjector) InjectCommentCapture(jsContent string) string {
 												};
 												fetch("/res-downloader/wechat?type=2", {
 												  method: "POST",
-												  headers: { "Content-Type": "application/json" },
+												  headers: {
+												    "Content-Type": "application/json",
+												    "X-EasyDownload-WeChat-Token": (window.__easydownload_token__ || "")
+												  },
 												  body: JSON.stringify(_payload),
 												});
 											}
@@ -2778,7 +2809,7 @@ func (ji *JSInjector) InjectCommentCapture(jsContent string) string {
 // AddVersionToJSLinks adds version query parameter to ALL JS links in HTML
 // This forces the browser to fetch fresh JS files that we can inject into
 func (ji *JSInjector) AddVersionToJSLinks(htmlContent string) string {
-	v := "?v=" + ji.version
+	v := "?v=" + ji.GetVersion()
 
 	// Replace src="...js" with src="...js?v=VERSION"
 	result := jsSrcLinkRegex.ReplaceAllString(htmlContent, `$1.js`+v+`$2`)
@@ -2792,7 +2823,7 @@ func (ji *JSInjector) AddVersionToJSLinks(htmlContent string) string {
 // AddVersionToJSImports adds version parameter to .js" references inside JS content
 // This ensures dynamically imported modules also bypass cache
 func (ji *JSInjector) AddVersionToJSImports(jsContent string) string {
-	v := "?v=" + ji.version
+	v := "?v=" + ji.GetVersion()
 
 	result := jsContent
 
@@ -2818,7 +2849,7 @@ func (ji *JSInjector) AddVersionToJSImports(jsContent string) string {
 func (ji *JSInjector) ShouldProcessJSForVersioning(path string) bool {
 	// Process all JS files that have our version parameter (indicating they came from versioned HTML)
 	return strings.HasSuffix(strings.Split(path, "?")[0], ".js") &&
-		strings.Contains(path, "v="+ji.version)
+		strings.Contains(path, "v="+ji.GetVersion())
 }
 
 // IsTargetJSFile checks if the given path is a target JS file that needs injection
@@ -2837,12 +2868,30 @@ func (ji *JSInjector) InjectAll(jsContent string) string {
 
 // GetVersion returns the current version string
 func (ji *JSInjector) GetVersion() string {
+	ji.mu.RLock()
+	defer ji.mu.RUnlock()
 	return ji.version
 }
 
 // SetVersion sets a custom version string (useful for testing)
 func (ji *JSInjector) SetVersion(version string) {
+	ji.mu.Lock()
+	defer ji.mu.Unlock()
 	ji.version = version
+}
+
+// GetSessionToken returns the per-session anti-CSRF token injected into WeChat pages.
+func (ji *JSInjector) GetSessionToken() string {
+	ji.mu.RLock()
+	defer ji.mu.RUnlock()
+	return ji.sessionToken
+}
+
+// SetSessionToken sets the per-session anti-CSRF token injected into WeChat pages.
+func (ji *JSInjector) SetSessionToken(token string) {
+	ji.mu.Lock()
+	defer ji.mu.Unlock()
+	ji.sessionToken = strings.TrimSpace(token)
 }
 
 // HasMediaGetter checks if the JS content contains the media getter
