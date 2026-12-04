@@ -23,6 +23,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - 重构下载队列（顶部胶囊筛选 + 平台色标进度卡片）、设置页（左侧 4 分组导航布局）及全部弹窗/网格组件，并同步更新前端单元测试与中英文 README。
 
 ### Fixed
+- **B 站暂停/恢复断点续传与分片下载修复**：
+  - 修复 B 站任务暂停后继续下载总是从头开始的问题（`internal/download/fetch/`、`internal/download/bilibili/`）：原实现中 B 站每次恢复会重新请求 `playurl` 刷新短期签名 CDN URL，导致 `fetch` 校验精确 `SelectedURL` 字符串失配并清空已下载临时文件。现为 `fetch.ResourceIdentity` 新增稳定逻辑资源键（`Key`）与同源镜像优先排序，在保留强 `ETag`/`Last-Modified`、`If-Range`、`Content-Range` 与总长严格校验的前提下支持跨刷新签名链接无损续传。
+  - 修复 B 站 `upos-*` CDN 对已下完文件返回无 validator 的 `416` 导致整段视频被清空重下的问题：新增 `416` 1 字节尾部 Range 探测与磁盘尾字节比对。
+  - 将 `fetch/multipart.go` 升级为可恢复分片下载（单分片 `.partial` 刷盘续传、完成后原子落盘、暂停/网络抖动保留 `.multipart` 目录、已组装文件单探测复用），并为 B 站 DASH 与工坊大文件（≥ 8 MiB，4 MiB 分片，4 并发）启用分片断点续传；同时修复恢复时 `onSizeKnown` 导致的进度瞬时归零与取消任务时的 `.multipart` 目录清理。
+- **全平台适配器下载可靠性与断点续传统一升级**：
+  - **核心下载引擎与 Windows 原子替换**（`internal/download/`）：修复关闭期间排队任务被新调度（`shuttingDown` 栅栏）、`handleError` 与停止命令竞态、`finalizeStop` 释放路径预留的 TOCTOU、非主产物恢复误释放路径预留、以及 `PublishFinal` 预提交失败残留 `PublishIntent`；补齐实时平滑下载速率计算（`task.Speed`）与终态/重置清零；Windows 原子替换与无覆盖发布增加 `\\?\` 长路径支持与瞬时文件锁指数退避重试。
+  - **通用 / 微信 / 抖音 / 小红书适配器全面加固**：
+    - 修复通用适配器（`generic_adapter.go`）在暂停时误删临时续传文件与强绑过期 `ExpectedSize` 的问题，统一为通用、微信、抖音、小红书大文件启用可恢复分片下载（4 MiB 分片 / 8 MiB 阈值 / 4 并发）与完整取消清理（含 `.multipart`/`.assemble.tmp`）。
+    - 微信适配器（`internal/download/wechat/`）：新增 `DecryptPrefix` 在内存中先校验解密前缀，单遍流式写出解密临时文件并边写边算 SHA-256（避免无效密钥反复复制大文件），补全 HTTP 401/403/404/410（`wechat.resource_expired`）与 429（`wechat.risk_control`）结构化分类并收紧 VOD URL 参数判定。
+    - 抖音与小红书适配器（`internal/download/douyin/`、`internal/download/xiaohongshu/`、`internal/utils/`）：图集状态文件（`album_state.go`）改为原子写入，图集 ZIP 打包升级为支持随时取消与 `zip.Store` 零重压缩的 `WriteZipAtomicContext` 且延后至 `PublishFinal` 之后清理临时目录；修复并发写 `state.json` 竞态、损坏 `state.json` 无法自愈、暂停时丢失已完成项与 LivePhoto 中间文件、小红书 `%v` 吞掉 `*fetch.Error` 导致超时不可重试、以及抖音并发评论扫描 `defer` 误清活跃 cancel 句柄等问题。
+- **安全边界、代理引擎、托盘与应用生命周期加固**：
+  - 修复 Windows 桌面通知 PowerShell 命令注入（改用环境变量 + XML `CreateTextNode`）及 `OpenFile` 使用 `cmd /c start` 的 Shell 注入风险（改用 `ShellExecuteW` 并校验路径存在性与类型）。
+  - 代理与内部 API 安全加固（`internal/proxy/`、`internal/api/`、`internal/settings/`）：消除 HTML 注入遇到多字节 Unicode（如 `İ`）时的切片 panic；为 `/res-downloader/wechat` 强制加入每会话随机 `X-EasyDownload-WeChat-Token` 反 CSRF 校验与严格锚定 HTTPS 域名匹配；为透传 HTTPS `CONNECT` 补齐 HTTP/HTTPS 与 SOCKS5/SOCKS5h 上游代理链并禁止本地端口自循环；`/api/proxy-image` 禁止 `image/svg+xml` 并下发 `nosniff` + 沙箱 CSP，`/api/proxy-media` 接入 SSRF 防护与重定向校验，非媒体路由禁止 query token 鉴权。
+  - 修复 Windows CA 证书卸载死循环/句柄泄漏、macOS 卸载残留 System.keychain 条目、Windows/macOS 系统代理重复启用覆盖用户原配置、托盘 OS 线程锁定与菜单协程退出、应用关闭顺序（先还原系统代理再停监听）以及 `ffmpeg`/`douyincli` 并发与参数安全隐患。
+- **前端状态围栏、弹窗生命周期与交互体验修复**：
+  - 修复 `stores/app.ts` 拒绝迟到事件时提前污染版本围栏的 bug 及终态 `progress` 未打终态标记问题；为 `stores/accounts.ts` 增加并发刷新序号防旧响应覆盖。
+  - 修复 B 站多 P 首次展开 `PartSelector` 立即自关闭、视频号引导完成第一步安装证书后第二步被立刻卸载、登录弹窗关闭后轮询泄漏与错误态塌陷、`ProxiedImage` 竞态 401 永久缓存、`<keep-alive>` 切页后图片网格清零与预览锁滚动、顶栏右侧拖动死区以及 `bg-canvas/80`/`bg-chrome/60` 透明度 token 失效等问题。
 - **微信视频号 4.x 代理兼容性、注入稳定性与大视频解密修复**：
   - 代理请求与响应硬化（`internal/proxy/server.go`）：对视频号白名单域名剥离 `If-None-Match`/`If-Modified-Since` 并将 `Accept-Encoding` 归一化为 `gzip, br`（修复微信 4.x 内核下发 `zstd` 或命中 `304` 缓存跳过注入的问题）；响应侧剥离 `Alt-Svc` 防止升级 HTTP/3 (QUIC) 绕过本地代理，对改写响应下发 `no-store` 防缓存，并接入 `AddVersionToJSImports` 为动态导入脚本附加版本参数；修复非目标 JS 注入计数永不重置与重复请求耗尽预算的问题，同时保护不支持压缩编码的 JS 响应不被误改写。
   - JS 注入器加固（`internal/proxy/injector.go`）：将 `finderGetCommentDetail` 匹配从依赖紧邻 `async` 的脆弱正则升级为字符串/模板字面量/注释感知的花括号配对扫描器，适配微信 4.1+/4.2 打包方法重排，并将 `AddVersionToJSImports` 正则提升为包级预编译变量。

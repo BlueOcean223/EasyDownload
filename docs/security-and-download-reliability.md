@@ -14,34 +14,32 @@ Internal API 仅监听本机回环地址：
 
 浏览器可访问的内部路由默认需要启动时随机生成的 token：
 
-- Header：`X-EasyDownload-Token: <token>`
-- 或用于 `<img>` / `<video>` 这类不能自定义 header 的场景：`?token=<token>`
-
-需要鉴权的路由包括：
-
-- `POST /api/detect`
-- `GET /api/videos`
-- `POST /api/clear`
-- `GET /api/proxy-image`
-- `GET /api/proxy-media`
+- API 读写路由（`POST /api/detect`、`GET /api/videos`、`POST /api/clear`）严格要求 Header `X-EasyDownload-Token: <token>`，不接受 URL query token，防止凭据泄露到日志或历史记录；`/api/detect` 请求体同时受 `1 MiB` `MaxBytesReader` 上限约束。
+- 媒体代理路由（`GET /api/proxy-image`、`GET /api/proxy-media`）支持 `X-EasyDownload-Token` 或用于 `<img>` / `<video>` 元素的 `?token=<token>`。
 
 `/api/health` 仅用于健康检查，不需要 token。
 
-CORS 不使用 `*`，只允许桌面前端、本地开发地址和已知注入来源。未带合法 token 的跨站请求即使能到达本机端口，也不能读写内部数据。
+CORS 不使用 `*`，只允许桌面前端、本地开发地址和已知注入来源。未带合法 token 的跨站请求即使能到达本机端口，也不能读写内部数据。`Start()` 在返回前同步完成本地回环端口监听并设置 `ReadHeaderTimeout` / `IdleTimeout`。
 
 ### 1.2 图片/媒体代理
 
-`/api/proxy-image` 用于前端封面和图片预览。为避免 SSRF，它会：
+`/api/proxy-image` 用于前端封面和图片预览。为避免 SSRF 和主动内容 XSS，它会：
 
 - 只允许 `http` / `https`
 - 请求前解析目标主机 IP
 - 阻止 localhost、回环地址、私网地址、link-local、multicast、unspecified、CGNAT 等地址
 - 自定义 Dial 时再次校验解析结果，避免 DNS 变更绕过
-- 限制图片最大 20MiB
-- 要求响应 `Content-Type` 为 `image/*`
+- 限制图片最大 20MiB，并随请求上下文取消及时中止上游拉取
+- 仅放行安全位图 MIME 白名单（`jpeg`/`png`/`webp`/`gif`/`avif`/`bmp`/`ico`/`apng`/`heic`/`heif`/`tiff`），显式拒绝 `image/svg+xml` 与非图片类型；响应附带 `X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: default-src 'none'; sandbox`
 - 限制重定向次数，并对重定向目标重复校验
 
-`/api/proxy-media` 仅允许已知抖音/字节系媒体域名，并支持转发 `Range` 请求供预览播放使用。
+`/api/proxy-media` 仅允许已知抖音/字节系媒体域名，复用同一 SSRF 防护 `safeDialContext` 并在每次重定向跳转时重新校验目标域名（最多 5 跳），限制响应 `Content-Type` 为安全音视频/流媒体类型并附带 `X-Content-Type-Options: nosniff`，支持转发 `Range` 请求供预览播放使用。
+
+### 1.3 本地进程与操作系统交互安全
+
+- Windows 桌面通知（`internal/tray/notification_windows.go`）通过环境变量向静态 PowerShell 脚本传参并以 XML `CreateTextNode` 写入标题与内容，杜绝标题/文件名导致的 PowerShell 命令注入。
+- 本地文件/目录打开（`internal/utils/open_windows.go`、`open_other.go`）先校验目标存在且类型匹配（目录/普通文件）；Windows 直接调用 `shell32.dll` `ShellExecuteW` 替代 `cmd /c start`，Unix/macOS 启动后异步回收子进程。
+- `douyin-open-cli` 参数传递校验禁止 `-` 前缀和控制字符，且对非幂等的 `auth login --begin` / `auth logout` 禁用自动重试。
 
 ## 2. MITM 代理边界
 
@@ -59,7 +57,7 @@ CONNECT 处理采用严格白名单：只有 `MITMDomains()` 中的页面/脚本
 - `res.wx.qq.com`
 - `wxapp.tc.qq.com`
 
-视频 CDN 域名不做 MITM，以避免影响播放性能和扩大隐私边界。上游代理配置在运行时修改后会关闭空闲连接，让新请求读取最新配置。HTML/JS 响应修改前会读取并恢复原始 body；遇到无法解码的 `Content-Encoding` 时跳过修改，不丢失原响应。
+视频 CDN 域名不做 MITM，以避免影响播放性能和扩大隐私边界。代理实例不修改 `goproxy` 包级全局状态；所有域名匹配正则均严格锚定主机边界；`/res-downloader/wechat` 虚拟端点仅在允许的 HTTPS 微信主机上生效，强制校验每会话随机注入的 `X-EasyDownload-WeChat-Token` 反 CSRF 令牌并限制请求体大小为 `4 MiB`。HTML 注入使用纯 ASCII 大小写折叠查找标签偏移，避免多字节 Unicode（如 `İ`）导致切片越界 panic；HTML/JS 响应检查与解压均受 `32 MiB` 上限保护，遇到超大或不支持编码的响应时完整透传原始流。透传 HTTPS `CONNECT` 隧道通过 `ConnectDialWithReq` 完整支持 HTTP/HTTPS `CONNECT` 与 SOCKS5/SOCKS5h 上游代理链；配置校验同时阻止回环指向本地 `proxyPort` 的自循环配置。CA 证书私钥以 `0600`（目录 `0700`）原子写入，代理运行期间禁止卸载 CA 证书；应用退出时先还原系统代理再停止本地代理监听。
 
 ## 3. 下载队列与状态持久化
 
@@ -109,18 +107,20 @@ Wails 的 pause/cancel/remove 请求立即返回 typed accepted receipt，包含
 
 平台文件字节传输统一走 composition root 注入的同一个 `internal/download/fetch.Fetcher`。Fetch 不承载平台 JSON/API 语义，也不直接发布最终文件；成功结果始终是经过 size/SHA 校验的临时文件，随后由 adapter 调用 manager 的 `PublishFinal`。
 
-断点续传身份由 `ResourceIdentity`、ETag/Last-Modified validator 和原子 sidecar 共同约束。续传请求使用 `If-Range`；sidecar 缺失、损坏、身份变化或 validator 不可信时安全清空 partial 并发出显式 progress reset，绝不拼接无法证明属于同一资源的字节。`416` 只有在本地长度与可信远端总长完全一致时才成功。
+断点续传身份由 `ResourceIdentity`、ETag/Last-Modified validator 和原子 sidecar 共同约束。当平台明确提供稳定的逻辑资源键 `ResourceIdentity.Key`（例如短期签名 CDN 链接在暂停恢复后刷新）时，sidecar 按 `ResourceKey` 匹配逻辑实体并优先尝试与上次 `SelectedURL` 同源/同路径的镜像，但仍严格要求 `If-Range`、强 ETag/Last-Modified validator、总长和 `Content-Range` 一致；未提供 `ResourceIdentity.Key` 时维持精确 `SelectedURL` 匹配。sidecar 缺失、损坏、身份变化或 validator 不可信时安全清空 partial（含 `.multipart` 分片目录）并发出显式 progress reset，绝不拼接无法证明属于同一资源的字节。`416` 只有在本地长度与可信远端总长及 validator 完全一致时才成功；当 CDN 在 `416` 响应中省略 validator 或 `Content-Range` 且本地长度已等于记录总长时，会额外发起 1 字节尾部 `GET Range`（带 `If-Range`）探测并校验响应 validator、总长及磁盘尾字节一致后才确认完成。
 
 `EquivalentMirrorURLs` 只接受平台明确声明为同一字节实体的 CDN 镜像，并继续执行同一身份校验。清晰度、媒体候选、API 路径、登录态等语义 fallback 留在平台 adapter。Fetch 仅对单资源的网络中断、短读和明确允许的状态码做短重试；`429` 默认不重试，只有 adapter 在 `RetryableStatusCodes` 显式允许时才重试。
 
 每次 HTTP attempt 都有 no-progress watchdog，默认两分钟；等待响应头或响应体长期没有新字节会返回结构化 timeout。安全重试前会重建或校验 Range 和 sidecar，并在需要完整重下时发 reset；持续收到字节会刷新 watchdog。
 
-multipart 必须显式启用，且满足：
+- multipart 必须显式启用，且满足：
 
-- Range 支持以 `GET Range` 探测结果为准，不能只信 `HEAD Accept-Ranges: bytes`。
-- 每个 chunk 必须返回 `206`，并校验 `Content-Range` 起止范围和总大小。
-- chunk 短读返回 `io.ErrUnexpectedEOF`。
-- 所有 part 必须共享同一 validator 和总大小，全部通过后才能组装临时文件。
+  - Range 支持以 `GET Range` 探测结果为准，不能只信 `HEAD Accept-Ranges: bytes`；已知总长低于阈值或单片大小、或磁盘已存在匹配的顺序续传文件时直接走顺序下载避免多余探测；当探测收到 `200 OK` 时直接消费当前响应避免重复请求。
+  - 每个 chunk 必须返回 `206`，并校验 `Content-Range` 起止范围和总大小。
+  - chunk 短读返回 `io.ErrUnexpectedEOF`。
+  - 所有 part 必须共享同一 validator 和总大小，单个 part 先写入 `.partial` 并在完整校验后原子替换落盘，全部通过后经原子临时文件组装为最终临时产物；分片数计算具备溢出与上限（10000）保护。
+  - 开启 `ResumePolicy.Enabled` 时，暂停/网络中断/超时保留 `.multipart` 目录中的已完成分片与已刷盘 `.partial` 分片；恢复时校验 sidecar 身份、`ETag`/`Last-Modified`、总长与 `MultipartPartSize` 全部一致后跳过已完成分片并对 `.partial` 分片按字节偏移继续请求（若已组装临时文件存在且校验一致则直接复用）；发生身份或完整性错误时立即清空分片并安全重下。
+- 当前 B 站（DASH 与工坊大文件）、抖音（视频）、小红书（视频与 LivePhoto）、微信视频号（大视频）与通用下载适配器均对大文件启用 4 MiB 分片 / 8 MiB 阈值 / 4 并发的可恢复分片传输，并在取消/删除时完整清理 `.tmp`、`.resume.json`、`.assemble.tmp` 与 `.multipart` 残留；图集打包统一使用支持取消与 `zip.Store` 零重压缩的 `WriteZipAtomicContext`，仅在 `PublishFinal` 成功后记录式清理临时目录。
 
 ## 5. Bilibili context、凭据和 FFmpeg
 
