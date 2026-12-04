@@ -95,11 +95,52 @@ jobs:
       contents: write
 
     steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Extract changelog notes
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["TAG_NAME"]
+          version = tag[1:] if tag.startswith("v") else tag
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          compare_link = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              match = re.search(
+                  rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  text,
+                  re.M | re.S,
+              )
+              if match:
+                  body = match.group(1)
+                  body = re.sub(r"\n(?:\[[^\]]+\]:\s+https?://\S+\s*)+$", "", body)
+                  notes = body.strip()
+              link_match = re.search(
+                  rf"^\[{re.escape(version)}\]:\s+(\S+)\s*$",
+                  text,
+                  re.M,
+              )
+              if link_match:
+                  compare_link = link_match.group(1)
+
+          if notes:
+              out = notes + "\n"
+              if compare_link:
+                  out += f"\n**Full Changelog**: {compare_link}\n"
+              pathlib.Path("release-notes.md").write_text(out, encoding="utf-8")
+          PY
 
       - name: Publish release
         env:
@@ -107,7 +148,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG_NAME" \
-            release-assets/*.zip \
-            --title "EasyDownload $TAG_NAME" \
-            --generate-notes
+          if [ -s release-notes.md ]; then
+            gh release create "$TAG_NAME" \
+              release-assets/*.zip \
+              --title "EasyDownload $TAG_NAME" \
+              --notes-file release-notes.md
+          else
+            gh release create "$TAG_NAME" \
+              release-assets/*.zip \
+              --title "EasyDownload $TAG_NAME" \
+              --generate-notes
+          fi
