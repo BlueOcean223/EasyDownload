@@ -17,7 +17,6 @@ const isVisible = ref(false)
 
 // Global image cache - MODULE LEVEL, persists across all component instances
 const globalImageCache = (() => {
-  // Use window to ensure single instance across hot reloads
   const key = '__proxied_image_cache__'
   if (!(window as any)[key]) {
     (window as any)[key] = new Map<string, 'loading' | 'loaded' | 'error'>()
@@ -33,20 +32,17 @@ const apiPort = computed(() => {
 
 const apiToken = computed(() => store.appInfo?.apiToken || '')
 
-// Build the proxied image URL
 const proxiedSrc = computed(() => {
   if (!props.src) return ''
   const tokenParam = apiToken.value ? `&token=${encodeURIComponent(apiToken.value)}` : ''
   return `http://127.0.0.1:${apiPort.value}/api/proxy-image?url=${encodeURIComponent(props.src)}${tokenParam}`
 })
 
-// Initialize state from global cache
 function initFromCache() {
   if (!proxiedSrc.value) return
-  
+
   const status = globalImageCache.get(proxiedSrc.value)
   if (status === 'loaded') {
-    // Already loaded before - show immediately
     isLoading.value = false
     hasError.value = false
     isVisible.value = true
@@ -55,19 +51,21 @@ function initFromCache() {
     hasError.value = true
     isVisible.value = false
   } else {
-    // Not in cache or still loading - start fresh
     isLoading.value = true
     hasError.value = false
     isVisible.value = false
   }
 }
 
-// Watch src changes
-watch(() => props.src, (newSrc) => {
-  if (newSrc) {
-    initFromCache()
-  }
-}, { immediate: true })
+watch(
+  () => props.src,
+  (newSrc) => {
+    if (newSrc) {
+      initFromCache()
+    }
+  },
+  { immediate: true }
+)
 
 function handleError() {
   hasError.value = true
@@ -85,7 +83,6 @@ function handleLoad() {
   if (proxiedSrc.value) {
     globalImageCache.set(proxiedSrc.value, 'loaded')
   }
-  // Trigger fade-in animation
   requestAnimationFrame(() => {
     isVisible.value = true
   })
@@ -94,17 +91,15 @@ function handleLoad() {
 
 <template>
   <div class="proxied-image-container" :class="props.class">
-    <!-- Loading/Error placeholder - fade out when image loads -->
     <div
-      class="placeholder w-full h-full flex items-center justify-center bg-dark-300 transition-opacity duration-150"
+      class="placeholder w-full h-full flex items-center justify-center bg-inset transition-opacity duration-150"
       :class="{ 'opacity-0 pointer-events-none': isVisible }"
     >
       <slot name="placeholder">
-        <PlayCircleOutline class="w-12 h-12 text-gray-600" />
+        <PlayCircleOutline class="w-10 h-10 text-text-tertiary opacity-50" />
       </slot>
     </div>
 
-    <!-- Actual image with fade-in animation -->
     <img
       v-if="proxiedSrc"
       :src="proxiedSrc"

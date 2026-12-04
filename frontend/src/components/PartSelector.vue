@@ -437,7 +437,7 @@ const getRowKey = (row: BilibiliPart & { index: number }) => row.index
 }
 
 .text-primary {
-  color: var(--primary-color, #18a058);
+  color: var(--accent);
 }
 
 .part-title-cell {

@@ -1,0 +1,376 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import { flushPromises, mount } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
+import HomeView from './Home.vue'
+import type { BilibiliVideo, DouyinCLIStatus, DouyinCommentScanResult, XHSItem } from '@/types'
+
+const mocks = vi.hoisted(() => {
+  const listeners = new Map<string, Array<(...args: any[]) => void>>()
+  return {
+    listeners,
+    message: {
+      info: vi.fn(),
+      warning: vi.fn(),
+      success: vi.fn(),
+      error: vi.fn(),
+    },
+    app: {
+      GetBilibiliVideoInfo: vi.fn(),
+      GetBilibiliVideoInfoWithAllParts: vi.fn(),
+      DownloadBilibiliVideo: vi.fn(),
+      DownloadBilibiliPart: vi.fn(),
+      GetBilibiliUserInfo: vi.fn(),
+      HasBilibiliSessData: vi.fn(),
+      GetDouyinVideoInfo: vi.fn(),
+      DownloadDouyinVideo: vi.fn(),
+      DownloadDouyinAlbumPartial: vi.fn(),
+      GetDouyinCLIStatus: vi.fn(),
+      ScanDouyinCommentImages: vi.fn(),
+      CancelDouyinCommentScan: vi.fn(),
+      DownloadDouyinCommentImages: vi.fn(),
+      GetXHSNoteInfo: vi.fn(),
+      DownloadXHSNote: vi.fn(),
+    },
+    runtime: {
+      EventsOn: vi.fn((eventName: string, callback: (...args: any[]) => void) => {
+        const list = listeners.get(eventName) ?? []
+        list.push(callback)
+        listeners.set(eventName, list)
+        return vi.fn()
+      }),
+    },
+  }
+})
+
+vi.mock('../../wailsjs/go/main/App', () => mocks.app)
+vi.mock('../../wailsjs/runtime/runtime', () => mocks.runtime)
+
+vi.mock('naive-ui', async () => {
+  const actual = await vi.importActual<typeof import('naive-ui')>('naive-ui')
+  return {
+    ...actual,
+    useMessage: () => mocks.message,
+  }
+})
+
+const PartSelectorStub = defineComponent({
+  name: 'PartSelector',
+  props: ['show', 'parts', 'videoTitle', 'streams', 'isBangumi', 'contentType', 'currentPartIndex', 'selectedQuality'],
+  emits: ['update:show', 'update:selectedQuality', 'select'],
+  setup(props, { emit }) {
+    return () =>
+      h(
+        'div',
+        {
+          class: 'part-selector-stub',
+          'data-show': String(props.show),
+          'data-content-type': props.contentType ?? '',
+          'data-count': String((props.parts || []).length),
+        },
+        [
+          h(
+            'button',
+            {
+              class: 'trigger-select-part',
+              onClick: () => emit('select', [1]),
+            },
+            'select-part-1'
+          ),
+        ]
+      )
+  },
+})
+
+const DouyinLoginStub = defineComponent({
+  name: 'DouyinLogin',
+  props: ['show'],
+  emits: ['update:show', 'login', 'logout'],
+  setup(props) {
+    return () =>
+      h('div', {
+        class: 'douyin-login-stub',
+        'data-show': String(props.show),
+      })
+  },
+})
+
+const ImageSelectorStub = defineComponent({
+  name: 'ImageSelector',
+  props: ['show', 'images', 'title'],
+  emits: ['update:show', 'select'],
+  setup(props, { emit }) {
+    return () =>
+      h(
+        'div',
+        {
+          class: 'image-selector-stub',
+          'data-show': String(props.show),
+          'data-count': String((props.images || []).length),
+        },
+        [
+          h(
+            'button',
+            {
+              class: 'trigger-select-image',
+              onClick: () => emit('select', [0]),
+            },
+            'select-first'
+          ),
+        ]
+      )
+  },
+})
+
+function mountHome() {
+  setActivePinia(createPinia())
+  return mount(HomeView, {
+    global: {
+      stubs: {
+        PartSelector: PartSelectorStub,
+        ProxiedImage: true,
+        LazyImageGrid: true,
+        ImagePreviewModal: true,
+        ImageSelector: ImageSelectorStub,
+        BilibiliLogin: true,
+        DouyinLogin: DouyinLoginStub,
+      },
+    },
+  })
+}
+
+async function enterAndParse(wrapper: ReturnType<typeof mountHome>, rawUrl: string) {
+  const input = wrapper.find('input')
+  await input.setValue(rawUrl)
+  const parseBtn = wrapper.findAll('button').find((b) => b.text().trim() === '解析')
+  expect(parseBtn).toBeDefined()
+  await parseBtn!.trigger('click')
+  await flushPromises()
+}
+
+describe('Home.vue unified link downloader', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.listeners.clear()
+    mocks.app.HasBilibiliSessData.mockResolvedValue(false)
+    mocks.app.DownloadBilibiliVideo.mockResolvedValue('task-1')
+    mocks.app.DownloadBilibiliPart.mockResolvedValue('task-2')
+    mocks.app.DownloadDouyinCommentImages.mockResolvedValue('douyin_comments_task_1')
+    mocks.app.DownloadXHSNote.mockResolvedValue('xhs_task_1')
+  })
+
+  it('auto-detects Bilibili gongfang order and downloads archive or selected file without quality', async () => {
+    const gongfang: BilibiliVideo = {
+      bv: '',
+      av: '',
+      title: '限定素材包',
+      cover: '',
+      author: 'Bilibili 工坊',
+      duration: 0,
+      desc: '',
+      contentType: 'gongfang',
+      orderId: '9001',
+      totalEps: 2,
+      currentPartIndex: 0,
+      streams: [],
+      parts: [
+        { cid: 0, page: 1, partName: 'poster.png', duration: 0, fileId: '1001', fileExt: 'png', badge: 'PNG' },
+        { cid: 0, page: 2, partName: 'track.mp3', duration: 0, fileId: '1002', fileExt: 'mp3', badge: 'MP3' },
+      ],
+    }
+    mocks.app.GetBilibiliVideoInfo.mockResolvedValue(gongfang)
+
+    const wrapper = mountHome()
+    await enterAndParse(wrapper, 'https://gf.bilibili.com/order/hyg-download/9001')
+
+    expect(wrapper.text()).toContain('工坊')
+    expect(wrapper.text()).toContain('打包下载全部 (ZIP)')
+    expect(wrapper.text()).not.toContain('暂无可用清晰度')
+
+    const downloadAllBtn = wrapper.findAll('button').find((b) => b.text().includes('打包下载全部 (ZIP)'))
+    expect(downloadAllBtn).toBeDefined()
+    await downloadAllBtn!.trigger('click')
+    await flushPromises()
+    expect(mocks.app.DownloadBilibiliVideo).toHaveBeenCalledWith('https://gf.bilibili.com/order/hyg-download/9001', 0)
+
+    const expandBtn = wrapper.findAll('button').find((b) => b.text().includes('选择文件下载'))
+    expect(expandBtn).toBeDefined()
+    await expandBtn!.trigger('click')
+    await flushPromises()
+    expect(mocks.app.GetBilibiliVideoInfoWithAllParts).not.toHaveBeenCalled()
+
+    const selector = wrapper.find('.part-selector-stub')
+    expect(selector.attributes('data-show')).toBe('true')
+    expect(selector.attributes('data-content-type')).toBe('gongfang')
+
+    await wrapper.find('.trigger-select-part').trigger('click')
+    await flushPromises()
+    expect(mocks.app.DownloadBilibiliPart).toHaveBeenCalledWith('https://gf.bilibili.com/order/hyg-download/9001', 1, 0)
+  })
+
+  it('auto-detects Bilibili cheese course and keeps lazy expansion with auto quality fallback', async () => {
+    const cheese: BilibiliVideo = {
+      bv: '',
+      av: '',
+      title: 'Rust 实战课程',
+      cover: '',
+      author: '课程讲师',
+      duration: 120,
+      desc: '课程简介',
+      contentType: 'cheese',
+      seasonId: 55,
+      epId: 200,
+      totalEps: 2,
+      currentPartIndex: 1,
+      streams: [],
+      parts: [
+        { cid: 0, page: 1, partName: '第1课', duration: 60, epId: 199, badge: '试看' },
+        { cid: 0, page: 2, partName: '第2课', duration: 120, epId: 200, badge: '付费' },
+      ],
+    }
+    mocks.app.GetBilibiliVideoInfo.mockResolvedValue(cheese)
+
+    const wrapper = mountHome()
+    await enterAndParse(wrapper, 'https://www.bilibili.com/cheese/play/ep200')
+
+    expect(wrapper.text()).toContain('课堂')
+    expect(wrapper.text()).toContain('下载当前课时')
+    expect(wrapper.text()).toContain('展开全部 2 课')
+    expect(wrapper.text()).toContain('暂无可用清晰度')
+
+    const expandBtn = wrapper.findAll('button').find((b) => b.text().includes('展开全部 2 课'))
+    expect(expandBtn).toBeDefined()
+    await expandBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.app.GetBilibiliVideoInfoWithAllParts).not.toHaveBeenCalled()
+    expect(wrapper.find('.part-selector-stub').attributes('data-content-type')).toBe('cheese')
+
+    await wrapper.find('.trigger-select-part').trigger('click')
+    await flushPromises()
+    expect(mocks.app.DownloadBilibiliPart).toHaveBeenCalledWith('https://www.bilibili.com/cheese/play/ep200', 1, 127)
+  })
+
+  it('auto-detects Douyin link and opens DouyinLogin when CLI is unauthorized before comment scan', async () => {
+    const notReady: DouyinCLIStatus = {
+      cliAvailable: true,
+      loggedIn: false,
+      commentsReady: false,
+    }
+    mocks.app.GetDouyinCLIStatus.mockResolvedValue(notReady)
+
+    const wrapper = mountHome()
+    await wrapper.find('input').setValue('https://v.douyin.com/AF0wad5ffVs/')
+    const scanBtn = wrapper.findAll('button').find((b) => b.text().includes('扫评论图'))
+    expect(scanBtn).toBeDefined()
+    await scanBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.app.ScanDouyinCommentImages).not.toHaveBeenCalled()
+    const visibleLoginStub = wrapper
+      .findAll('.douyin-login-stub')
+      .find((node) => node.attributes('data-show') === 'true')
+    expect(visibleLoginStub).toBeDefined()
+  })
+
+  it('auto-detects Douyin bare aweme_id, scans comment images, and queues deduplicated ZIP download', async () => {
+    const ready: DouyinCLIStatus = {
+      cliAvailable: true,
+      cliPath: '/usr/local/bin/douyin-open-cli',
+      loggedIn: true,
+      commentsReady: true,
+    }
+    const scanResult: DouyinCommentScanResult = {
+      scanId: 'dyc_1234',
+      awemeId: '7706837708078108415',
+      title: '谁与我生死与共',
+      author: '妹妹.',
+      totalComments: 348,
+      scannedTop: 211,
+      scannedReplies: 144,
+      images: [
+        {
+          commentId: '101',
+          isReply: true,
+          isAuthor: true,
+          author: '妹妹.',
+          diggCount: 10,
+          thumbUrl: 'https://p11-sign.douyinpic.com/thumb1.jpeg',
+          URL: 'https://p5-sign.douyinpic.com/origin1.jpeg',
+          Width: 2160,
+          Height: 2880,
+        },
+        {
+          commentId: '200',
+          isReply: false,
+          isAuthor: false,
+          author: '路人',
+          text: '第一',
+          diggCount: 1,
+          thumbUrl: 'https://p11-sign.douyinpic.com/thumb2.jpeg',
+          URL: 'https://p5-sign.douyinpic.com/origin2.jpeg',
+          Width: 1206,
+          Height: 2622,
+        },
+      ],
+      warnings: [],
+    }
+    mocks.app.GetDouyinCLIStatus.mockResolvedValue(ready)
+    mocks.app.ScanDouyinCommentImages.mockResolvedValue(scanResult)
+
+    const wrapper = mountHome()
+    await wrapper.find('input').setValue('7706837708078108415')
+    const scanBtn = wrapper.findAll('button').find((b) => b.text().includes('扫评论图'))
+    expect(scanBtn).toBeDefined()
+    await scanBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.app.ScanDouyinCommentImages).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('2 张')
+    expect(wrapper.text()).toContain('妹妹.')
+    expect(wrapper.text()).toContain('2160×2880')
+
+    const downloadAllBtn = wrapper.findAll('button').find((b) => b.text().includes('下载全部 (ZIP)'))
+    expect(downloadAllBtn).toBeDefined()
+    await downloadAllBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.app.DownloadDouyinCommentImages).toHaveBeenCalledWith('dyc_1234', [], true)
+    expect(mocks.message.success).toHaveBeenCalled()
+  })
+
+  it('auto-detects Xiaohongshu short link and queues gallery download', async () => {
+    const note: XHSItem = {
+      Type: 'image',
+      ID: '66a9f1c2000000001e034b92',
+      Title: '京都秋日极简桌面',
+      Desc: '实拍分享',
+      Cover: 'https://sns-webpic-qc.xhscdn.com/cover.jpg',
+      Author: '木子摄影志',
+      AuthorID: 'u1',
+      AuthorAvatar: '',
+      Timestamp: 0,
+      Streams: [],
+      Images: [
+        { URL: 'https://sns-webpic-qc.xhscdn.com/1.jpg', Width: 1920, Height: 2560 },
+        { URL: 'https://sns-webpic-qc.xhscdn.com/2.jpg', Width: 1920, Height: 2560 },
+      ],
+    }
+    mocks.app.GetXHSNoteInfo.mockResolvedValue(note)
+
+    const wrapper = mountHome()
+    await enterAndParse(wrapper, 'http://xhslink.com/a/kY9xQ2mZ')
+
+    expect(wrapper.text()).toContain('小红书')
+    expect(wrapper.text()).toContain('京都秋日极简桌面')
+    expect(wrapper.text()).toContain('2 张图片')
+
+    const downloadBtn = wrapper.findAll('button').find((b) => b.text().includes('下载全部'))
+    expect(downloadBtn).toBeDefined()
+    await downloadBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.app.DownloadXHSNote).toHaveBeenCalledWith(note, [], '', '')
+  })
+})

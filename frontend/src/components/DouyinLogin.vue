@@ -356,14 +356,14 @@ onUnmounted(() => {
 }
 
 .qr-container {
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  padding: 8px;
-  background: white;
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  padding: 10px;
+  background: #ffffff;
 }
 
 .text-success {
-  color: #18a058;
+  color: var(--success);
 }
 
 .avatar-wrapper {
@@ -372,11 +372,12 @@ onUnmounted(() => {
 }
 
 .avatar-container {
-  width: 72px;
-  height: 72px;
+  width: 76px;
+  height: 76px;
   border-radius: 50%;
   overflow: hidden;
-  background: var(--bg-tertiary, #3a3a3a);
+  border: 1px solid var(--border-default);
+  background: var(--bg-inset);
 }
 
 .avatar-img-wrapper {
@@ -394,12 +395,12 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-tertiary, #3a3a3a);
+  background: var(--bg-inset);
 }
 
 .fallback-icon {
   width: 44px;
   height: 44px;
-  color: var(--text-secondary, #999);
+  color: var(--text-tertiary);
 }
 </style>

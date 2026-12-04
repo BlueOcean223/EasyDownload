@@ -6,14 +6,14 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 
 ## Features
 
-- **WeChat Channels Sniffer**: Automatically detects videos played in WeChat PC client, one-click download
+- **Unified Link Downloader (Home)**: Single entry point that automatically detects Bilibili, Douyin, and Xiaohongshu links, share texts, and bare IDs and renders the matching platform workspace
 - **Bilibili Download**: Supports BV/av IDs, b23 short links, ordinary/festival video URLs, bangumi/PGC (`ep`/`ss`/`md`), space collections/series/medialists, Cheese courses, and Gongfang digital orders with quality and multi-item selection
-- **Xiaohongshu Download**: Supports downloading videos and image notes from Xiaohongshu
 - **Douyin Download**: Supports Douyin video download, slideshow preview & partial download, and watermark-free comment/reply image extraction via `douyin-open-cli` (with SHA-256 deduplication, stickers excluded)
-- **Visual Interface**: Netflix-style video card display with clear download progress
+- **Xiaohongshu Download**: Supports downloading videos and image notes from Xiaohongshu
+- **On-Demand WeChat Channels Sniffer**: WeChat Channels is separated from the home screen; the local CA certificate and MITM proxy onboarding appears only on first visit to the WeChat Channels page, with a subtle top-bar indicator while the proxy is active
+- **Precision Native UI**: Centered top segmented navigation, high-contrast dark & light themes, and a unified platform Account Hub
 - **Reliable Downloads**: Built-in queueing, resume support, state persistence, and failed/canceled grouping
 - **Local Security Boundary**: Internal API and proxy bind to `127.0.0.1` by default, with token checks for browser-facing routes
-- **Zero Configuration**: Automated certificate installation and proxy setup for easy onboarding
 
 ## Screenshots
 
@@ -38,42 +38,25 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 
 ## Usage
 
-### First Time Setup
+### Unified Link Download (Bilibili / Douyin / Xiaohongshu)
 
-> Skip this step if you don't need the WeChat Channels sniffer feature.
+EasyDownload opens directly to the unified **Link Download** home screen:
 
-1. **Run as Administrator** EasyDownload.exe
-2. Go to "Settings" page, click "Install Certificate" to install the CA root certificate
-3. Return to the main page, click "Start Proxy" button in the sidebar
+1. Paste any Bilibili, Douyin, or Xiaohongshu link, share text, or bare ID (`BV...`, `b23.tv`, `v.douyin.com`, Douyin `aweme_id`, `xhslink.com`, or 24-hex Xiaohongshu note ID). The platform badge detects the source automatically.
+2. Press Enter or click **Parse** to open the platform-specific workspace:
+   - **Bilibili**: Download videos, multi-P parts, bangumi, collections/playlists, Cheese courses, or Gongfang orders (ZIP or individual files); sign in from the top-right **Account Hub** to unlock 1080P/4K streams.
+   - **Douyin**: Preview and download videos/slideshows, or click **Scan Comment Images** to extract watermark-free original images from comments and replies via `douyin-open-cli` (with author-only filtering, partial selection, and SHA-256 deduplicated ZIP export).
+   - **Xiaohongshu**: Parse and download video or image notes directly without sign-in.
 
-### Download WeChat Channels Videos
+### WeChat Channels Sniffer (On-Demand MITM)
 
-1. Ensure the proxy service is running (sidebar shows green running status)
-2. Open **WeChat PC client** and browse Channels content
-3. Detected videos will automatically appear on the "Video Sniffer" page
-4. Click the "Download" button on the video card to download
+> Skip this completely if you only download from Bilibili, Douyin, or Xiaohongshu.
+
+1. Switch to the **WeChat Channels** tab in the top navigation bar.
+2. On first visit without a trusted CA certificate, follow the inline 2-step setup: **Install CA Root Certificate → Start Local Proxy**.
+3. While the proxy is running, a green active capsule stays visible in the top bar. Browse Channels in the **WeChat PC client** to capture and download decrypted videos, then stop the proxy in one click when finished.
 
 > The proxy and internal API bind to the local loopback interface by default. MITM is limited to the WeChat Channels page/script allowlist; video CDN and unrelated HTTPS traffic pass through directly.
-
-### Download Bilibili Videos
-
-1. Go to the "Bilibili" page
-2. Paste a Bilibili link or share text (BV/av ID, b23 short link, video/festival URL, bangumi `ep`/`ss`/`md`, collection/series/medialist, Cheese course, or Gongfang order)
-3. Click "Parse" button to fetch metadata
-4. Select quality and click download; bangumi, playlists, and courses support downloading the current item or expanding the full list to queue multiple items, while Gongfang orders support full ZIP archive or individual file downloads
-
-### Download Xiaohongshu Content
-
-1. Go to the "Xiaohongshu" page
-2. Paste the Xiaohongshu note link or share text
-3. Click "Parse" button to get content information
-4. Supports downloading video notes or batch saving image notes
-
-### Download Douyin Videos & Comment Images
-
-1. Go to the "Douyin" page
-2. Paste a Douyin link or share text
-3. Click "Parse" to preview/download the video or slideshow, or click "Scan Comment Images" to extract watermark-free original images from comments and replies (install/sign in with `douyin-open-cli` from the top-right button on first use), with author-only filtering, partial selection, and SHA-256 deduplicated ZIP export
 
 ## Download and Security Notes
 

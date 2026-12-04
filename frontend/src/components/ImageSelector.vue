@@ -137,8 +137,8 @@ function cancel() {
             <div
               v-for="item in visibleItems"
               :key="item.index"
-              class="absolute cursor-pointer rounded-lg overflow-hidden border-2 group"
-              :class="isSelected(item.index) ? 'border-primary' : 'border-transparent hover:border-gray-500'"
+              class="absolute cursor-pointer rounded-[10px] overflow-hidden border-2 group transition-colors"
+              :class="isSelected(item.index) ? 'border-accent' : 'border-transparent hover:border-border-strong'"
               :style="{
                 left: `${item.col * (ITEM_WIDTH + GAP)}px`,
                 top: `${item.row * rowHeight}px`,
@@ -147,7 +147,7 @@ function cancel() {
               }"
               @click="toggleImage(item.index)"
             >
-              <div class="w-full h-full relative bg-dark-200">
+              <div class="w-full h-full relative bg-inset">
                 <ProxiedImage
                   :src="item.data.URL"
                   class="w-full h-full object-cover"
@@ -192,12 +192,12 @@ function cancel() {
 
 <style scoped>
 .text-primary {
-  color: var(--primary-color, #18a058);
+  color: var(--accent);
 }
-.border-primary {
-  border-color: var(--primary-color, #18a058);
+.border-accent {
+  border-color: var(--accent);
 }
 .bg-primary {
-  background-color: var(--primary-color, #18a058);
+  background-color: var(--accent);
 }
 </style>

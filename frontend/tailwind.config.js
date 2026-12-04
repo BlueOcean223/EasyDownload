@@ -7,29 +7,62 @@ export default {
   theme: {
     extend: {
       colors: {
-        'primary': 'var(--bg-primary)',
-        'secondary': 'var(--bg-secondary)',
-        'tertiary': 'var(--bg-tertiary)',
-        'dark': {
-          100: '#1e1e1e', // Keeping for legacy, but prefer using semantic names below
-          200: '#2d2d2d',
-          300: '#3d3d3d',
-          400: '#4d4d4d',
-          500: '#5d5d5d',
-        },
+        'canvas': 'var(--bg-canvas)',
+        'chrome': 'var(--bg-chrome)',
+        'surface': 'var(--bg-surface)',
+        'surface-hover': 'var(--bg-surface-hover)',
+        'surface-2': 'var(--bg-surface-2)',
+        'inset': 'var(--bg-inset)',
+        // Legacy semantic aliases mapped to the new Scheme A system
+        'primary': 'var(--bg-canvas)',
+        'secondary': 'var(--bg-surface)',
+        'tertiary': 'var(--bg-surface-2)',
         'accent': {
           DEFAULT: 'var(--accent)',
           hover: 'var(--accent-hover)',
-          dark: '#00b368',
+          soft: 'var(--accent-soft)',
+        },
+        'brand': {
+          DEFAULT: 'var(--brand)',
+          fg: 'var(--brand-fg)',
         },
         'text': {
           primary: 'var(--text-primary)',
           secondary: 'var(--text-secondary)',
+          tertiary: 'var(--text-tertiary)',
         },
-        'border': 'var(--border-color)',
+        'border': {
+          DEFAULT: 'var(--border-subtle)',
+          default: 'var(--border-default)',
+          strong: 'var(--border-strong)',
+        },
+        'success': 'var(--success)',
+        'warning': 'var(--warning)',
+        'danger': 'var(--danger)',
       },
       fontFamily: {
-        sans: ['Nunito', 'system-ui', 'sans-serif'],
+        sans: [
+          '-apple-system',
+          'BlinkMacSystemFont',
+          '"SF Pro Text"',
+          '"PingFang SC"',
+          '"Hiragino Sans GB"',
+          '"Microsoft YaHei"',
+          '"Segoe UI"',
+          'sans-serif',
+        ],
+        mono: [
+          'ui-monospace',
+          'SFMono-Regular',
+          'Menlo',
+          'Monaco',
+          'Consolas',
+          'monospace',
+        ],
+      },
+      borderRadius: {
+        'xl': '14px',
+        '2xl': '18px',
       },
     },
   },
@@ -38,4 +71,3 @@ export default {
     preflight: false,
   }
 }
-

@@ -341,14 +341,14 @@ function getVipLabel(userInfo: BilibiliUserInfo): string {
 }
 
 .qr-container {
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  padding: 8px;
-  background: white;
+  border: 1px solid var(--border-default);
+  border-radius: 12px;
+  padding: 10px;
+  background: #ffffff;
 }
 
 .text-success {
-  color: #18a058;
+  color: var(--success);
 }
 
 .avatar-wrapper {
@@ -357,11 +357,12 @@ function getVipLabel(userInfo: BilibiliUserInfo): string {
 }
 
 .avatar-container {
-  width: 80px;
-  height: 80px;
+  width: 76px;
+  height: 76px;
   border-radius: 50%;
   overflow: hidden;
-  background: var(--bg-tertiary, #3a3a3a);
+  border: 1px solid var(--border-default);
+  background: var(--bg-inset);
 }
 
 .avatar-img-wrapper {
@@ -379,12 +380,12 @@ function getVipLabel(userInfo: BilibiliUserInfo): string {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-tertiary, #3a3a3a);
+  background: var(--bg-inset);
 }
 
 .fallback-icon {
-  width: 48px;
-  height: 48px;
-  color: var(--text-secondary, #999);
+  width: 44px;
+  height: 44px;
+  color: var(--text-tertiary);
 }
 </style>

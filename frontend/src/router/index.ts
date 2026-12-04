@@ -3,50 +3,50 @@ import { createRouter, createWebHashHistory, RouteRecordRaw } from 'vue-router'
 const routes: RouteRecordRaw[] = [
   {
     path: '/',
-    redirect: '/sniffer'
+    name: 'Home',
+    component: () => import('@/views/Home.vue'),
+    meta: { title: '链接下载' },
   },
   {
-    path: '/sniffer',
-    name: 'Sniffer',
-    component: () => import('@/views/Sniffer.vue'),
-    meta: { title: '视频嗅探' }
-  },
-  {
-    path: '/bilibili',
-    name: 'Bilibili',
-    component: () => import('@/views/Bilibili.vue'),
-    meta: { title: 'B站下载' }
-  },
-  {
-    path: '/douyin',
-    name: 'Douyin',
-    component: () => import('@/views/Douyin.vue'),
-    meta: { title: '抖音下载' }
-  },
-  {
-    path: '/xiaohongshu',
-    name: 'Xiaohongshu',
-    component: () => import('@/views/Xiaohongshu.vue'),
-    meta: { title: '小红书下载' }
+    path: '/wechat',
+    name: 'Wechat',
+    component: () => import('@/views/WechatChannels.vue'),
+    meta: { title: '视频号' },
   },
   {
     path: '/downloads',
     name: 'Downloads',
     component: () => import('@/views/Downloads.vue'),
-    meta: { title: '下载管理' }
+    meta: { title: '下载队列' },
   },
   {
     path: '/settings',
     name: 'Settings',
     component: () => import('@/views/Settings.vue'),
-    meta: { title: '设置' }
-  }
+    meta: { title: '设置' },
+  },
+  // Legacy route redirects for backward compatibility
+  {
+    path: '/sniffer',
+    redirect: '/wechat',
+  },
+  {
+    path: '/bilibili',
+    redirect: '/',
+  },
+  {
+    path: '/douyin',
+    redirect: '/',
+  },
+  {
+    path: '/xiaohongshu',
+    redirect: '/',
+  },
 ]
 
 const router = createRouter({
   history: createWebHashHistory(),
-  routes
+  routes,
 })
 
 export default router
-

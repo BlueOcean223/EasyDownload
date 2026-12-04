@@ -102,7 +102,7 @@ onBeforeUnmount(() => {
         <div
           v-for="item in visibleItems"
           :key="item.index"
-          class="absolute bg-secondary rounded-lg overflow-hidden cursor-pointer"
+          class="absolute bg-inset border border-border rounded-[10px] overflow-hidden cursor-pointer hover:border-border-strong transition-colors"
           :style="{
             left: `${item.col * (itemWidth + GAP)}px`,
             top: `${item.row * rowHeight}px`,
@@ -116,8 +116,8 @@ onBeforeUnmount(() => {
             class="w-full h-full object-cover hover:opacity-90 transition-opacity"
           >
             <template #placeholder>
-              <div class="w-full h-full flex items-center justify-center bg-gray-100 dark:bg-gray-800">
-                <ImagesOutline class="w-8 h-8 text-gray-400" />
+              <div class="w-full h-full flex items-center justify-center bg-inset">
+                <ImagesOutline class="w-8 h-8 text-text-tertiary opacity-50" />
               </div>
             </template>
           </ProxiedImage>

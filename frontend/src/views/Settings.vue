@@ -1,49 +1,60 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
-import { useAppStore } from '@/stores/app'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
-  NCard, NButton, NInput, NSpace, NTag,
-  NDivider, NSwitch, useMessage, NAlert, NSelect, useDialog, NModal
+  NAlert,
+  NButton,
+  NInput,
+  NModal,
+  NSelect,
+  NSpace,
+  NSwitch,
+  NTag,
+  useDialog,
+  useMessage,
 } from 'naive-ui'
 import {
-  FolderOpenOutline,
-  ShieldCheckmarkOutline,
-  ServerOutline,
-  InformationCircleOutline,
-  DocumentTextOutline,
   DesktopOutline,
-  SaveOutline
+  DocumentTextOutline,
+  FolderOpenOutline,
+  InformationCircleOutline,
+  KeyOutline,
+  SaveOutline,
+  ShieldCheckmarkOutline,
 } from '@vicons/ionicons5'
+import { useAppStore } from '@/stores/app'
+import { useAccountsStore } from '@/stores/accounts'
 import {
-  HasBilibiliSessData,
-  SetBilibiliSessData,
   BilibiliLogout,
-  OpenLogDir,
+  CanRestartAsAdmin,
+  ClearLogs,
   GetLogDir,
   GetLogSize,
-  ClearLogs,
-  CanRestartAsAdmin,
   IsAdmin,
-  RestartAsAdmin
+  OpenLogDir,
+  RestartAsAdmin,
+  SetBilibiliSessData,
 } from '../../wailsjs/go/main/App'
 import { Environment } from '../../wailsjs/runtime/runtime'
+import type { BilibiliUserInfo, DouyinCLIStatus } from '@/types'
 import { getErrorMessage, isPermissionError } from '@/utils/errors'
+import BilibiliLogin from '@/components/BilibiliLogin.vue'
 import DouyinLogin from '@/components/DouyinLogin.vue'
-import type { DouyinCLIStatus } from '@/types'
-import { GetDouyinCLIStatus } from '../../wailsjs/go/main/App'
+
+type SettingsSection = 'general' | 'accounts' | 'proxy' | 'system'
 
 const store = useAppStore()
+const accounts = useAccountsStore()
 const message = useMessage()
 const dialog = useDialog()
 
+const activeSection = ref<SettingsSection>('general')
 const installing = ref(false)
 const uninstalling = ref(false)
 const installingFFmpeg = ref(false)
 const installingDouyinCLI = ref(false)
+const showBilibiliLogin = ref(false)
 const showDouyinLogin = ref(false)
-const douyinCLIStatus = ref<DouyinCLIStatus | null>(null)
-const sessData = ref('')  // Only for new input, not loaded from storage
-const hasSessData = ref(false)  // Whether SESSDATA is already set
+const sessData = ref('')
 const savingSessData = ref(false)
 const resettingSessData = ref(false)
 const logDir = ref('')
@@ -56,29 +67,41 @@ const showAdminDialog = ref(false)
 const restarting = ref(false)
 const adminDialogAction = ref<'install' | 'uninstall'>('install')
 const platform = ref('')
+
 const canInstallFFmpeg = computed(() => platform.value === 'darwin')
-const restartRequirementText = computed(() => store.restartRequirements
-  .map(requirement => `${requirement.fields.join('、')}: ${requirement.reason}`)
-  .join('；'))
+const restartRequirementText = computed(() =>
+  store.restartRequirements
+    .map((requirement) => `${requirement.fields.join('、')}: ${requirement.reason}`)
+    .join('；')
+)
+
 let lastSyncedUpstreamProxy = ''
 
-watch(() => store.settings, snapshot => {
-  if (!snapshot) return
-  // Do not overwrite an in-progress free-text edit when the asynchronous
-  // initial/settings snapshot arrives. Select/switch values can safely follow
-  // the authoritative snapshot directly.
-  if (upstreamProxyInput.value === lastSyncedUpstreamProxy) {
-    upstreamProxyInput.value = snapshot.upstreamProxy || ''
-  }
-  lastSyncedUpstreamProxy = snapshot.upstreamProxy || ''
-  proxyDebug.value = snapshot.proxyDebug
-  closeAction.value = snapshot.closeAction
-}, { immediate: true })
+const navSections = [
+  { key: 'general' as const, label: '常规与存储', icon: FolderOpenOutline },
+  { key: 'accounts' as const, label: '账号与组件', icon: KeyOutline },
+  { key: 'proxy' as const, label: '视频号代理与证书', icon: ShieldCheckmarkOutline },
+  { key: 'system' as const, label: '日志与关于', icon: DesktopOutline },
+]
+
+watch(
+  () => store.settings,
+  (snapshot) => {
+    if (!snapshot) return
+    if (upstreamProxyInput.value === lastSyncedUpstreamProxy) {
+      upstreamProxyInput.value = snapshot.upstreamProxy || ''
+    }
+    lastSyncedUpstreamProxy = snapshot.upstreamProxy || ''
+    proxyDebug.value = snapshot.proxyDebug
+    closeAction.value = snapshot.closeAction
+  },
+  { immediate: true }
+)
 
 const closeActionOptions = [
   { label: '每次询问', value: '' },
   { label: '最小化到托盘', value: 'minimize' },
-  { label: '退出应用', value: 'exit' }
+  { label: '退出应用', value: 'exit' },
 ]
 
 onMounted(async () => {
@@ -88,32 +111,18 @@ onMounted(async () => {
     console.error('Failed to get runtime environment:', e)
   }
 
-  // Check if SESSDATA is set (without exposing the actual value for security)
-  try {
-    hasSessData.value = await HasBilibiliSessData()
-  } catch (e) {
-    console.error('Failed to check SESSDATA status:', e)
-  }
-  
-  // Load log directory
+  void accounts.refreshAll()
+
   try {
     logDir.value = await GetLogDir()
   } catch (e) {
     console.error('Failed to get log dir:', e)
   }
 
-  // Load log size
   try {
     logSize.value = await GetLogSize()
   } catch (e) {
     console.error('Failed to get log size:', e)
-  }
-
-  // Load Douyin CLI auth status
-  try {
-    douyinCLIStatus.value = await GetDouyinCLIStatus()
-  } catch (e) {
-    console.error('Failed to check Douyin CLI status:', e)
   }
 })
 
@@ -122,7 +131,7 @@ async function installCert() {
   try {
     await store.installCertificate()
     message.success('证书安装成功')
-  } catch (e: any) {
+  } catch (e) {
     const errorMsg = getErrorMessage(e, '证书安装失败')
     const permissionError = isPermissionError(errorMsg)
     let isAdmin = false
@@ -159,7 +168,7 @@ async function uninstallCert() {
   try {
     await store.uninstallCertificate()
     message.success('证书卸载成功')
-  } catch (e: any) {
+  } catch (e) {
     const errorMsg = getErrorMessage(e, '证书卸载失败')
     const permissionError = isPermissionError(errorMsg)
     let isAdmin = false
@@ -196,7 +205,7 @@ async function installFFmpeg() {
   try {
     const path = await store.installFFmpeg()
     message.success(path ? `FFmpeg 已就绪: ${path}` : 'FFmpeg 已就绪')
-  } catch (e: any) {
+  } catch (e) {
     message.error(getErrorMessage(e, 'FFmpeg 安装失败'))
   } finally {
     installingFFmpeg.value = false
@@ -207,39 +216,38 @@ async function installDouyinCLI() {
   installingDouyinCLI.value = true
   try {
     const path = await store.installDouyinCLI()
-    douyinCLIStatus.value = await GetDouyinCLIStatus()
+    await accounts.refreshDouyin()
     message.success(path ? `抖音 Open CLI 已就绪: ${path}` : '抖音 Open CLI 已就绪')
-  } catch (e: any) {
+  } catch (e) {
     message.error(getErrorMessage(e, '抖音 Open CLI 安装失败'))
   } finally {
     installingDouyinCLI.value = false
   }
 }
 
+function handleBilibiliLogin(info: BilibiliUserInfo) {
+  accounts.setBilibiliUser(info)
+  showBilibiliLogin.value = false
+}
+
+function handleBilibiliLogout() {
+  accounts.clearBilibili()
+}
+
 function handleDouyinLogin(status: DouyinCLIStatus) {
-  douyinCLIStatus.value = status
+  accounts.setDouyinStatus(status)
   showDouyinLogin.value = false
 }
 
 function handleDouyinLogout() {
-  if (douyinCLIStatus.value) {
-    douyinCLIStatus.value = {
-      ...douyinCLIStatus.value,
-      loggedIn: false,
-      commentsReady: false,
-      nickname: '',
-      avatar: '',
-      uniqueId: ''
-    }
-  }
+  accounts.clearDouyinAuth()
 }
 
 async function restartAsAdmin() {
   restarting.value = true
   try {
     await RestartAsAdmin()
-    // App will quit automatically after launching elevated process
-  } catch (e: any) {
+  } catch (e) {
     message.error('无法以管理员身份重启: ' + getErrorMessage(e, '未知错误'))
     showAdminDialog.value = false
   } finally {
@@ -257,8 +265,8 @@ async function selectFolder() {
     if (dir) {
       message.success('下载目录已更新')
     }
-  } catch (e: any) {
-    message.error(e.message || '选择目录失败')
+  } catch (e) {
+    message.error(getErrorMessage(e, '选择目录失败'))
   }
 }
 
@@ -270,11 +278,11 @@ async function saveSessData() {
   savingSessData.value = true
   try {
     await SetBilibiliSessData(sessData.value)
-    hasSessData.value = true  // Update status after successful save
-    sessData.value = ''  // Clear input for security
+    sessData.value = ''
+    await accounts.refreshBilibili()
     message.success('SESSDATA 已保存到安全存储')
-  } catch (e: any) {
-    message.error(e.message || '保存失败')
+  } catch (e) {
+    message.error(getErrorMessage(e, '保存失败'))
   } finally {
     savingSessData.value = false
   }
@@ -284,11 +292,11 @@ async function resetSessData() {
   resettingSessData.value = true
   try {
     await BilibiliLogout()
-    hasSessData.value = false
+    accounts.clearBilibili()
     sessData.value = ''
     message.success('SESSDATA 已清除')
-  } catch (e: any) {
-    message.error(e.message || '清除失败')
+  } catch (e) {
+    message.error(getErrorMessage(e, '清除失败'))
   } finally {
     resettingSessData.value = false
   }
@@ -297,16 +305,16 @@ async function resetSessData() {
 async function openLogDirectory() {
   try {
     await OpenLogDir()
-  } catch (e: any) {
-    message.error(e.message || '打开日志目录失败')
+  } catch (e) {
+    message.error(getErrorMessage(e, '打开日志目录失败'))
   }
 }
 
 async function toggleShowNotification(value: boolean) {
   try {
     await store.setShowNotification(value)
-  } catch (e: any) {
-    message.error(e.message || '设置失败')
+  } catch (e) {
+    message.error(getErrorMessage(e, '设置失败'))
   }
 }
 
@@ -315,16 +323,16 @@ async function handleCloseActionChange(action: '' | 'exit' | 'minimize') {
     await store.setCloseBehavior(action)
     closeAction.value = action
     message.success('关闭行为已更新')
-  } catch (e: any) {
-    message.error(e.message || '设置失败')
+  } catch (e) {
+    message.error(getErrorMessage(e, '设置失败'))
   }
 }
 
 async function toggleUseUpstreamProxy(value: boolean) {
   try {
     await store.setUseUpstreamProxy(value, upstreamProxyInput.value)
-  } catch (e: any) {
-    message.error(e.message || '设置失败')
+  } catch (e) {
+    message.error(getErrorMessage(e, '设置失败'))
   }
 }
 
@@ -332,20 +340,20 @@ async function toggleProxyDebug(value: boolean) {
   try {
     await store.setProxyDebug(value)
     proxyDebug.value = value
-    message.success(value ? '代理调试已开启（请复现一次问题后导出日志）' : '代理调试已关闭')
-  } catch (e: any) {
-    message.error(e.message || '设置失败')
+    message.success(
+      value ? '代理调试已开启（请复现一次问题后导出日志）' : '代理调试已关闭'
+    )
+  } catch (e) {
+    message.error(getErrorMessage(e, '设置失败'))
   }
 }
-
-
 
 async function saveUpstreamProxy() {
   try {
     await store.setUpstreamProxy(upstreamProxyInput.value)
     message.success('上游代理已保存')
-  } catch (e: any) {
-    message.error(e.message || '保存失败')
+  } catch (e) {
+    message.error(getErrorMessage(e, '保存失败'))
   }
 }
 
@@ -369,422 +377,465 @@ async function clearLogs() {
         await ClearLogs()
         logSize.value = await GetLogSize()
         message.success('日志已清空')
-      } catch (e: any) {
-        message.error(e.message || '清空日志失败')
+      } catch (e) {
+        message.error(getErrorMessage(e, '清空日志失败'))
       } finally {
         clearingLogs.value = false
       }
-    }
+    },
   })
 }
 </script>
 
 <template>
-  <div class="settings-page h-full overflow-auto p-4 bg-primary text-text-primary">
-    <h2 class="text-xl font-semibold mb-6">设置</h2>
-    
-    <div class="max-w-2xl space-y-4">
-      <NAlert
-        v-if="store.settingsDiagnostic"
-        type="error"
-        title="设置回滚未完整完成"
-        closable
-        @close="store.dismissSettingsDiagnostic"
+  <div class="settings-page h-full overflow-y-auto px-6 py-6">
+    <div class="max-w-[920px] mx-auto">
+      <!-- Transaction Diagnostic / Warning Banners -->
+      <div
+        v-if="
+          store.settingsDiagnostic ||
+          store.restartRequirements.length > 0 ||
+          store.settingsWarnings.length > 0
+        "
+        class="space-y-2.5 mb-5"
       >
-        {{ store.settingsDiagnostic.message }}
-      </NAlert>
+        <NAlert
+          v-if="store.settingsDiagnostic"
+          type="error"
+          title="设置回滚未完整完成"
+          closable
+          :bordered="false"
+          @close="store.dismissSettingsDiagnostic"
+        >
+          {{ store.settingsDiagnostic.message }}
+        </NAlert>
 
-      <NAlert
-        v-if="store.restartRequirements.length > 0"
-        type="warning"
-        title="需要重启后生效"
-        closable
-        @close="store.dismissRestartRequirements"
-      >
-        {{ restartRequirementText }}
-      </NAlert>
+        <NAlert
+          v-if="store.restartRequirements.length > 0"
+          type="warning"
+          title="需要重启后生效"
+          closable
+          :bordered="false"
+          @close="store.dismissRestartRequirements"
+        >
+          {{ restartRequirementText }}
+        </NAlert>
 
-      <NAlert
-        v-for="(warning, warningIndex) in store.settingsWarnings"
-        :key="`${warning.code}:${warning.effect || ''}:${warningIndex}`"
-        type="warning"
-        title="设置已保存，但部分同步失败"
-        closable
-        @close="store.dismissSettingsWarning(warning)"
-      >
-        {{ warning.message }}
-      </NAlert>
+        <NAlert
+          v-for="(warning, warningIndex) in store.settingsWarnings"
+          :key="`${warning.code}:${warning.effect || ''}:${warningIndex}`"
+          type="warning"
+          title="设置已保存，但部分同步失败"
+          closable
+          :bordered="false"
+          @close="store.dismissSettingsWarning(warning)"
+        >
+          {{ warning.message }}
+        </NAlert>
+      </div>
 
-      <!-- Proxy Settings -->
-      <NCard title="代理服务" :bordered="false" class="bg-secondary rounded-xl shadow-sm">
-        <template #header-extra>
-          <NTag :type="store.proxyRunning ? 'success' : 'default'" size="small">
-            {{ store.proxyRunning ? '运行中' : '已停止' }}
-          </NTag>
-        </template>
-        
-        <div class="space-y-4">
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">代理端口</p>
-              <p class="text-xs text-text-secondary">MITM 代理服务监听端口</p>
-            </div>
-            <span class="text-sm text-text-secondary">{{ store.settings?.proxyPort || 8899 }}</span>
-          </div>
-          
-          <NDivider class="my-2" />
-          
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">API 端口</p>
-              <p class="text-xs text-text-secondary">内部通信端口</p>
-            </div>
-            <span class="text-sm text-text-secondary">{{ store.settings?.apiPort || 18899 }}</span>
-          </div>
-          
-          <NDivider class="my-2" />
-          
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">启用上游代理</p>
-              <p class="text-xs text-text-secondary">将流量转发到另一个代理服务器（如 VPN 代理）</p>
-            </div>
-            <NSwitch 
-              :value="store.useUpstreamProxy"
-              @update:value="toggleUseUpstreamProxy"
-            />
-          </div>
-
-          <NDivider class="my-2" />
-
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">代理调试（诊断）</p>
-              <p class="text-xs text-text-secondary">记录 CONNECT/编码/改写信息到日志，用于定位视频号卡加载</p>
-            </div>
-            <NSwitch :value="proxyDebug" @update:value="toggleProxyDebug" />
-          </div>
-          
-          <div>
-            <p class="text-sm font-medium mb-2">上游代理地址</p>
-            <div class="flex gap-2">
-              <NInput 
-                v-model:value="upstreamProxyInput"
-                placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
-                class="flex-1"
-              />
-              <NButton 
-                type="primary" 
-                size="small"
-                @click="saveUpstreamProxy"
-              >
-                保存
-              </NButton>
-            </div>
-          </div>
-        </div>
-      </NCard>
-      
-      <!-- Certificate Settings -->
-      <NCard title="证书管理" :bordered="false" class="bg-secondary rounded-xl shadow-sm">
-        <template #header-extra>
-          <NTag :type="store.certInstalled ? 'success' : 'warning'" size="small">
-            {{ store.certInstalled ? '已安装' : '未安装' }}
-          </NTag>
-        </template>
-        
-        <div class="space-y-4">
-          <NAlert type="info" :bordered="false" class="rounded-lg">
-            <template #icon>
-              <ShieldCheckmarkOutline class="w-5 h-5" />
-            </template>
-            为了能够嗅探 HTTPS 流量，需要安装 CA 根证书到系统信任存储。Windows 下通常需要管理员权限；macOS 下会弹出系统授权提示。
-          </NAlert>
-          
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">CA 证书</p>
-              <p class="text-xs text-text-secondary truncate max-w-md" :title="store.appInfo?.certPath">
-                {{ store.appInfo?.certPath }}
-              </p>
-            </div>
-            <NSpace>
-              <NButton 
-                type="primary" 
-                size="small"
-                :loading="installing"
-                :disabled="store.certInstalled"
-                @click="installCert"
-              >
-                {{ store.certInstalled ? '已安装' : '安装证书' }}
-              </NButton>
-              <NButton 
-                type="error" 
-                size="small"
-                :loading="uninstalling"
-                :disabled="!store.certInstalled"
-                @click="uninstallCert"
-              >
-                卸载证书
-              </NButton>
-            </NSpace>
-          </div>
-        </div>
-      </NCard>
-      
-      <!-- Download Settings -->
-      <NCard title="下载设置" :bordered="false" class="bg-secondary rounded-xl shadow-sm">
-        <div class="space-y-4">
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">下载目录</p>
-              <p class="text-xs text-text-secondary truncate max-w-md" :title="store.downloadDir">
-                {{ store.downloadDir }}
-              </p>
-            </div>
-            <NButton size="small" @click="selectFolder">
-              <template #icon>
-                <FolderOpenOutline class="w-4 h-4" />
-              </template>
-              选择目录
-            </NButton>
-          </div>
-          
-          <NDivider class="my-2" />
-          
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">FFmpeg</p>
-              <p class="text-xs text-text-secondary">用于合并音视频流（B站高清视频需要）</p>
-              <p
-                v-if="store.appInfo?.ffmpegPath"
-                class="text-xs text-text-secondary truncate max-w-md"
-                :title="store.appInfo?.ffmpegPath"
-              >
-                {{ store.appInfo?.ffmpegPath }}
-              </p>
-            </div>
-            <NSpace align="center">
-              <NTag :type="store.ffmpegAvailable ? 'success' : 'warning'" size="small">
-                {{ store.ffmpegAvailable ? '已安装' : '未检测到' }}
-              </NTag>
-              <NButton
-                v-if="store.ffmpegAvailable || canInstallFFmpeg"
-                size="small"
-                type="primary"
-                secondary
-                :loading="installingFFmpeg"
-                :disabled="store.ffmpegAvailable"
-                @click="installFFmpeg"
-              >
-                {{ store.ffmpegAvailable ? '已就绪' : '安装 FFmpeg' }}
-              </NButton>
-            </NSpace>
-          </div>
-
-          <NAlert v-if="!store.ffmpegAvailable" type="info" :bordered="false" class="rounded-lg">
-            {{ canInstallFFmpeg
-              ? 'macOS 下会优先使用应用内置或系统现有的 FFmpeg；若都不存在，程序会尝试自动安装。'
-              : '当前平台暂不支持自动安装 FFmpeg，请手动安装并确保 ffmpeg 可在系统 PATH 中使用。'
-            }}
-          </NAlert>
-
-          <NDivider class="my-2" />
-
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">抖音 Open CLI</p>
-              <p class="text-xs text-text-secondary">用于抓取抖音评论区与楼中楼无水印原图</p>
-              <p
-                v-if="store.appInfo?.douyinCliPath"
-                class="text-xs text-text-secondary truncate max-w-md"
-                :title="store.appInfo?.douyinCliPath"
-              >
-                {{ store.appInfo?.douyinCliPath }}
-              </p>
-            </div>
-            <NSpace align="center">
-              <NTag :type="store.douyinCliAvailable ? 'success' : 'warning'" size="small">
-                {{ store.douyinCliAvailable ? '已安装' : '未检测到' }}
-              </NTag>
-              <NTag v-if="douyinCLIStatus?.commentsReady" type="success" size="small">
-                {{ douyinCLIStatus.nickname ? `已登录: ${douyinCLIStatus.nickname}` : '已授权' }}
-              </NTag>
-              <NButton
-                v-if="store.douyinCliAvailable"
-                size="small"
-                secondary
-                @click="showDouyinLogin = true"
-              >
-                {{ douyinCLIStatus?.commentsReady ? '管理账号' : '扫码登录' }}
-              </NButton>
-              <NButton
-                v-else
-                size="small"
-                type="primary"
-                secondary
-                :loading="installingDouyinCLI"
-                @click="installDouyinCLI"
-              >
-                安装抖音 CLI
-              </NButton>
-            </NSpace>
-          </div>
-        </div>
-      </NCard>
-      
-      <!-- Bilibili Settings -->
-      <NCard title="B站设置" :bordered="false" class="bg-secondary rounded-xl shadow-sm">
-        <div class="space-y-4">
-          <NAlert type="info" :bordered="false" class="rounded-lg">
-            <template #icon>
-              <InformationCircleOutline class="w-5 h-5" />
-            </template>
-            <div>
-              <p>B站对未登录用户限制画质（最高480P），这是B站官方策略。</p>
-              <p class="mt-1">获取 SESSDATA 的方式：</p>
-              <ul class="list-disc list-inside mt-1 text-xs">
-                <li>推荐：在「B站下载」页面点击右上角登录按钮，扫码自动获取</li>
-                <li>手动：在浏览器登录B站后，通过开发者工具获取 Cookie 中的 SESSDATA</li>
-              </ul>
-            </div>
-          </NAlert>
-          
-          <div>
-            <p class="text-sm font-medium mb-2">
-              SESSDATA (可选)
-              <NTag v-if="hasSessData" type="success" size="small" class="ml-2">已设置</NTag>
-              <NTag v-else type="default" size="small" class="ml-2">未设置</NTag>
-            </p>
-            <div class="flex gap-2">
-              <NInput
-                v-model:value="sessData"
-                type="password"
-                :placeholder="hasSessData ? '输入新的 SESSDATA 以覆盖' : '输入 SESSDATA Cookie 以解锁高画质'"
-                show-password-on="click"
-                autocomplete="off"
-                class="flex-1"
-              />
-              <NButton
-                type="primary"
-                size="small"
-                :loading="savingSessData"
-                @click="saveSessData"
-              >
-                <template #icon>
-                  <SaveOutline class="w-4 h-4" />
-                </template>
-                保存
-              </NButton>
-              <NButton
-                v-if="hasSessData"
-                type="error"
-                size="small"
-                :loading="resettingSessData"
-                @click="resetSessData"
-              >
-                重置
-              </NButton>
-            </div>
-            <p class="text-xs text-text-tertiary mt-2">
-              提示：扫码登录后会自动填充此项，无需手动输入。凭据已安全存储在系统凭据管理器中。
-            </p>
-          </div>
-        </div>
-      </NCard>
-      
-
-      <!-- System Tray Settings -->
-      <NCard title="系统托盘" :bordered="false" class="bg-secondary rounded-xl shadow-sm">
-        <div class="space-y-4">
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">关闭窗口时的行为</p>
-              <p class="text-xs text-text-secondary">选择关闭窗口时的默认操作</p>
-            </div>
-            <NSelect
-              :value="closeAction"
-              :options="closeActionOptions"
-              style="width: 160px"
-              @update:value="handleCloseActionChange"
-            />
-          </div>
-          
-          <NDivider class="my-2" />
-          
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">下载完成通知</p>
-              <p class="text-xs text-text-secondary">下载完成时显示系统通知</p>
-            </div>
-            <NSwitch 
-              :value="store.showNotification"
-              @update:value="toggleShowNotification"
-            />
-          </div>
-        </div>
-      </NCard>
-      
-      <!-- Log Settings -->
-      <NCard title="日志" :bordered="false" class="bg-secondary rounded-xl shadow-sm">
-        <div class="space-y-4">
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">日志目录</p>
-              <p class="text-xs text-text-secondary truncate max-w-md" :title="logDir">
-                {{ logDir }}
-              </p>
-            </div>
-            <NButton size="small" @click="openLogDirectory">
-              <template #icon>
-                <DocumentTextOutline class="w-4 h-4" />
-              </template>
-              打开目录
-            </NButton>
-          </div>
-
-          <NDivider class="my-2" />
-
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">日志文件大小</p>
-              <p class="text-xs text-text-secondary">当前日志文件占用空间</p>
-            </div>
-            <span class="text-sm text-text-secondary">{{ formatFileSize(logSize) }}</span>
-          </div>
-
-          <NDivider class="my-2" />
-
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-sm font-medium">清空日志</p>
-              <p class="text-xs text-text-secondary">删除所有日志文件以释放空间</p>
-            </div>
-            <NButton
-              type="error"
-              size="small"
-              :loading="clearingLogs"
-              @click="clearLogs"
+      <!-- Two-Column Preference Layout -->
+      <div class="flex flex-col md:flex-row gap-6 items-start">
+        <!-- Left Category Rail -->
+        <aside class="w-full md:w-[196px] flex-shrink-0">
+          <div class="flex md:flex-col gap-1 overflow-x-auto pb-1 md:pb-0">
+            <button
+              v-for="item in navSections"
+              :key="item.key"
+              type="button"
+              class="settings-nav-btn flex items-center gap-2.5 px-3 py-2 rounded-[10px] text-[13px] font-medium border-0 cursor-pointer transition-colors whitespace-nowrap text-left"
+              :class="activeSection === item.key ? 'is-active' : 'is-idle'"
+              @click="activeSection = item.key"
             >
-              清空日志
-            </NButton>
+              <component :is="item.icon" class="w-4 h-4 flex-shrink-0" />
+              <span>{{ item.label }}</span>
+            </button>
           </div>
+        </aside>
+
+        <!-- Right Preference Content -->
+        <div class="flex-1 min-w-0 w-full space-y-4 pb-8">
+          <!-- 1. General & Storage -->
+          <template v-if="activeSection === 'general'">
+            <div class="ed-card divide-y divide-border">
+              <div class="p-5 flex items-center justify-between gap-4">
+                <div class="min-w-0">
+                  <div class="text-sm font-semibold">下载保存目录</div>
+                  <div
+                    class="text-xs text-text-secondary font-mono truncate mt-1"
+                    :title="store.downloadDir"
+                  >
+                    {{ store.downloadDir || '未设置' }}
+                  </div>
+                </div>
+                <NButton size="small" @click="selectFolder">
+                  <template #icon>
+                    <FolderOpenOutline class="w-4 h-4" />
+                  </template>
+                  选择目录
+                </NButton>
+              </div>
+
+              <div class="p-5 flex items-center justify-between gap-4">
+                <div>
+                  <div class="text-sm font-semibold">关闭窗口时的行为</div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    选择点击关闭按钮时的默认操作
+                  </div>
+                </div>
+                <NSelect
+                  :value="closeAction"
+                  :options="closeActionOptions"
+                  size="small"
+                  style="width: 152px"
+                  @update:value="handleCloseActionChange"
+                />
+              </div>
+
+              <div class="p-5 flex items-center justify-between gap-4">
+                <div>
+                  <div class="text-sm font-semibold">下载完成通知</div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    队列中的任务完成时发送系统桌面通知
+                  </div>
+                </div>
+                <NSwitch
+                  :value="store.showNotification"
+                  @update:value="toggleShowNotification"
+                />
+              </div>
+            </div>
+          </template>
+
+          <!-- 2. Accounts & Components -->
+          <template v-else-if="activeSection === 'accounts'">
+            <!-- Components Card -->
+            <div class="ed-card divide-y divide-border">
+              <div class="p-5 space-y-3">
+                <div class="flex items-center justify-between gap-4 flex-wrap">
+                  <div class="min-w-0">
+                    <div class="text-sm font-semibold">FFmpeg 音视频混流</div>
+                    <div class="text-xs text-text-secondary mt-0.5">
+                      用于合并 B站高清视频与音频流
+                    </div>
+                    <div
+                      v-if="store.appInfo?.ffmpegPath"
+                      class="text-xs text-text-tertiary font-mono truncate mt-1"
+                      :title="store.appInfo?.ffmpegPath"
+                    >
+                      {{ store.appInfo?.ffmpegPath }}
+                    </div>
+                  </div>
+                  <NSpace align="center">
+                    <NTag :type="store.ffmpegAvailable ? 'success' : 'warning'" size="small">
+                      {{ store.ffmpegAvailable ? '已就绪' : '未检测到' }}
+                    </NTag>
+                    <NButton
+                      v-if="!store.ffmpegAvailable && canInstallFFmpeg"
+                      size="small"
+                      type="primary"
+                      :loading="installingFFmpeg"
+                      @click="installFFmpeg"
+                    >
+                      安装 FFmpeg
+                    </NButton>
+                  </NSpace>
+                </div>
+
+                <NAlert v-if="!store.ffmpegAvailable" type="info" :bordered="false">
+                  {{
+                    canInstallFFmpeg
+                      ? 'macOS 下会优先使用应用内置或系统现有的 FFmpeg；若不存在可一键自动安装。'
+                      : '当前平台请手动安装 FFmpeg 并确保 ffmpeg 在系统 PATH 中可用。'
+                  }}
+                </NAlert>
+              </div>
+
+              <div class="p-5 flex items-center justify-between gap-4 flex-wrap">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-semibold">抖音 Open CLI</span>
+                    <span class="ed-pill ed-pill-douyin">评论区无水印原图</span>
+                  </div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    直接复用官方 CLI 登录态，用于抓取抖音评论区与楼中楼无水印原图
+                  </div>
+                  <div
+                    v-if="store.appInfo?.douyinCliPath"
+                    class="text-xs text-text-tertiary font-mono truncate mt-1"
+                    :title="store.appInfo?.douyinCliPath"
+                  >
+                    {{ store.appInfo?.douyinCliPath }}
+                  </div>
+                </div>
+                <NSpace align="center">
+                  <NTag :type="store.douyinCliAvailable ? 'success' : 'warning'" size="small">
+                    {{ store.douyinCliAvailable ? '已安装' : '未检测到' }}
+                  </NTag>
+                  <NTag v-if="accounts.douyinReady" type="success" size="small">
+                    {{
+                      accounts.douyinStatus?.nickname
+                        ? `已登录: ${accounts.douyinStatus.nickname}`
+                        : '已授权'
+                    }}
+                  </NTag>
+                  <NButton
+                    v-if="store.douyinCliAvailable"
+                    size="small"
+                    :type="accounts.douyinReady ? 'default' : 'primary'"
+                    @click="showDouyinLogin = true"
+                  >
+                    {{ accounts.douyinReady ? '管理账号' : '扫码授权' }}
+                  </NButton>
+                  <NButton
+                    v-else
+                    size="small"
+                    type="primary"
+                    :loading="installingDouyinCLI"
+                    @click="installDouyinCLI"
+                  >
+                    安装抖音 CLI
+                  </NButton>
+                </NSpace>
+              </div>
+            </div>
+
+            <!-- Bilibili Account & SESSDATA Card -->
+            <div class="ed-card p-5 space-y-4">
+              <div class="flex items-center justify-between gap-4 flex-wrap">
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-semibold">B站账号与 SESSDATA</span>
+                    <NTag v-if="accounts.hasBilibiliSessData" type="success" size="tiny">已设置</NTag>
+                    <NTag v-else size="tiny">未设置</NTag>
+                  </div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    {{
+                      accounts.bilibiliLoggedIn
+                        ? `当前账号：${accounts.bilibiliUser?.username} (UID ${accounts.bilibiliUser?.uid})`
+                        : 'B站对未登录用户限制画质（最高 480P），扫码登录后可解锁 1080P / 4K'
+                    }}
+                  </div>
+                </div>
+                <NButton
+                  size="small"
+                  :type="accounts.bilibiliLoggedIn ? 'default' : 'primary'"
+                  @click="showBilibiliLogin = true"
+                >
+                  {{ accounts.bilibiliLoggedIn ? '管理 B站账号' : '扫码登录 B站' }}
+                </NButton>
+              </div>
+
+              <NAlert type="info" :bordered="false">
+                <template #icon>
+                  <InformationCircleOutline class="w-4 h-4" />
+                </template>
+                推荐使用扫码登录自动保存凭据；如需手动配置，也可在下方覆盖 SESSDATA（安全存储于系统凭据管理器）。
+              </NAlert>
+
+              <div class="flex gap-2">
+                <NInput
+                  v-model:value="sessData"
+                  type="password"
+                  size="small"
+                  :placeholder="
+                    accounts.hasBilibiliSessData
+                      ? '输入新的 SESSDATA 以覆盖'
+                      : '手动输入 SESSDATA Cookie（可选）'
+                  "
+                  show-password-on="click"
+                  autocomplete="off"
+                  class="flex-1"
+                />
+                <NButton
+                  type="primary"
+                  size="small"
+                  :loading="savingSessData"
+                  @click="saveSessData"
+                >
+                  <template #icon>
+                    <SaveOutline class="w-4 h-4" />
+                  </template>
+                  保存
+                </NButton>
+                <NButton
+                  v-if="accounts.hasBilibiliSessData"
+                  type="error"
+                  secondary
+                  size="small"
+                  :loading="resettingSessData"
+                  @click="resetSessData"
+                >
+                  清除
+                </NButton>
+              </div>
+            </div>
+          </template>
+
+          <!-- 3. WeChat Proxy & CA Certificate -->
+          <template v-else-if="activeSection === 'proxy'">
+            <!-- CA Cert Card -->
+            <div class="ed-card p-5 space-y-4">
+              <div class="flex items-center justify-between gap-4 flex-wrap">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-semibold">CA 根证书管理</span>
+                    <NTag :type="store.certInstalled ? 'success' : 'warning'" size="tiny">
+                      {{ store.certInstalled ? '已信任' : '未安装' }}
+                    </NTag>
+                  </div>
+                  <div
+                    class="text-xs text-text-tertiary font-mono truncate mt-1"
+                    :title="store.appInfo?.certPath"
+                  >
+                    {{ store.appInfo?.certPath || '按需生成' }}
+                  </div>
+                </div>
+                <NSpace>
+                  <NButton
+                    type="primary"
+                    size="small"
+                    :loading="installing"
+                    :disabled="store.certInstalled"
+                    @click="installCert"
+                  >
+                    {{ store.certInstalled ? '已安装' : '安装证书' }}
+                  </NButton>
+                  <NButton
+                    type="error"
+                    secondary
+                    size="small"
+                    :loading="uninstalling"
+                    :disabled="!store.certInstalled"
+                    @click="uninstallCert"
+                  >
+                    卸载证书
+                  </NButton>
+                </NSpace>
+              </div>
+
+              <NAlert type="info" :bordered="false">
+                <template #icon>
+                  <ShieldCheckmarkOutline class="w-4 h-4" />
+                </template>
+                仅用于「视频号」嗅探微信 HTTPS 流量。Windows 下需管理员权限；macOS 下会弹出系统授权框。
+              </NAlert>
+            </div>
+
+            <!-- Proxy Service Card -->
+            <div class="ed-card divide-y divide-border">
+              <div class="p-5 flex items-center justify-between gap-4">
+                <div>
+                  <div class="text-sm font-semibold">代理监听端口</div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    本地 MITM 代理与内部 API 监听端口
+                  </div>
+                </div>
+                <div class="flex items-center gap-2">
+                  <NTag :type="store.proxyRunning ? 'success' : 'default'" size="small">
+                    {{ store.proxyRunning ? '运行中' : '已停止' }}
+                  </NTag>
+                  <span class="ed-pill font-mono tabular-nums">
+                    代理 :{{ store.settings?.proxyPort || 8899 }} · API :{{ store.settings?.apiPort || 18899 }}
+                  </span>
+                </div>
+              </div>
+
+              <div class="p-5 space-y-3">
+                <div class="flex items-center justify-between gap-4">
+                  <div>
+                    <div class="text-sm font-semibold">启用上游代理</div>
+                    <div class="text-xs text-text-secondary mt-0.5">
+                      将本地代理流量链式转发至外部代理（如 Clash / VPN）
+                    </div>
+                  </div>
+                  <NSwitch
+                    :value="store.useUpstreamProxy"
+                    @update:value="toggleUseUpstreamProxy"
+                  />
+                </div>
+
+                <div class="flex gap-2">
+                  <NInput
+                    v-model:value="upstreamProxyInput"
+                    size="small"
+                    placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+                    class="flex-1"
+                  />
+                  <NButton type="primary" size="small" @click="saveUpstreamProxy">
+                    保存
+                  </NButton>
+                </div>
+              </div>
+
+              <div class="p-5 flex items-center justify-between gap-4">
+                <div>
+                  <div class="text-sm font-semibold">代理调试诊断日志</div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    记录 CONNECT、编码与改写详情到日志，用于排查视频号加载问题
+                  </div>
+                </div>
+                <NSwitch :value="proxyDebug" @update:value="toggleProxyDebug" />
+              </div>
+            </div>
+          </template>
+
+          <!-- 4. Logs & About -->
+          <template v-else>
+            <div class="ed-card divide-y divide-border">
+              <div class="p-5 flex items-center justify-between gap-4">
+                <div class="min-w-0">
+                  <div class="text-sm font-semibold">日志目录</div>
+                  <div class="text-xs text-text-secondary font-mono truncate mt-1" :title="logDir">
+                    {{ logDir || '--' }}
+                  </div>
+                </div>
+                <NButton size="small" @click="openLogDirectory">
+                  <template #icon>
+                    <DocumentTextOutline class="w-4 h-4" />
+                  </template>
+                  打开目录
+                </NButton>
+              </div>
+
+              <div class="p-5 flex items-center justify-between gap-4">
+                <div>
+                  <div class="text-sm font-semibold">日志文件占用</div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    当前本地运行日志大小
+                  </div>
+                </div>
+                <div class="flex items-center gap-3">
+                  <span class="text-xs text-text-secondary font-mono tabular-nums">
+                    {{ formatFileSize(logSize) }}
+                  </span>
+                  <NButton
+                    type="error"
+                    secondary
+                    size="small"
+                    :loading="clearingLogs"
+                    @click="clearLogs"
+                  >
+                    清空日志
+                  </NButton>
+                </div>
+              </div>
+            </div>
+
+            <div class="ed-card p-5 space-y-2.5">
+              <div class="text-sm font-semibold mb-1">关于 EasyDownload</div>
+              <div class="flex items-center justify-between text-xs">
+                <span class="text-text-secondary">应用版本</span>
+                <span class="font-mono tabular-nums">{{ store.appInfo?.version || '1.1.0' }}</span>
+              </div>
+              <div class="flex items-center justify-between text-xs">
+                <span class="text-text-secondary">技术架构</span>
+                <span>Wails v2 · Go · Vue 3</span>
+              </div>
+            </div>
+          </template>
         </div>
-      </NCard>
-      
-      <!-- About -->
-      <NCard title="关于" :bordered="false" class="bg-secondary rounded-xl shadow-sm">
-        <div class="space-y-2">
-          <div class="flex items-center justify-between">
-            <span class="text-sm text-text-secondary">版本</span>
-            <span class="text-sm">{{ store.appInfo?.version || '1.1.0' }}</span>
-          </div>
-          <div class="flex items-center justify-between">
-            <span class="text-sm text-text-secondary">技术栈</span>
-            <span class="text-sm">Wails v2 + Vue 3 + Go</span>
-          </div>
-        </div>
-      </NCard>
+      </div>
     </div>
 
     <!-- Admin Restart Dialog -->
@@ -798,12 +849,20 @@ async function clearLogs() {
       @positive-click="restartAsAdmin"
       @negative-click="cancelAdminRestart"
     >
-      <p>{{ adminDialogAction === 'install' ? '安装' : '卸载' }}证书需要管理员权限，是否以管理员身份重启？</p>
-      <p class="text-text-secondary text-sm mt-2">
-        系统会弹出 UAC 提示。
+      <p class="text-sm">
+        {{ adminDialogAction === 'install' ? '安装' : '卸载' }}证书需要管理员权限，是否以管理员身份重启？
+      </p>
+      <p class="text-text-secondary text-xs mt-2">
+        系统将弹出 UAC 提示。
       </p>
     </NModal>
-    <!-- Douyin CLI Login Modal -->
+
+    <BilibiliLogin
+      v-model:show="showBilibiliLogin"
+      @login="handleBilibiliLogin"
+      @logout="handleBilibiliLogout"
+    />
+
     <DouyinLogin
       v-model:show="showDouyinLogin"
       @login="handleDouyinLogin"
@@ -811,3 +870,22 @@ async function clearLogs() {
     />
   </div>
 </template>
+
+<style scoped>
+.settings-nav-btn.is-idle {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.settings-nav-btn.is-idle:hover {
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+}
+
+.settings-nav-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
+</style>
