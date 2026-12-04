@@ -19,11 +19,17 @@ import (
 	"EasyDownload/internal/utils"
 )
 
+const TaskModeCommentImages = "comment_images"
+
 type TaskData struct {
-	Item            *DouyinItem `json:"item"`
-	QualityKey      string      `json:"qualityKey,omitempty"`
-	SelectedIndices []int       `json:"selectedIndices,omitempty"`
-	Partial         bool        `json:"partial,omitempty"`
+	Item            *DouyinItem    `json:"item,omitempty"`
+	QualityKey      string         `json:"qualityKey,omitempty"`
+	SelectedIndices []int          `json:"selectedIndices,omitempty"`
+	Partial         bool           `json:"partial,omitempty"`
+	Mode            string         `json:"mode,omitempty"`
+	CommentTitle    string         `json:"commentTitle,omitempty"`
+	CommentImages   []CommentImage `json:"commentImages,omitempty"`
+	DedupeByContent bool           `json:"dedupeByContent,omitempty"`
 }
 
 func MarshalTaskData(item *DouyinItem, qualityKey string, selectedIndices []int, partial bool) (json.RawMessage, error) {
@@ -32,6 +38,26 @@ func MarshalTaskData(item *DouyinItem, qualityKey string, selectedIndices []int,
 		QualityKey:      qualityKey,
 		SelectedIndices: append([]int(nil), selectedIndices...),
 		Partial:         partial,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(data), nil
+}
+
+func MarshalCommentImagesTaskData(title string, images []CommentImage, dedupeByContent bool) (json.RawMessage, error) {
+	copied := make([]CommentImage, len(images))
+	for i, img := range images {
+		copied[i] = img
+		if len(img.FallbackURLs) > 0 {
+			copied[i].FallbackURLs = append([]string(nil), img.FallbackURLs...)
+		}
+	}
+	data, err := json.Marshal(TaskData{
+		Mode:            TaskModeCommentImages,
+		CommentTitle:    strings.TrimSpace(title),
+		CommentImages:   copied,
+		DedupeByContent: dedupeByContent,
 	})
 	if err != nil {
 		return nil, err
@@ -61,11 +87,17 @@ func (Adapter) ValidateTask(task downloadtask.TaskSnapshot) error {
 	if err != nil {
 		return err
 	}
-	if data.Item == nil {
-		return errors.New("missing douyin item data")
-	}
 	if strings.TrimSpace(task.OutputPolicy.PlannedFinalPath) == "" {
 		return errors.New("douyin task output path is required")
+	}
+	if data.Mode == TaskModeCommentImages {
+		if len(data.CommentImages) == 0 {
+			return ErrNoImages
+		}
+		return nil
+	}
+	if data.Item == nil {
+		return errors.New("missing douyin item data")
 	}
 	if isAlbumItem(data.Item) {
 		if len(data.Item.Images) == 0 {
@@ -114,6 +146,49 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 		progressMu.Lock()
 		defer progressMu.Unlock()
 		return progressErr
+	}
+
+	if data.Mode == TaskModeCommentImages {
+		total := len(data.CommentImages)
+		percentProgress := func(percent float64) {
+			completed := int(percent/100*float64(total) + 0.5)
+			if completed > total {
+				completed = total
+			}
+			reportUpdate(downloadtask.TaskProgressUpdate{
+				StageID:      "comment_images_download",
+				StageLabel:   "下载抖音评论区图片",
+				StagePercent: downloadtask.ProgressPercent(percent),
+				ItemsDone:    completed,
+				ItemsTotal:   total,
+			})
+		}
+		byteProgress := func(downloaded, totalBytes int64) {
+			reportUpdate(downloadtask.TaskProgressUpdate{
+				StageID:     "comment_images_download",
+				StageLabel:  "下载抖音评论区图片",
+				BytesLoaded: downloaded,
+				BytesTotal:  totalBytes,
+			})
+		}
+		err = downloader.downloadCommentImagesWithFetcher(taskContext, execution.Fetcher(), data.CommentImages, data.DedupeByContent, temporaryPath, percentProgress, byteProgress)
+		if reportErr := progressFailure(); reportErr != nil {
+			return reportErr
+		}
+		if err != nil {
+			return douyinExecutionError(err)
+		}
+		size, digest, err := inspectDouyinArtifact(temporaryPath)
+		if err != nil {
+			return err
+		}
+		_, err = execution.PublishFinal(ctx, temporaryPath, downloadtask.TaskArtifactDraft{
+			MediaType: "application/zip",
+			Size:      size,
+			SHA256:    digest,
+			Primary:   true,
+		})
+		return err
 	}
 
 	if isAlbumItem(data.Item) {

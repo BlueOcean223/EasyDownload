@@ -2,8 +2,11 @@ package douyin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -748,4 +751,337 @@ func writeAlbumZip(destPath, tempDir string, images []Image, indices []int) (err
 		BufferSize: zipBufferSize,
 		Overwrite:  true,
 	})
+}
+
+func (d *Downloader) downloadCommentImagesWithFetcher(
+	ctx context.Context,
+	fetcher fetch.Fetcher,
+	images []CommentImage,
+	dedupeByContent bool,
+	destPath string,
+	progressFn func(float64),
+	bytesFn func(downloaded, total int64),
+) error {
+	if len(images) == 0 {
+		return ErrNoImages
+	}
+	if destPath == "" {
+		return fmt.Errorf("empty dest path")
+	}
+	if fetcher == nil {
+		return fmt.Errorf("fetcher is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+		return err
+	}
+
+	total := len(images)
+	tempDir := utils.AlbumTempDir(destPath)
+	state, err := utils.LoadAlbumState(tempDir)
+	if err != nil {
+		return err
+	}
+	if state == nil || state.Total != total || state.DestPath != destPath {
+		if err := os.RemoveAll(tempDir); err != nil {
+			logger.Warn("[Douyin] failed to remove comment temp dir %s: %v", tempDir, err)
+		}
+		state = &utils.AlbumState{
+			Total:    total,
+			DestPath: destPath,
+			TempDir:  tempDir,
+		}
+		if err := utils.SaveAlbumState(state); err != nil {
+			return err
+		}
+	}
+
+	completed := make(map[int]struct{}, len(state.Completed))
+	for _, idx := range state.Completed {
+		if idx < 0 || idx >= total {
+			continue
+		}
+		if utils.FileExists(utils.AlbumImageTempPath(tempDir, idx)) {
+			completed[idx] = struct{}{}
+		}
+	}
+	state.Completed = state.Completed[:0]
+	for idx := range completed {
+		state.Completed = append(state.Completed, idx)
+	}
+	sort.Ints(state.Completed)
+	if err := utils.SaveAlbumState(state); err != nil {
+		return err
+	}
+
+	var downloadedBytes int64
+	completedCount := len(completed)
+	for idx := range completed {
+		if fi, err := os.Stat(utils.AlbumImageTempPath(tempDir, idx)); err == nil {
+			downloadedBytes += fi.Size()
+		}
+	}
+	if bytesFn != nil {
+		bytesFn(downloadedBytes, 0)
+	}
+	if progressFn != nil && total > 0 {
+		progressFn(float64(completedCount) / float64(total) * 100)
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, albumConcurrency)
+	var firstErr error
+	var mu sync.Mutex
+	completedSinceSave := 0
+
+	setErr := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		mu.Unlock()
+	}
+
+	headers := map[string]string{
+		"User-Agent": defaultUserAgent,
+		"Accept":     "*/*",
+	}
+
+	for idx, img := range images {
+		if _, ok := completed[idx]; ok {
+			continue
+		}
+		idx := idx
+		img := img
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			candidates := commentImageCandidateURLs(img)
+			if len(candidates) == 0 {
+				setErr(fmt.Errorf("empty douyin comment image url: index %d", idx))
+				return
+			}
+			tempPath := utils.AlbumImageTempPath(tempDir, idx)
+			var lastErr error
+			var result fetch.FetchResult
+			for _, candidate := range candidates {
+				if ctx.Err() != nil {
+					return
+				}
+				res, dlErr := d.downloadMediaFile(ctx, fetcher, candidate, tempPath, headers, 0, nil)
+				if dlErr == nil {
+					result = res
+					lastErr = nil
+					break
+				}
+				lastErr = dlErr
+			}
+			if lastErr != nil {
+				setErr(lastErr)
+				return
+			}
+			if err := removeFetchResumeState(result.ResumeStatePath); err != nil {
+				setErr(err)
+				return
+			}
+			var dataSize int64
+			if fi, err := os.Stat(tempPath); err == nil {
+				dataSize = fi.Size()
+			}
+
+			var stateCopy *utils.AlbumState
+			mu.Lock()
+			if firstErr != nil {
+				mu.Unlock()
+				return
+			}
+			if _, ok := completed[idx]; !ok {
+				completed[idx] = struct{}{}
+				state.Completed = append(state.Completed, idx)
+				completedCount++
+				downloadedBytes += dataSize
+				completedSinceSave++
+				if completedSinceSave >= albumStateSaveBatch {
+					stateCopy = &utils.AlbumState{
+						Total:     state.Total,
+						Completed: append([]int(nil), state.Completed...),
+						DestPath:  state.DestPath,
+						TempDir:   state.TempDir,
+					}
+					completedSinceSave = 0
+				}
+				if progressFn != nil {
+					progressFn(float64(completedCount) / float64(total) * 100)
+				}
+				if bytesFn != nil {
+					bytesFn(downloadedBytes, 0)
+				}
+			}
+			mu.Unlock()
+
+			if stateCopy != nil {
+				if err := utils.SaveAlbumState(stateCopy); err != nil {
+					setErr(err)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if firstErr != nil {
+		_ = utils.SaveAlbumState(state)
+		return firstErr
+	}
+	if ctx.Err() != nil {
+		_ = utils.SaveAlbumState(state)
+		return ctx.Err()
+	}
+	if err := utils.SaveAlbumState(state); err != nil {
+		return err
+	}
+
+	if err := writeCommentImagesZip(destPath, tempDir, images, dedupeByContent); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(tempDir); err != nil {
+		logger.Warn("[Douyin] failed to remove comment temp dir %s: %v", tempDir, err)
+	}
+	if progressFn != nil {
+		progressFn(100)
+	}
+	if bytesFn != nil {
+		bytesFn(downloadedBytes, downloadedBytes)
+	}
+	return nil
+}
+
+func commentImageCandidateURLs(img CommentImage) []string {
+	out := make([]string, 0, 1+len(img.FallbackURLs))
+	if primary := strings.TrimSpace(img.URL); primary != "" {
+		out = append(out, primary)
+	}
+	for _, fb := range img.FallbackURLs {
+		if trimmed := strings.TrimSpace(fb); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func writeCommentImagesZip(destPath, tempDir string, images []CommentImage, dedupeByContent bool) error {
+	const zipBufferSize = 256 * 1024
+	files := make([]utils.ZipFile, 0, len(images))
+	seenHashes := make(map[string]struct{}, len(images))
+	seq := 0
+
+	for idx, img := range images {
+		tempPath := utils.AlbumImageTempPath(tempDir, idx)
+		if dedupeByContent {
+			hashHex, err := sha256FileHex(tempPath)
+			if err != nil {
+				return err
+			}
+			if _, dup := seenHashes[hashHex]; dup {
+				continue
+			}
+			seenHashes[hashHex] = struct{}{}
+		}
+		seq++
+		ext := detectCommentImageExt(tempPath, img.URL)
+		files = append(files, utils.ZipFile{
+			Path: tempPath,
+			Name: commentImageEntryName(seq, img, ext),
+		})
+	}
+	if len(files) == 0 {
+		return ErrNoImages
+	}
+	return utils.WriteZipAtomic(destPath, files, utils.WriteZipOptions{
+		BufferSize: zipBufferSize,
+		Overwrite:  true,
+	})
+}
+
+func sha256FileHex(filePath string) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func detectCommentImageExt(filePath, rawURL string) string {
+	f, err := os.Open(filePath)
+	if err == nil {
+		var header [32]byte
+		n, _ := f.Read(header[:])
+		_ = f.Close()
+		b := header[:n]
+		if len(b) >= 8 && string(b[:8]) == "\x89PNG\r\n\x1a\n" {
+			return ".png"
+		}
+		if len(b) >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP" {
+			return ".webp"
+		}
+		if len(b) >= 6 && (string(b[:6]) == "GIF87a" || string(b[:6]) == "GIF89a") {
+			return ".gif"
+		}
+		if len(b) >= 12 && (strings.Contains(string(b), "ftypheic") || strings.Contains(string(b), "ftypmif1")) {
+			return ".heic"
+		}
+		if len(b) >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff {
+			return ".jpg"
+		}
+	}
+	if u, err := url.Parse(rawURL); err == nil {
+		switch strings.ToLower(path.Ext(u.Path)) {
+		case ".jpg", ".jpeg":
+			return ".jpg"
+		case ".png":
+			return ".png"
+		case ".webp":
+			return ".webp"
+		case ".gif":
+			return ".gif"
+		case ".heic":
+			return ".heic"
+		}
+	}
+	return ".jpg"
+}
+
+func commentImageEntryName(seq int, img CommentImage, ext string) string {
+	role := "user"
+	if img.IsAuthor {
+		role = "author"
+	}
+	dims := ""
+	if img.Width > 0 && img.Height > 0 {
+		dims = fmt.Sprintf("_%dx%d", img.Width, img.Height)
+	}
+	cid := utils.SanitizeFileName(img.CommentID, 32)
+	if cid == "" {
+		cid = fmt.Sprintf("img_%d", seq)
+	}
+	return fmt.Sprintf("%02d_%s%s_digg%d_%s%s", seq, role, dims, img.DiggCount, cid, ext)
 }

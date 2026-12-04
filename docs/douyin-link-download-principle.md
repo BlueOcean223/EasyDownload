@@ -367,4 +367,10 @@ App 层不会自己直接落盘，也不会创建不可持久化的下载闭包�
 - 下载入口设计成“重新解析”，而不是盲信前端结果
 - v2 恢复在解码抖音 `PlatformData` 前校验版本，未知版本 fail-closed
 
-如果后续要扩展抖音搜索、登录态或风控相关能力，最合理的方向不是在这个文档描述的链路上硬塞，而是单独新增“搜索 / 浏览器态抓取”子系统，再和当前下载链路汇合。
+## 10. 评论区无水印原图抓取与下载（基于 `douyin-open-cli`）
+
+除了上述匿名分享页/详情接口的视频与图集链路外，抖音评论区与楼中楼回复的无水印原图通过官方外部 CLI 工具 `douyin-open-cli` 提供支持（与 FFmpeg 同属外部可执行工具管理，不逆向私有设备 SDK 或 OAuth 签名）：
+
+- **CLI 发现、安装与授权**：`internal/infra/douyincli/` 负责自动探测本机 `douyin-open-cli`（`PATH`、`~/.local/bin/douyin-open-cli`、Windows `%LOCALAPPDATA%\douyin-open-cli\bin\douyin-open-cli.exe`）、调用官方安装脚本一键安装，以及封装 `auth status` / `auth login --begin`（返回二维码 PNG data URL）/ `auth login --complete` / `auth logout`。登录凭据完全由 `douyin-open-cli` 托管在系统安全存储中，不进入 EasyDownload 配置或日志。
+- **评论扫描与筛选**：`internal/download/douyin/comments.go` 复用 `Parser` 提取 `aweme_id`，分页拉取一级评论并按模式（`top` 仅一级 / `smart` 智能楼中楼 / `all` 全量楼中楼）以 5 并发扫描楼中楼回复，严格只读取 `image_list[].origin_url`（优先 `.jpeg/.jpg/.png/.webp` 并保留备用 CDN URL）和 `crop_url` 缩略图，**不采集 `sticker` 表情包，也不使用带水印的 `download_url`**。支持按作者 `open_uid` 筛选「仅看作者」，实时推送 `douyin:comments:progress` 进度并支持随时取消。
+- **后端会话缓存与统一落盘**：扫描结果以短期 `scanID` 缓存在后端内存，前端点击下载时只传 `scanID`、`selectedIndices` 与去重开关，避免信任前端传入的 URL 或重复扫描楼中楼。下载任务以 `Mode = "comment_images"` 写入 `douyin.TaskData`，通过统一 `TaskExecutionContext.Fetcher()` 并发拉取与多 URL 回退，打包 ZIP 前默认按文件内容 SHA-256 去重（解决作者重复回复相同原图导致多 URI 重复下载的问题），最终走 `PublishFinal` 原子发布。

@@ -28,6 +28,9 @@ import {
 } from '../../wailsjs/go/main/App'
 import { Environment } from '../../wailsjs/runtime/runtime'
 import { getErrorMessage, isPermissionError } from '@/utils/errors'
+import DouyinLogin from '@/components/DouyinLogin.vue'
+import type { DouyinCLIStatus } from '@/types'
+import { GetDouyinCLIStatus } from '../../wailsjs/go/main/App'
 
 const store = useAppStore()
 const message = useMessage()
@@ -36,6 +39,9 @@ const dialog = useDialog()
 const installing = ref(false)
 const uninstalling = ref(false)
 const installingFFmpeg = ref(false)
+const installingDouyinCLI = ref(false)
+const showDouyinLogin = ref(false)
+const douyinCLIStatus = ref<DouyinCLIStatus | null>(null)
 const sessData = ref('')  // Only for new input, not loaded from storage
 const hasSessData = ref(false)  // Whether SESSDATA is already set
 const savingSessData = ref(false)
@@ -102,7 +108,13 @@ onMounted(async () => {
   } catch (e) {
     console.error('Failed to get log size:', e)
   }
-  
+
+  // Load Douyin CLI auth status
+  try {
+    douyinCLIStatus.value = await GetDouyinCLIStatus()
+  } catch (e) {
+    console.error('Failed to check Douyin CLI status:', e)
+  }
 })
 
 async function installCert() {
@@ -188,6 +200,37 @@ async function installFFmpeg() {
     message.error(getErrorMessage(e, 'FFmpeg 安装失败'))
   } finally {
     installingFFmpeg.value = false
+  }
+}
+
+async function installDouyinCLI() {
+  installingDouyinCLI.value = true
+  try {
+    const path = await store.installDouyinCLI()
+    douyinCLIStatus.value = await GetDouyinCLIStatus()
+    message.success(path ? `抖音 Open CLI 已就绪: ${path}` : '抖音 Open CLI 已就绪')
+  } catch (e: any) {
+    message.error(getErrorMessage(e, '抖音 Open CLI 安装失败'))
+  } finally {
+    installingDouyinCLI.value = false
+  }
+}
+
+function handleDouyinLogin(status: DouyinCLIStatus) {
+  douyinCLIStatus.value = status
+  showDouyinLogin.value = false
+}
+
+function handleDouyinLogout() {
+  if (douyinCLIStatus.value) {
+    douyinCLIStatus.value = {
+      ...douyinCLIStatus.value,
+      loggedIn: false,
+      commentsReady: false,
+      nickname: '',
+      avatar: '',
+      uniqueId: ''
+    }
   }
 }
 
@@ -545,6 +588,48 @@ async function clearLogs() {
               : '当前平台暂不支持自动安装 FFmpeg，请手动安装并确保 ffmpeg 可在系统 PATH 中使用。'
             }}
           </NAlert>
+
+          <NDivider class="my-2" />
+
+          <div class="flex items-center justify-between">
+            <div>
+              <p class="text-sm font-medium">抖音 Open CLI</p>
+              <p class="text-xs text-text-secondary">用于抓取抖音评论区与楼中楼无水印原图</p>
+              <p
+                v-if="store.appInfo?.douyinCliPath"
+                class="text-xs text-text-secondary truncate max-w-md"
+                :title="store.appInfo?.douyinCliPath"
+              >
+                {{ store.appInfo?.douyinCliPath }}
+              </p>
+            </div>
+            <NSpace align="center">
+              <NTag :type="store.douyinCliAvailable ? 'success' : 'warning'" size="small">
+                {{ store.douyinCliAvailable ? '已安装' : '未检测到' }}
+              </NTag>
+              <NTag v-if="douyinCLIStatus?.commentsReady" type="success" size="small">
+                {{ douyinCLIStatus.nickname ? `已登录: ${douyinCLIStatus.nickname}` : '已授权' }}
+              </NTag>
+              <NButton
+                v-if="store.douyinCliAvailable"
+                size="small"
+                secondary
+                @click="showDouyinLogin = true"
+              >
+                {{ douyinCLIStatus?.commentsReady ? '管理账号' : '扫码登录' }}
+              </NButton>
+              <NButton
+                v-else
+                size="small"
+                type="primary"
+                secondary
+                :loading="installingDouyinCLI"
+                @click="installDouyinCLI"
+              >
+                安装抖音 CLI
+              </NButton>
+            </NSpace>
+          </div>
         </div>
       </NCard>
       
@@ -718,5 +803,11 @@ async function clearLogs() {
         系统会弹出 UAC 提示。
       </p>
     </NModal>
+    <!-- Douyin CLI Login Modal -->
+    <DouyinLogin
+      v-model:show="showDouyinLogin"
+      @login="handleDouyinLogin"
+      @logout="handleDouyinLogout"
+    />
   </div>
 </template>

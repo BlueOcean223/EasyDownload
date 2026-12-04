@@ -42,6 +42,7 @@ import {
   UpdateSettings,
   IsFFmpegAvailable,
   InstallFFmpeg,
+  InstallDouyinCLI,
   RequestClose
 } from '../../wailsjs/go/main/App'
 import { EventsOn } from '../../wailsjs/runtime/runtime'
@@ -51,6 +52,7 @@ export const useAppStore = defineStore('app', () => {
   const proxyRunning = ref(false)
   const certInstalled = ref(false)
   const ffmpegAvailable = ref(false)
+  const douyinCliAvailable = ref(false)
   const detectedVideos = ref<DetectedVideo[]>([])
   const detectionRevision = ref(0)
   const downloads = ref<DownloadTask[]>([])
@@ -656,6 +658,7 @@ export const useAppStore = defineStore('app', () => {
       proxyRunning.value = proxyStatus
       certInstalled.value = certStatus
       ffmpegAvailable.value = ffmpegStatus
+      douyinCliAvailable.value = Boolean(runtimeInfo.douyinCliAvailable)
       applyDetectionSnapshot(normalizedDetection)
       applyInitialDownloadSnapshot(normalizedDownloads)
       legacyDownloadNotice.value = legacyNotice
@@ -742,6 +745,13 @@ export const useAppStore = defineStore('app', () => {
         ffmpegAvailable.value = true
       }
     })
+
+    // Douyin CLI ready event
+    on('douyincli:ready', (available: boolean) => {
+      if (available) {
+        douyinCliAvailable.value = true
+      }
+    })
   }
 
   async function toggleProxy() {
@@ -793,6 +803,21 @@ export const useAppStore = defineStore('app', () => {
       return path
     } catch (error) {
       console.error('Failed to install FFmpeg:', error)
+      throw error
+    }
+  }
+
+  async function installDouyinCLI() {
+    try {
+      const path = await InstallDouyinCLI()
+      douyinCliAvailable.value = true
+      if (appInfo.value) {
+        appInfo.value.douyinCliAvailable = true
+        appInfo.value.douyinCliPath = path
+      }
+      return path
+    } catch (error) {
+      console.error('Failed to install Douyin CLI:', error)
       throw error
     }
   }
@@ -929,6 +954,7 @@ export const useAppStore = defineStore('app', () => {
     proxyRunning,
     certInstalled,
     ffmpegAvailable,
+    douyinCliAvailable,
     detectedVideos,
     detectionRevision,
     downloads,
@@ -962,6 +988,7 @@ export const useAppStore = defineStore('app', () => {
     installCertificate,
     uninstallCertificate,
     installFFmpeg,
+    installDouyinCLI,
     clearVideos,
     downloadDetectedVideo,
     pauseDownloadTask,

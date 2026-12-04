@@ -35,6 +35,7 @@ const mocks = vi.hoisted(() => {
       UpdateSettings: vi.fn(),
       IsFFmpegAvailable: vi.fn(),
       InstallFFmpeg: vi.fn(),
+      InstallDouyinCLI: vi.fn(),
       RequestClose: vi.fn()
     },
     runtime: {
@@ -74,9 +75,11 @@ const baseRuntimeInfo: AppRuntimeInfo = {
   apiPort: 18899,
   apiToken: 'token',
   ffmpegPath: '',
+  douyinCliPath: '',
   certPath: 'D:/cert.pem',
   certInstalled: false,
-  ffmpegAvailable: false
+  ffmpegAvailable: false,
+  douyinCliAvailable: false
 }
 
 function emit(eventName: string, payload: unknown) {

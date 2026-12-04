@@ -247,9 +247,11 @@ export interface AppRuntimeInfo {
   apiPort: number
   apiToken?: string
   ffmpegPath?: string
+  douyinCliPath?: string
   certPath?: string
   certInstalled: boolean
   ffmpegAvailable: boolean
+  douyinCliAvailable: boolean
 }
 
 export interface SettingsSnapshot {
@@ -357,6 +359,82 @@ export interface DouyinItem {
   Duration: number
   Streams: DouyinStream[]
   Images: DouyinImage[]
+}
+
+export interface DouyinCLIStatus {
+  cliAvailable: boolean
+  cliPath?: string
+  loggedIn: boolean
+  commentsReady: boolean
+  credentialStatus?: string
+  expiresAt?: string
+  openId?: string
+  nickname?: string
+  avatar?: string
+  uniqueId?: string
+  missingScopes?: string[]
+}
+
+export interface DouyinQRLoginSession {
+  status: string
+  loggedIn: boolean
+  verificationUrl?: string
+  qrImageDataUrl?: string
+  expiresAt?: string
+  retryAfterSeconds?: number
+}
+
+export interface DouyinLoginPollResult {
+  status: string
+  loggedIn: boolean
+  expiresAt?: string
+  message: string
+}
+
+export type DouyinCommentScanMode = 'top' | 'smart' | 'all'
+
+export interface DouyinCommentScanOptions {
+  mode: DouyinCommentScanMode
+  authorOnly: boolean
+  maxPages?: number
+  maxReplyThreads?: number
+}
+
+export interface DouyinCommentImage extends DisplayImage {
+  commentId: string
+  parentCommentId?: string
+  isReply: boolean
+  isAuthor: boolean
+  author: string
+  text?: string
+  diggCount: number
+  createTime?: number
+  uri?: string
+  thumbUrl: string
+  fallbackUrls?: string[]
+}
+
+export interface DouyinCommentScanProgress {
+  scanId: string
+  stage: 'top_comments' | 'replies' | 'done' | string
+  topScanned: number
+  totalHint: number
+  repliesDone: number
+  repliesTotal: number
+  imagesFound: number
+}
+
+export interface DouyinCommentScanResult {
+  scanId: string
+  awemeId: string
+  title: string
+  author?: string
+  cover?: string
+  totalComments: number
+  scannedTop: number
+  scannedReplies: number
+  images: DouyinCommentImage[]
+  warnings?: string[]
 }
 
 // XHS stream

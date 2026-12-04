@@ -23,6 +23,7 @@ import (
 	downloadtask "EasyDownload/internal/download/task"
 	"EasyDownload/internal/download/wechat"
 	"EasyDownload/internal/download/xiaohongshu"
+	"EasyDownload/internal/infra/douyincli"
 	"EasyDownload/internal/infra/ffmpeg"
 	"EasyDownload/internal/infra/logger"
 	"EasyDownload/internal/proxy"
@@ -45,6 +46,8 @@ type App struct {
 	douyinParser       *douyin.Parser
 	douyinClient       *douyin.Client
 	douyinDownloader   *douyin.Downloader
+	douyinCLIManager   *douyincli.Manager
+	douyinComments     *douyin.CommentScanner
 	xhsParser          *xiaohongshu.Parser
 	xhsClient          *xiaohongshu.Client
 	xhsDownloader      *xiaohongshu.Downloader
@@ -136,10 +139,15 @@ func (a *App) startup(ctx context.Context) {
 		_, _ = a.bilibiliDownloader.LoadSessData()
 	}
 
-	// Initialize Douyin downloader
+	// Initialize Douyin downloader & CLI comment scanner
 	a.douyinParser = douyin.NewParser()
 	a.douyinClient = douyin.NewClient()
 	a.douyinDownloader = douyin.NewDownloader()
+	a.douyinCLIManager = douyincli.NewManager()
+	if cfg.DouyinCLIPath != "" {
+		a.douyinCLIManager.SetPath(cfg.DouyinCLIPath)
+	}
+	a.douyinComments = douyin.NewCommentScanner(a.douyinParser, a.douyinCLIManager)
 
 	// Initialize Xiaohongshu components
 	a.xhsParser = xiaohongshu.NewParser()
@@ -217,6 +225,13 @@ func (a *App) startup(ctx context.Context) {
 		a.updateRuntimeMetadataBestEffort(config.RuntimeMetadataPatch{FFmpegPath: &ffmpegPath})
 		// Ensure frontend is notified if it wasn't the embedded extraction that triggered it
 		runtime.EventsEmit(a.ctx, "ffmpeg:ready", true)
+	}
+	if a.douyinCLIManager != nil {
+		if douyinCLIPath := a.douyinCLIManager.GetPath(); douyinCLIPath != "" {
+			logger.Debug("Douyin CLI detected at: %s", douyinCLIPath)
+			a.updateRuntimeMetadataBestEffort(config.RuntimeMetadataPatch{DouyinCLIPath: &douyinCLIPath})
+			runtime.EventsEmit(a.ctx, "douyincli:ready", true)
+		}
 	}
 
 	// Set proxy video callback
@@ -1212,6 +1227,173 @@ func (a *App) DownloadDouyinAlbumPartial(shareText string, indices []int) (strin
 	return id, nil
 }
 
+// GetDouyinCLIStatus returns whether douyin-open-cli is installed and authorized.
+func (a *App) GetDouyinCLIStatus() (*douyincli.AuthStatus, error) {
+	if a.douyinCLIManager == nil {
+		a.douyinCLIManager = douyincli.NewManager()
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	status, err := a.douyinCLIManager.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if status != nil && status.CLIAvailable && status.CLIPath != "" {
+		p := status.CLIPath
+		a.updateRuntimeMetadataBestEffort(config.RuntimeMetadataPatch{DouyinCLIPath: &p})
+	}
+	return status, nil
+}
+
+// InstallDouyinCLI locates or installs the official douyin-open-cli binary.
+func (a *App) InstallDouyinCLI() (string, error) {
+	if a.douyinCLIManager == nil {
+		a.douyinCLIManager = douyincli.NewManager()
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	path, err := a.douyinCLIManager.EnsureAvailable(ctx)
+	if err != nil {
+		return "", err
+	}
+	a.updateRuntimeMetadataBestEffort(config.RuntimeMetadataPatch{DouyinCLIPath: &path})
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "douyincli:ready", true)
+	}
+	return path, nil
+}
+
+// BeginDouyinLogin starts a QR code login session via douyin-open-cli.
+func (a *App) BeginDouyinLogin() (*douyincli.QRLoginSession, error) {
+	if a.douyinCLIManager == nil {
+		a.douyinCLIManager = douyincli.NewManager()
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.douyinCLIManager.BeginLogin(ctx)
+}
+
+// PollDouyinLogin checks the pending QR code login state once.
+func (a *App) PollDouyinLogin() (*douyincli.LoginPollResult, error) {
+	if a.douyinCLIManager == nil {
+		a.douyinCLIManager = douyincli.NewManager()
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.douyinCLIManager.CompleteLogin(ctx)
+}
+
+// DouyinLogout clears the local douyin-open-cli authorization state.
+func (a *App) DouyinLogout() error {
+	if a.douyinCLIManager == nil {
+		a.douyinCLIManager = douyincli.NewManager()
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.douyinCLIManager.Logout(ctx)
+}
+
+// ScanDouyinCommentImages scans comments and reply threads via douyin-open-cli for watermark-free images.
+// Stickers are intentionally excluded. Progress updates are emitted on "douyin:comments:progress".
+func (a *App) ScanDouyinCommentImages(shareText string, opts douyin.CommentScanOptions) (*douyin.CommentScanResult, error) {
+	if a.douyinComments == nil {
+		if a.douyinCLIManager == nil {
+			a.douyinCLIManager = douyincli.NewManager()
+		}
+		if a.douyinParser == nil {
+			a.douyinParser = douyin.NewParser()
+		}
+		a.douyinComments = douyin.NewCommentScanner(a.douyinParser, a.douyinCLIManager)
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.douyinComments.Scan(ctx, shareText, opts, func(progress douyin.CommentScanProgress) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "douyin:comments:progress", progress)
+		}
+	})
+}
+
+// CancelDouyinCommentScan cancels an active comment image scan, if any.
+func (a *App) CancelDouyinCommentScan() {
+	if a.douyinComments != nil {
+		a.douyinComments.CancelActive()
+	}
+}
+
+// DownloadDouyinCommentImages queues a ZIP download task for scanned comment images (all or selected 0-based indices).
+func (a *App) DownloadDouyinCommentImages(scanID string, selectedIndices []int, dedupe bool) (string, error) {
+	if a.douyinComments == nil {
+		return "", fmt.Errorf("评论扫描器未初始化")
+	}
+	scan, ok := a.douyinComments.LookupScan(scanID)
+	if !ok {
+		return "", fmt.Errorf("评论扫描结果已过期，请重新扫描")
+	}
+	if len(scan.Images) == 0 {
+		return "", douyin.ErrNoImages
+	}
+
+	var chosen []douyin.CommentImage
+	if len(selectedIndices) == 0 {
+		chosen = append([]douyin.CommentImage(nil), scan.Images...)
+	} else {
+		seen := make(map[int]struct{}, len(selectedIndices))
+		chosen = make([]douyin.CommentImage, 0, len(selectedIndices))
+		for _, idx := range selectedIndices {
+			if idx < 0 || idx >= len(scan.Images) {
+				return "", fmt.Errorf("图片序号越界: %d", idx)
+			}
+			if _, dup := seen[idx]; dup {
+				continue
+			}
+			seen[idx] = struct{}{}
+			chosen = append(chosen, scan.Images[idx])
+		}
+		if len(chosen) == 0 {
+			return "", fmt.Errorf("未选择任何图片")
+		}
+	}
+
+	title := strings.TrimSpace(scan.Title)
+	if title == "" {
+		title = "douyin_" + scan.AwemeID
+	}
+	taskTitle := fmt.Sprintf("%s_评论区图片", title)
+	cover := scan.Cover
+	if cover == "" && len(chosen) > 0 {
+		cover = chosen[0].ThumbURL
+	}
+
+	id := fmt.Sprintf("douyin_comments_%s_%d", scan.AwemeID, time.Now().UnixNano())
+	platformData, err := douyin.MarshalCommentImagesTaskData(taskTitle, chosen, dedupe)
+	if err != nil {
+		return "", err
+	}
+	_, err = a.createAndStartDownload(downloader.TaskCreationInput{
+		ID: id, PlatformID: downloadtask.PlatformDouyin,
+		Title: taskTitle, Cover: cover, DisplaySource: "douyin",
+		SuggestedFilename: taskTitle, SuggestedExtension: ".zip",
+		PlatformDataVersion: 1, PlatformData: platformData,
+	})
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
 // ==================== Xiaohongshu Methods ====================
 
 // GetXHSNoteInfo parses input into noteID and fetches full note info.
@@ -1385,13 +1567,15 @@ func (a *App) OpenFile(path string) error {
 // ==================== System Methods ====================
 
 type AppRuntimeInfo struct {
-	Version         string `json:"version"`
-	APIPort         int    `json:"apiPort"`
-	APIToken        string `json:"apiToken,omitempty"`
-	FFmpegPath      string `json:"ffmpegPath,omitempty"`
-	CertPath        string `json:"certPath,omitempty"`
-	CertInstalled   bool   `json:"certInstalled"`
-	FFmpegAvailable bool   `json:"ffmpegAvailable"`
+	Version            string `json:"version"`
+	APIPort            int    `json:"apiPort"`
+	APIToken           string `json:"apiToken,omitempty"`
+	FFmpegPath         string `json:"ffmpegPath,omitempty"`
+	DouyinCLIPath      string `json:"douyinCliPath,omitempty"`
+	CertPath           string `json:"certPath,omitempty"`
+	CertInstalled      bool   `json:"certInstalled"`
+	FFmpegAvailable    bool   `json:"ffmpegAvailable"`
+	DouyinCLIAvailable bool   `json:"douyinCliAvailable"`
 }
 
 // GetAppInfo returns runtime metadata only. User settings are exposed solely
@@ -1401,6 +1585,10 @@ func (a *App) GetAppInfo() AppRuntimeInfo {
 	info := AppRuntimeInfo{Version: cfg.Version, APIPort: cfg.APIPort}
 	if a.ffmpegManager != nil {
 		info.FFmpegPath = a.ffmpegManager.GetPath()
+	}
+	if a.douyinCLIManager != nil {
+		info.DouyinCLIPath = a.douyinCLIManager.GetPath()
+		info.DouyinCLIAvailable = info.DouyinCLIPath != ""
 	}
 	if a.internalAPI != nil {
 		info.APIPort = a.internalAPI.GetPort()

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **抖音账号扫码授权与评论区无水印原图下载（复用官方 `douyin-open-cli`）**：
+  - 新增 `internal/infra/douyincli` 外部 CLI 管理层，支持自动发现本机 `douyin-open-cli`、设置页/弹窗一键调用官方安装脚本安装，以及复用 `douyin-open-cli` 认证体系完成抖音扫码登录、个人资料展示与退出登录（凭据由官方 CLI 托管在系统安全存储中）。
+  - 新增抖音评论区与楼中楼无水印原图扫描器（`internal/download/douyin/comments.go`）：支持「智能楼中楼 / 仅一级评论 / 全量楼中楼」三种模式、「仅看作者」筛选、5 并发楼中楼扫描、实时进度推送（`douyin:comments:progress`）、随时取消与后端会话缓存；严格提取 `origin_url` 无水印原图并排除 `sticker` 表情包。
+  - 扩展抖音任务适配器与下载器支持评论区原图打包 ZIP，走统一 `Fetcher` 多 CDN URL 回退与断点恢复，打包前默认按文件内容 SHA-256 自动去重，最终通过 `PublishFinal` 原子发布。
+  - 新增抖音扫码登录弹窗（`DouyinLogin.vue`），在抖音页面提供账号状态入口、「扫评论区图」面板（缩略图网格预览、原图大图预览、全量/部分选择下载）及设置页 `douyin-open-cli` 状态与一键安装入口。
+  - 重新生成 Wails v2.11.0 前端绑定并同步更新平台文档、README 与前后端测试。
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

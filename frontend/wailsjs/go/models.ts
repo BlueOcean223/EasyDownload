@@ -391,6 +391,110 @@ export namespace detection {
 
 export namespace douyin {
 	
+	export class CommentImage {
+	    commentId: string;
+	    parentCommentId?: string;
+	    isReply: boolean;
+	    isAuthor: boolean;
+	    author: string;
+	    text?: string;
+	    diggCount: number;
+	    createTime?: number;
+	    uri?: string;
+	    thumbUrl: string;
+	    URL: string;
+	    fallbackUrls?: string[];
+	    Width: number;
+	    Height: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new CommentImage(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.commentId = source["commentId"];
+	        this.parentCommentId = source["parentCommentId"];
+	        this.isReply = source["isReply"];
+	        this.isAuthor = source["isAuthor"];
+	        this.author = source["author"];
+	        this.text = source["text"];
+	        this.diggCount = source["diggCount"];
+	        this.createTime = source["createTime"];
+	        this.uri = source["uri"];
+	        this.thumbUrl = source["thumbUrl"];
+	        this.URL = source["URL"];
+	        this.fallbackUrls = source["fallbackUrls"];
+	        this.Width = source["Width"];
+	        this.Height = source["Height"];
+	    }
+	}
+	export class CommentScanOptions {
+	    mode: string;
+	    authorOnly: boolean;
+	    maxPages?: number;
+	    maxReplyThreads?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new CommentScanOptions(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.mode = source["mode"];
+	        this.authorOnly = source["authorOnly"];
+	        this.maxPages = source["maxPages"];
+	        this.maxReplyThreads = source["maxReplyThreads"];
+	    }
+	}
+	export class CommentScanResult {
+	    scanId: string;
+	    awemeId: string;
+	    title: string;
+	    author?: string;
+	    cover?: string;
+	    totalComments: number;
+	    scannedTop: number;
+	    scannedReplies: number;
+	    images: CommentImage[];
+	    warnings?: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new CommentScanResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.scanId = source["scanId"];
+	        this.awemeId = source["awemeId"];
+	        this.title = source["title"];
+	        this.author = source["author"];
+	        this.cover = source["cover"];
+	        this.totalComments = source["totalComments"];
+	        this.scannedTop = source["scannedTop"];
+	        this.scannedReplies = source["scannedReplies"];
+	        this.images = this.convertValues(source["images"], CommentImage);
+	        this.warnings = source["warnings"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class Image {
 	    URL: string;
 	    VideoURL: string;
@@ -480,6 +584,83 @@ export namespace douyin {
 		}
 	}
 	
+
+}
+
+export namespace douyincli {
+	
+	export class AuthStatus {
+	    cliAvailable: boolean;
+	    cliPath?: string;
+	    loggedIn: boolean;
+	    commentsReady: boolean;
+	    credentialStatus?: string;
+	    expiresAt?: string;
+	    openId?: string;
+	    nickname?: string;
+	    avatar?: string;
+	    uniqueId?: string;
+	    missingScopes?: string[];
+	
+	    static createFrom(source: any = {}) {
+	        return new AuthStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.cliAvailable = source["cliAvailable"];
+	        this.cliPath = source["cliPath"];
+	        this.loggedIn = source["loggedIn"];
+	        this.commentsReady = source["commentsReady"];
+	        this.credentialStatus = source["credentialStatus"];
+	        this.expiresAt = source["expiresAt"];
+	        this.openId = source["openId"];
+	        this.nickname = source["nickname"];
+	        this.avatar = source["avatar"];
+	        this.uniqueId = source["uniqueId"];
+	        this.missingScopes = source["missingScopes"];
+	    }
+	}
+	export class LoginPollResult {
+	    status: string;
+	    loggedIn: boolean;
+	    expiresAt?: string;
+	    message: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new LoginPollResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.status = source["status"];
+	        this.loggedIn = source["loggedIn"];
+	        this.expiresAt = source["expiresAt"];
+	        this.message = source["message"];
+	    }
+	}
+	export class QRLoginSession {
+	    status: string;
+	    loggedIn: boolean;
+	    verificationUrl?: string;
+	    qrImageDataUrl?: string;
+	    expiresAt?: string;
+	    retryAfterSeconds?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new QRLoginSession(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.status = source["status"];
+	        this.loggedIn = source["loggedIn"];
+	        this.verificationUrl = source["verificationUrl"];
+	        this.qrImageDataUrl = source["qrImageDataUrl"];
+	        this.expiresAt = source["expiresAt"];
+	        this.retryAfterSeconds = source["retryAfterSeconds"];
+	    }
+	}
 
 }
 
@@ -683,9 +864,11 @@ export namespace main {
 	    apiPort: number;
 	    apiToken?: string;
 	    ffmpegPath?: string;
+	    douyinCliPath?: string;
 	    certPath?: string;
 	    certInstalled: boolean;
 	    ffmpegAvailable: boolean;
+	    douyinCliAvailable: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new AppRuntimeInfo(source);
@@ -697,9 +880,11 @@ export namespace main {
 	        this.apiPort = source["apiPort"];
 	        this.apiToken = source["apiToken"];
 	        this.ffmpegPath = source["ffmpegPath"];
+	        this.douyinCliPath = source["douyinCliPath"];
 	        this.certPath = source["certPath"];
 	        this.certInstalled = source["certInstalled"];
 	        this.ffmpegAvailable = source["ffmpegAvailable"];
+	        this.douyinCliAvailable = source["douyinCliAvailable"];
 	    }
 	}
 

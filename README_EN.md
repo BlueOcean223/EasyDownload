@@ -9,7 +9,7 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 - **WeChat Channels Sniffer**: Automatically detects videos played in WeChat PC client, one-click download
 - **Bilibili Download**: Supports BV/av IDs, b23 short links, ordinary/festival video URLs, bangumi/PGC (`ep`/`ss`/`md`), space collections/series/medialists, Cheese courses, and Gongfang digital orders with quality and multi-item selection
 - **Xiaohongshu Download**: Supports downloading videos and image notes from Xiaohongshu
-- **Douyin Download**: Supports Douyin video download, including slideshow preview and download
+- **Douyin Download**: Supports Douyin video download, slideshow preview & partial download, and watermark-free comment/reply image extraction via `douyin-open-cli` (with SHA-256 deduplication, stickers excluded)
 - **Visual Interface**: Netflix-style video card display with clear download progress
 - **Reliable Downloads**: Built-in queueing, resume support, state persistence, and failed/canceled grouping
 - **Local Security Boundary**: Internal API and proxy bind to `127.0.0.1` by default, with token checks for browser-facing routes
@@ -69,12 +69,11 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 3. Click "Parse" button to get content information
 4. Supports downloading video notes or batch saving image notes
 
-### Download Douyin Videos
+### Download Douyin Videos & Comment Images
 
 1. Go to the "Douyin" page
-2. Paste the Douyin video link or share text
-3. Click "Parse" button to get video information
-4. Supports slideshow preview, click download to save video
+2. Paste a Douyin link or share text
+3. Click "Parse" to preview/download the video or slideshow, or click "Scan Comment Images" to extract watermark-free original images from comments and replies (install/sign in with `douyin-open-cli` from the top-right button on first use), with author-only filtering, partial selection, and SHA-256 deduplicated ZIP export
 
 ## Download and Security Notes
 

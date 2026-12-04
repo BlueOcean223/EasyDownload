@@ -42,8 +42,9 @@ type Config struct {
 	ProxyDebug bool `json:"proxyDebug"` // Enable verbose proxy diagnostics logs
 
 	// Cached detection results (for faster startup)
-	FFmpegPath    string `json:"ffmpegPath,omitempty"` // Cached FFmpeg executable path
-	CertInstalled bool   `json:"certInstalled"`        // Cached certificate installation status
+	FFmpegPath    string `json:"ffmpegPath,omitempty"`    // Cached FFmpeg executable path
+	DouyinCLIPath string `json:"douyinCliPath,omitempty"` // Cached douyin-open-cli executable path
+	CertInstalled bool   `json:"certInstalled"`           // Cached certificate installation status
 	// Welcome wizard behavior
 	DontRemindCertWizard bool `json:"dontRemindCertWizard"` // Whether to suppress the certificate welcome wizard prompt
 
@@ -252,6 +253,7 @@ func (cm *ConfigManager) Update(ctx context.Context, mutate func(candidate *Conf
 // Settings module instead of ConfigManager.
 type RuntimeMetadataPatch struct {
 	FFmpegPath    *string
+	DouyinCLIPath *string
 	CertInstalled *bool
 	Version       *string
 }
@@ -259,12 +261,15 @@ type RuntimeMetadataPatch struct {
 // UpdateRuntimeMetadata durably applies typed non-user metadata without
 // exposing the old stringly-typed ConfigManager.Set escape hatch.
 func (cm *ConfigManager) UpdateRuntimeMetadata(ctx context.Context, patch RuntimeMetadataPatch) error {
-	if patch.FFmpegPath == nil && patch.CertInstalled == nil && patch.Version == nil {
+	if patch.FFmpegPath == nil && patch.DouyinCLIPath == nil && patch.CertInstalled == nil && patch.Version == nil {
 		return nil
 	}
 	return cm.Update(ctx, func(candidate *Config) error {
 		if patch.FFmpegPath != nil {
 			candidate.FFmpegPath = *patch.FFmpegPath
+		}
+		if patch.DouyinCLIPath != nil {
+			candidate.DouyinCLIPath = *patch.DouyinCLIPath
 		}
 		if patch.CertInstalled != nil {
 			candidate.CertInstalled = *patch.CertInstalled
