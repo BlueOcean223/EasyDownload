@@ -277,7 +277,10 @@ func (c *Client) fetchItemInfoAPI(awemeID string) (*DouyinItem, error) {
 		}
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		return nil, ErrRateLimited
@@ -286,7 +289,7 @@ func (c *Client) fetchItemInfoAPI(awemeID string) (*DouyinItem, error) {
 		return nil, fmt.Errorf("douyin api unexpected status: %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +412,10 @@ func (c *Client) fetchItemInfoSlidesInfo(awemeID string) (*DouyinItem, error) {
 		}
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		return nil, ErrRateLimited
@@ -418,7 +424,7 @@ func (c *Client) fetchItemInfoSlidesInfo(awemeID string) (*DouyinItem, error) {
 		return nil, fmt.Errorf("douyin slidesinfo unexpected status: %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if err != nil {
 		return nil, err
 	}
@@ -487,7 +493,10 @@ func (c *Client) fetchSharePageItem(endpoint, extraCookie string) (*itemInfoItem
 		}
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 		return nil, ErrRateLimited
@@ -496,7 +505,7 @@ func (c *Client) fetchSharePageItem(endpoint, extraCookie string) (*itemInfoItem
 		return nil, fmt.Errorf("douyin share page unexpected status: %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if err != nil {
 		return nil, err
 	}
@@ -547,7 +556,10 @@ func (c *Client) registerTTWIDCookie() string {
 	if err != nil {
 		return ""
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
+		_ = resp.Body.Close()
+	}()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return ""
@@ -639,7 +651,10 @@ func (c *Client) fetchContentSizeProbe(client *http.Client, rawURL string) conte
 	if err != nil {
 		return contentSizeProbe{}
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
+		_ = resp.Body.Close()
+	}()
 
 	return contentSizeProbe{
 		statusCode:        resp.StatusCode,

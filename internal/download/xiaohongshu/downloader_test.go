@@ -607,3 +607,29 @@ func TestImageExtHandlesCDNDirectivesQueryAndMagicBytes(t *testing.T) {
 	require.NoError(t, os.WriteFile(pngFile, pngMagic, 0600))
 	assert.Equal(t, ".png", resolvedImageExt("https://sns-img-bd.xhscdn.com/extensionless-token", pngFile))
 }
+
+func TestXiaohongshuErrorClassificationPreservesTimeoutAndMapsHTTPStatus(t *testing.T) {
+	timeoutErr := xhsExecutionError(&fetch.Error{
+		Kind: fetch.ErrorTimeout,
+	})
+	var fetchErr *fetch.Error
+	require.ErrorAs(t, timeoutErr, &fetchErr)
+	require.Equal(t, fetch.ErrorTimeout, fetchErr.Kind)
+
+	rateLimitErr := xhsExecutionError(&fetch.Error{
+		Kind:       fetch.ErrorStatusCode,
+		StatusCode: http.StatusTooManyRequests,
+	})
+	var taskErr *downloadtask.TaskError
+	require.ErrorAs(t, rateLimitErr, &taskErr)
+	require.Equal(t, "xiaohongshu.risk_control", taskErr.Code)
+	require.True(t, taskErr.Retryable)
+
+	expiredErr := xhsExecutionError(&fetch.Error{
+		Kind:       fetch.ErrorStatusCode,
+		StatusCode: http.StatusForbidden,
+	})
+	require.ErrorAs(t, expiredErr, &taskErr)
+	require.Equal(t, "xiaohongshu.resource_expired", taskErr.Code)
+	require.False(t, taskErr.Retryable)
+}

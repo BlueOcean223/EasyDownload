@@ -148,28 +148,34 @@ func IsValidVODURL(raw string) (bool, string) {
 	if raw == "" {
 		return false, "empty url"
 	}
+	if !IsValidVideoURL(raw) {
+		return false, "invalid video url"
+	}
 	// Reject live/streaming format URLs (HLS, FLV, DASH manifests)
 	if IsLiveStreamURL(raw) {
 		return false, "live/stream url"
 	}
-	lu := strings.ToLower(raw)
-	// Reject chunked/partial download URLs (used for progressive streaming)
-	if strings.Contains(lu, "startidx=") || strings.Contains(lu, "size=") {
-		return false, "chunked url (startIdx/size)"
-	}
-	// Validate WeChat-specific URL requirements
 	pu, err := url.Parse(raw)
-	if err == nil {
-		// WeChat video finder URLs must have specific path and parameters
-		if isFinderVideoHost(pu.Hostname()) {
-			// Must be a storage download URL, not a streaming endpoint
-			if !strings.Contains(lu, "stodownload") {
-				return false, "not stodownload"
-			}
-			// Must have encfilekey parameter for authentication
-			if !strings.Contains(lu, "encfilekey=") {
-				return false, "missing encfilekey"
-			}
+	if err != nil {
+		return false, "invalid video url"
+	}
+	// Reject chunked/partial download URLs (exact query param names, case-insensitive)
+	for key := range pu.Query() {
+		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		if lowerKey == "startidx" || lowerKey == "size" {
+			return false, "chunked url (startIdx/size)"
+		}
+	}
+	lu := strings.ToLower(raw)
+	// WeChat video finder URLs must have specific path and parameters
+	if isFinderVideoHost(pu.Hostname()) {
+		// Must be a storage download URL, not a streaming endpoint
+		if !strings.Contains(lu, "stodownload") {
+			return false, "not stodownload"
+		}
+		// Must have encfilekey parameter for authentication
+		if pu.Query().Get("encfilekey") == "" {
+			return false, "missing encfilekey"
 		}
 	}
 	return true, ""

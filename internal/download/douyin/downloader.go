@@ -174,7 +174,8 @@ func (d *Downloader) downloadImagesCore(
 	// State tracks which images have been completed for resume support.
 	state, err := utils.LoadAlbumState(tempDir)
 	if err != nil {
-		return err
+		logger.Warn("[Douyin] corrupted album state in %s, resetting: %v", tempDir, err)
+		state = nil
 	}
 
 	// Normalize indices for consistent comparison (order-independent).
@@ -221,7 +222,7 @@ func (d *Downloader) downloadImagesCore(
 		if _, ok := targetSet[idx]; !ok {
 			continue
 		}
-		if utils.FileExists(utils.AlbumImageTempPath(tempDir, idx)) {
+		if isNonEmptyRegularFile(utils.AlbumImageTempPath(tempDir, idx)) {
 			completed[idx] = struct{}{}
 		}
 	}
@@ -272,7 +273,23 @@ func (d *Downloader) downloadImagesCore(
 	sem := make(chan struct{}, albumConcurrency) // Limit concurrent downloads.
 	var firstErr error
 	var mu sync.Mutex
+	var progressMu sync.Mutex
+	var stateSaveMu sync.Mutex
+	var lastSavedCount int
 	completedSinceSave := 0
+
+	saveStateSerialized := func(snapshot *utils.AlbumState) error {
+		stateSaveMu.Lock()
+		defer stateSaveMu.Unlock()
+		if len(snapshot.Completed) < lastSavedCount {
+			return nil
+		}
+		if err := utils.SaveAlbumState(snapshot); err != nil {
+			return err
+		}
+		lastSavedCount = len(snapshot.Completed)
+		return nil
+	}
 
 	// setErr captures the first error and cancels remaining downloads.
 	setErr := func(err error) {
@@ -319,12 +336,8 @@ func (d *Downloader) downloadImagesCore(
 			var dataSize int64
 
 			headers := d.effectiveHeaders()
-			result, err := d.downloadMediaFile(ctx, fetcher, downloadURL, tempPath, headers, 0, nil)
+			_, err := d.downloadMediaFileWithOptions(ctx, fetcher, downloadURL, nil, "", tempPath, headers, 0, false, nil)
 			if err != nil {
-				setErr(err)
-				return
-			}
-			if err := removeFetchResumeState(result.ResumeStatePath); err != nil {
 				setErr(err)
 				return
 			}
@@ -332,13 +345,12 @@ func (d *Downloader) downloadImagesCore(
 				dataSize = fi.Size()
 			}
 
-			// Update state under lock, but defer IO outside lock.
+			// Update state under lock, then run state persistence & callbacks outside lock.
 			var stateCopy *utils.AlbumState
+			var reportPercent float64
+			var reportBytes int64
+			recorded := false
 			mu.Lock()
-			if firstErr != nil {
-				mu.Unlock()
-				return
-			}
 			if _, ok := completed[idx]; !ok {
 				completed[idx] = struct{}{}
 				state.Completed = append(state.Completed, idx)
@@ -346,32 +358,38 @@ func (d *Downloader) downloadImagesCore(
 				completedCount++
 				downloadedBytes += dataSize
 				completedSinceSave++
+				recorded = true
+				reportPercent = float64(completedCount) / float64(total) * 100
+				reportBytes = downloadedBytes
 
-				// Snapshot state for async save when batch threshold reached.
-				// This reduces IO by batching state saves.
 				if completedSinceSave >= albumStateSaveBatch {
+					completedClone := append([]int(nil), state.Completed...)
+					sort.Ints(completedClone)
 					stateCopy = &utils.AlbumState{
 						Total:     state.Total,
-						Completed: append([]int(nil), state.Completed...),
+						Completed: completedClone,
 						DestPath:  state.DestPath,
 						TempDir:   state.TempDir,
 						Indices:   append([]int(nil), state.Indices...),
 					}
 					completedSinceSave = 0
 				}
-
-				if progressFn != nil {
-					progressFn(float64(completedCount) / float64(total) * 100)
-				}
-				if bytesFn != nil {
-					bytesFn(downloadedBytes, 0) // total=0 means unknown
-				}
 			}
 			mu.Unlock()
 
-			// Persist state outside lock to avoid blocking concurrent downloads.
+			if recorded {
+				progressMu.Lock()
+				if progressFn != nil {
+					progressFn(reportPercent)
+				}
+				if bytesFn != nil {
+					bytesFn(reportBytes, 0) // total=0 means unknown
+				}
+				progressMu.Unlock()
+			}
+
 			if stateCopy != nil {
-				if err := utils.SaveAlbumState(stateCopy); err != nil {
+				if err := saveStateSerialized(stateCopy); err != nil {
 					setErr(err)
 					return
 				}
@@ -381,29 +399,25 @@ func (d *Downloader) downloadImagesCore(
 
 	wg.Wait()
 
+	sort.Ints(state.Completed)
 	// Handle errors - save state for resume on next attempt.
 	if firstErr != nil {
-		_ = utils.SaveAlbumState(state)
+		_ = saveStateSerialized(state)
 		return firstErr
 	}
 	if ctx.Err() != nil {
-		_ = utils.SaveAlbumState(state)
+		_ = saveStateSerialized(state)
 		return ctx.Err()
 	}
 
 	// Force final state save.
-	if err := utils.SaveAlbumState(state); err != nil {
+	if err := saveStateSerialized(state); err != nil {
 		return err
 	}
 
-	// Package all downloaded images into a ZIP archive.
-	if err := writeAlbumZip(destPath, tempDir, item.Images, selected); err != nil {
+	// Package all downloaded images into a ZIP archive (context-aware, Store method).
+	if err := writeAlbumZipContext(ctx, destPath, tempDir, item.Images, selected); err != nil {
 		return err
-	}
-
-	// Clean up temp directory after successful ZIP creation.
-	if err := os.RemoveAll(tempDir); err != nil {
-		logger.Warn("[Douyin] failed to remove temp dir %s: %v", tempDir, err)
 	}
 
 	if progressFn != nil {
@@ -647,13 +661,18 @@ func (d *Downloader) effectiveHeaders() map[string]string {
 // downloadVideoURLWithFetcher downloads one already-selected stream. Stream and
 // quality fallback stay in the adapter; this method only transfers one byte
 // entity through the composition-root Fetcher.
+const (
+	douyinMultipartPartSize  = 4 * 1024 * 1024
+	douyinMultipartThreshold = 8 * 1024 * 1024
+)
+
 func (d *Downloader) downloadVideoURLWithFetcher(ctx context.Context, fetcher fetch.Fetcher, rawURL string, temporaryPath string, totalHint int64, progressFn func(float64), bytesFn func(downloaded, total int64)) (fetch.FetchResult, error) {
-	result, err := d.downloadMediaFile(ctx, fetcher, rawURL, temporaryPath, d.effectiveHeaders(), totalHint, func(downloaded, total int64) {
+	result, err := d.downloadMediaFileWithOptions(ctx, fetcher, rawURL, nil, "", temporaryPath, d.effectiveHeaders(), totalHint, true, func(p fetch.Progress) {
 		if bytesFn != nil {
-			bytesFn(downloaded, total)
+			bytesFn(p.Downloaded, p.Total)
 		}
-		if progressFn != nil && total > 0 {
-			progressFn(float64(downloaded) / float64(total) * 100)
+		if progressFn != nil && p.Total > 0 {
+			progressFn(float64(p.Downloaded) / float64(p.Total) * 100)
 		}
 	})
 	if err != nil {
@@ -665,20 +684,41 @@ func (d *Downloader) downloadVideoURLWithFetcher(ctx context.Context, fetcher fe
 	return result, nil
 }
 
+func (d *Downloader) downloadVideoURLWithKey(ctx context.Context, fetcher fetch.Fetcher, resourceKey string, rawURL string, temporaryPath string, onProgress fetch.ProgressReporter) (fetch.FetchResult, error) {
+	return d.downloadMediaFileWithOptions(ctx, fetcher, rawURL, nil, resourceKey, temporaryPath, d.effectiveHeaders(), 0, true, onProgress)
+}
+
 func (d *Downloader) downloadMediaFile(ctx context.Context, fetcher fetch.Fetcher, rawURL string, temporaryPath string, headers map[string]string, totalHint int64, progress func(downloaded, total int64)) (fetch.FetchResult, error) {
-	if fetcher == nil {
-		return fetch.FetchResult{}, errors.New("fetcher is required")
-	}
 	var reporter fetch.ProgressReporter
 	if progress != nil {
 		reporter = func(p fetch.Progress) {
 			progress(p.Downloaded, p.Total)
 		}
 	}
-	result, err := fetcher.Download(ctx, fetch.Request{
-		URL:     rawURL,
-		Headers: headers,
+	return d.downloadMediaFileWithOptions(ctx, fetcher, rawURL, nil, "", temporaryPath, headers, totalHint, false, reporter)
+}
+
+func (d *Downloader) downloadMediaFileWithOptions(
+	ctx context.Context,
+	fetcher fetch.Fetcher,
+	rawURL string,
+	equivalentMirrors []string,
+	resourceKey string,
+	temporaryPath string,
+	headers map[string]string,
+	totalHint int64,
+	enableMultipart bool,
+	reporter fetch.ProgressReporter,
+) (fetch.FetchResult, error) {
+	if fetcher == nil {
+		return fetch.FetchResult{}, errors.New("fetcher is required")
+	}
+	req := fetch.Request{
+		URL:                  rawURL,
+		EquivalentMirrorURLs: equivalentMirrors,
+		Headers:              headers,
 		Identity: fetch.ResourceIdentity{
+			Key:          strings.TrimSpace(resourceKey),
 			ExpectedSize: totalHint,
 		},
 		ResumePolicy: fetch.ResumePolicy{
@@ -690,7 +730,15 @@ func (d *Downloader) downloadMediaFile(ctx context.Context, fetcher fetch.Fetche
 			InitialBackoff: 200 * time.Millisecond,
 			MaxBackoff:     2 * time.Second,
 		},
-	}, fetch.Destination{
+	}
+	if enableMultipart {
+		req.MultipartPolicy = fetch.MultipartPolicy{
+			Enabled:   true,
+			PartSize:  douyinMultipartPartSize,
+			Threshold: douyinMultipartThreshold,
+		}
+	}
+	result, err := fetcher.Download(ctx, req, fetch.Destination{
 		TemporaryPath:   temporaryPath,
 		ResumeStatePath: temporaryPath + ".resume.json",
 	}, reporter)
@@ -704,14 +752,19 @@ func (d *Downloader) downloadMediaFile(ctx context.Context, fetcher fetch.Fetche
 		}
 		return fetch.FetchResult{}, err
 	}
-	if progress != nil {
+	if reporter != nil {
 		total := result.Total
 		if total <= 0 {
 			total = result.Downloaded
 		}
-		progress(result.Downloaded, total)
+		reporter(fetch.Progress{Downloaded: result.Downloaded, Total: total, Kind: fetch.ProgressUpdate})
 	}
 	return result, nil
+}
+
+func isNonEmptyRegularFile(filePath string) bool {
+	fi, err := os.Stat(filePath)
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > 0
 }
 
 func removeFetchResumeState(path string) error {
@@ -726,7 +779,11 @@ func removeFetchResumeState(path string) error {
 
 // writeAlbumZip creates a ZIP archive containing all downloaded album images.
 // Uses a temp file and atomic rename for crash safety.
-func writeAlbumZip(destPath, tempDir string, images []Image, indices []int) (err error) {
+func writeAlbumZip(destPath, tempDir string, images []Image, indices []int) error {
+	return writeAlbumZipContext(context.Background(), destPath, tempDir, images, indices)
+}
+
+func writeAlbumZipContext(ctx context.Context, destPath, tempDir string, images []Image, indices []int) (err error) {
 	if len(indices) == 0 {
 		indices = make([]int, len(images))
 		for i := range images {
@@ -747,9 +804,10 @@ func writeAlbumZip(destPath, tempDir string, images []Image, indices []int) (err
 		})
 	}
 
-	return utils.WriteZipAtomic(destPath, files, utils.WriteZipOptions{
+	return utils.WriteZipAtomicContext(ctx, destPath, files, utils.WriteZipOptions{
 		BufferSize: zipBufferSize,
 		Overwrite:  true,
+		Store:      true,
 	})
 }
 
@@ -779,7 +837,8 @@ func (d *Downloader) downloadCommentImagesWithFetcher(
 	tempDir := utils.AlbumTempDir(destPath)
 	state, err := utils.LoadAlbumState(tempDir)
 	if err != nil {
-		return err
+		logger.Warn("[Douyin] corrupted comment album state in %s, resetting: %v", tempDir, err)
+		state = nil
 	}
 	if state == nil || state.Total != total || state.DestPath != destPath {
 		if err := os.RemoveAll(tempDir); err != nil {
@@ -800,7 +859,7 @@ func (d *Downloader) downloadCommentImagesWithFetcher(
 		if idx < 0 || idx >= total {
 			continue
 		}
-		if utils.FileExists(utils.AlbumImageTempPath(tempDir, idx)) {
+		if isNonEmptyRegularFile(utils.AlbumImageTempPath(tempDir, idx)) {
 			completed[idx] = struct{}{}
 		}
 	}
@@ -826,6 +885,15 @@ func (d *Downloader) downloadCommentImagesWithFetcher(
 	if progressFn != nil && total > 0 {
 		progressFn(float64(completedCount) / float64(total) * 100)
 	}
+	if completedCount == total && utils.FileExists(destPath) {
+		if progressFn != nil {
+			progressFn(100)
+		}
+		if bytesFn != nil {
+			bytesFn(downloadedBytes, downloadedBytes)
+		}
+		return nil
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -834,7 +902,23 @@ func (d *Downloader) downloadCommentImagesWithFetcher(
 	sem := make(chan struct{}, albumConcurrency)
 	var firstErr error
 	var mu sync.Mutex
+	var progressMu sync.Mutex
+	var stateSaveMu sync.Mutex
+	var lastSavedCount int
 	completedSinceSave := 0
+
+	saveStateSerialized := func(snapshot *utils.AlbumState) error {
+		stateSaveMu.Lock()
+		defer stateSaveMu.Unlock()
+		if len(snapshot.Completed) < lastSavedCount {
+			return nil
+		}
+		if err := utils.SaveAlbumState(snapshot); err != nil {
+			return err
+		}
+		lastSavedCount = len(snapshot.Completed)
+		return nil
+	}
 
 	setErr := func(err error) {
 		if err == nil {
@@ -875,26 +959,12 @@ func (d *Downloader) downloadCommentImagesWithFetcher(
 				return
 			}
 			tempPath := utils.AlbumImageTempPath(tempDir, idx)
-			var lastErr error
-			var result fetch.FetchResult
-			for _, candidate := range candidates {
-				if ctx.Err() != nil {
-					return
-				}
-				res, dlErr := d.downloadMediaFile(ctx, fetcher, candidate, tempPath, headers, 0, nil)
-				if dlErr == nil {
-					result = res
-					lastErr = nil
-					break
-				}
-				lastErr = dlErr
+			resourceKey := ""
+			if uri := strings.TrimSpace(img.URI); uri != "" {
+				resourceKey = "douyin:comment_img:" + uri
 			}
-			if lastErr != nil {
-				setErr(lastErr)
-				return
-			}
-			if err := removeFetchResumeState(result.ResumeStatePath); err != nil {
-				setErr(err)
+			if _, dlErr := d.downloadMediaFileWithOptions(ctx, fetcher, candidates[0], candidates[1:], resourceKey, tempPath, headers, 0, false, nil); dlErr != nil {
+				setErr(dlErr)
 				return
 			}
 			var dataSize int64
@@ -903,37 +973,46 @@ func (d *Downloader) downloadCommentImagesWithFetcher(
 			}
 
 			var stateCopy *utils.AlbumState
+			var reportPercent float64
+			var reportBytes int64
+			recorded := false
 			mu.Lock()
-			if firstErr != nil {
-				mu.Unlock()
-				return
-			}
 			if _, ok := completed[idx]; !ok {
 				completed[idx] = struct{}{}
 				state.Completed = append(state.Completed, idx)
 				completedCount++
 				downloadedBytes += dataSize
 				completedSinceSave++
+				recorded = true
+				reportPercent = float64(completedCount) / float64(total) * 100
+				reportBytes = downloadedBytes
 				if completedSinceSave >= albumStateSaveBatch {
+					completedClone := append([]int(nil), state.Completed...)
+					sort.Ints(completedClone)
 					stateCopy = &utils.AlbumState{
 						Total:     state.Total,
-						Completed: append([]int(nil), state.Completed...),
+						Completed: completedClone,
 						DestPath:  state.DestPath,
 						TempDir:   state.TempDir,
 					}
 					completedSinceSave = 0
 				}
-				if progressFn != nil {
-					progressFn(float64(completedCount) / float64(total) * 100)
-				}
-				if bytesFn != nil {
-					bytesFn(downloadedBytes, 0)
-				}
 			}
 			mu.Unlock()
 
+			if recorded {
+				progressMu.Lock()
+				if progressFn != nil {
+					progressFn(reportPercent)
+				}
+				if bytesFn != nil {
+					bytesFn(reportBytes, 0)
+				}
+				progressMu.Unlock()
+			}
+
 			if stateCopy != nil {
-				if err := utils.SaveAlbumState(stateCopy); err != nil {
+				if err := saveStateSerialized(stateCopy); err != nil {
 					setErr(err)
 					return
 				}
@@ -943,23 +1022,21 @@ func (d *Downloader) downloadCommentImagesWithFetcher(
 
 	wg.Wait()
 
+	sort.Ints(state.Completed)
 	if firstErr != nil {
-		_ = utils.SaveAlbumState(state)
+		_ = saveStateSerialized(state)
 		return firstErr
 	}
 	if ctx.Err() != nil {
-		_ = utils.SaveAlbumState(state)
+		_ = saveStateSerialized(state)
 		return ctx.Err()
 	}
-	if err := utils.SaveAlbumState(state); err != nil {
+	if err := saveStateSerialized(state); err != nil {
 		return err
 	}
 
-	if err := writeCommentImagesZip(destPath, tempDir, images, dedupeByContent); err != nil {
+	if err := writeCommentImagesZipContext(ctx, destPath, tempDir, images, dedupeByContent); err != nil {
 		return err
-	}
-	if err := os.RemoveAll(tempDir); err != nil {
-		logger.Warn("[Douyin] failed to remove comment temp dir %s: %v", tempDir, err)
 	}
 	if progressFn != nil {
 		progressFn(100)
@@ -984,12 +1061,19 @@ func commentImageCandidateURLs(img CommentImage) []string {
 }
 
 func writeCommentImagesZip(destPath, tempDir string, images []CommentImage, dedupeByContent bool) error {
+	return writeCommentImagesZipContext(context.Background(), destPath, tempDir, images, dedupeByContent)
+}
+
+func writeCommentImagesZipContext(ctx context.Context, destPath, tempDir string, images []CommentImage, dedupeByContent bool) error {
 	const zipBufferSize = 256 * 1024
 	files := make([]utils.ZipFile, 0, len(images))
 	seenHashes := make(map[string]struct{}, len(images))
 	seq := 0
 
 	for idx, img := range images {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		tempPath := utils.AlbumImageTempPath(tempDir, idx)
 		if dedupeByContent {
 			hashHex, err := sha256FileHex(tempPath)
@@ -1011,9 +1095,10 @@ func writeCommentImagesZip(destPath, tempDir string, images []CommentImage, dedu
 	if len(files) == 0 {
 		return ErrNoImages
 	}
-	return utils.WriteZipAtomic(destPath, files, utils.WriteZipOptions{
+	return utils.WriteZipAtomicContext(ctx, destPath, files, utils.WriteZipOptions{
 		BufferSize: zipBufferSize,
 		Overwrite:  true,
+		Store:      true,
 	})
 }
 

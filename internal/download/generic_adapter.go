@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,12 +23,33 @@ type genericAdapter struct{}
 // while giving composition roots a platform-neutral builder.
 type GenericPlatformData = downloadtask.GenericPlatformData
 
+const (
+	genericMultipartPartSize  = 4 * 1024 * 1024
+	genericMultipartThreshold = 8 * 1024 * 1024
+)
+
+func validateGenericURL(rawURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return errors.New("generic task url is required")
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("invalid generic task url")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported generic task url scheme %q", parsed.Scheme)
+	}
+	return nil
+}
+
 // MarshalGenericPlatformData validates and serializes a generic download
 // request without exposing task internals to the composition root.
 func MarshalGenericPlatformData(rawURL string, headers map[string]string) (json.RawMessage, error) {
 	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return nil, errors.New("generic task url is required")
+	if err := validateGenericURL(rawURL); err != nil {
+		return nil, err
 	}
 	cleanHeaders := make(map[string]string, len(headers))
 	for key, value := range headers {
@@ -58,8 +80,8 @@ func (genericAdapter) ValidateTask(task downloadtask.TaskSnapshot) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(data.URL) == "" {
-		return fmt.Errorf("generic task url is required")
+	if err := validateGenericURL(data.URL); err != nil {
+		return err
 	}
 	if strings.TrimSpace(task.OutputPolicy.PlannedFinalPath) == "" {
 		return fmt.Errorf("generic task output path is required")
@@ -97,12 +119,14 @@ func (genericAdapter) RunTask(ctx context.Context, task downloadtask.TaskSnapsho
 	result, err := execution.Fetcher().Download(fetchContext, fetch.FetchRequest{
 		URL:     data.URL,
 		Headers: requestHeaders,
-		Identity: fetch.ResourceIdentity{
-			ExpectedSize: task.Progress.BytesTotal,
-		},
 		ResumePolicy: fetch.ResumePolicy{
 			Enabled:                 true,
 			RestartWhenRangeIgnored: true,
+		},
+		MultipartPolicy: fetch.MultipartPolicy{
+			Enabled:   true,
+			PartSize:  genericMultipartPartSize,
+			Threshold: genericMultipartThreshold,
 		},
 		RetryPolicy: fetch.RetryPolicy{
 			MaxAttempts:    3,
@@ -118,15 +142,22 @@ func (genericAdapter) RunTask(ctx context.Context, task downloadtask.TaskSnapsho
 		if progressErr != nil {
 			return
 		}
-		percent := float64(0)
-		if progress.Total > 0 {
-			percent = float64(progress.Downloaded) / float64(progress.Total) * 100
+		var stagePercent *float64
+		var overallPercent *float64
+		if progress.Kind == fetch.ProgressReset {
+			zero := 0.0
+			stagePercent = &zero
+			overallPercent = &zero
+		} else if progress.Total > 0 {
+			percent := float64(progress.Downloaded) / float64(progress.Total) * 100
+			stagePercent = &percent
+			overallPercent = &percent
 		}
 		progressErr = execution.UpdateTaskProgress(downloadtask.TaskProgressUpdate{
 			StageID:        "download",
 			StageLabel:     "下载中",
-			StagePercent:   downloadtask.ProgressPercent(percent),
-			OverallPercent: &percent,
+			StagePercent:   stagePercent,
+			OverallPercent: overallPercent,
 			BytesLoaded:    progress.Downloaded,
 			BytesTotal:     progress.Total,
 		})
@@ -170,14 +201,23 @@ func bestEffortRemoveGenericResumeState(execution downloadtask.TaskExecutionCont
 	}
 }
 
-func (genericAdapter) CleanupTask(_ context.Context, task downloadtask.TaskSnapshot, _ downloadtask.StopReason) error {
-	targetPath := task.OutputPolicy.PlannedFinalPath
+func (genericAdapter) CleanupTask(_ context.Context, task downloadtask.TaskSnapshot, reason downloadtask.StopReason) error {
+	if reason != downloadtask.StopReasonCancel && reason != downloadtask.StopReasonTaskRemoval {
+		return nil
+	}
+	targetPath := strings.TrimSpace(task.OutputPolicy.PlannedFinalPath)
+	if targetPath == "" {
+		return nil
+	}
 	temporaryPath := filepath.Join(filepath.Dir(targetPath), "."+safePathToken(task.ID)+".part")
 	var cleanupErr error
-	for _, path := range []string{temporaryPath, temporaryPath + ".resume.json"} {
+	for _, path := range []string{temporaryPath, temporaryPath + ".resume.json", temporaryPath + ".assemble.tmp"} {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
+	}
+	if err := os.RemoveAll(temporaryPath + ".multipart"); err != nil && !os.IsNotExist(err) {
+		cleanupErr = errors.Join(cleanupErr, err)
 	}
 	return cleanupErr
 }

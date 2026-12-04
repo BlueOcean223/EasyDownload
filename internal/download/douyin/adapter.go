@@ -103,8 +103,10 @@ func (Adapter) ValidateTask(task downloadtask.TaskSnapshot) error {
 		if len(data.Item.Images) == 0 {
 			return ErrNoImages
 		}
-		if data.Partial && len(data.SelectedIndices) == 0 {
-			return errors.New("douyin partial album selection is empty")
+		if data.Partial {
+			if len(normalizeDouyinIndices(data.SelectedIndices, len(data.Item.Images))) == 0 {
+				return errors.New("douyin partial album selection is empty")
+			}
 		}
 	} else if selectStream(data.Item, data.QualityKey) == nil {
 		return douyinPlatformError("douyin.stream_fallback_exhausted", "抖音视频没有可用清晰度", false, "refresh_source", ErrStreamNotFound)
@@ -188,13 +190,18 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 			SHA256:    digest,
 			Primary:   true,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		bestEffortRemoveDouyinTempDir(execution, utils.AlbumTempDir(temporaryPath))
+		return nil
 	}
 
 	if isAlbumItem(data.Item) {
+		selectedIndices := normalizeDouyinIndices(data.SelectedIndices, len(data.Item.Images))
 		total := len(data.Item.Images)
 		if data.Partial {
-			total = len(normalizeDouyinIndices(data.SelectedIndices, len(data.Item.Images)))
+			total = len(selectedIndices)
 		}
 		percentProgress := func(percent float64) {
 			completed := int(percent/100*float64(total) + 0.5)
@@ -218,7 +225,7 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 			})
 		}
 		if data.Partial {
-			err = downloader.downloadAlbumPartialWithFetcher(taskContext, execution.Fetcher(), data.Item, data.SelectedIndices, temporaryPath, percentProgress, byteProgress)
+			err = downloader.downloadAlbumPartialWithFetcher(taskContext, execution.Fetcher(), data.Item, selectedIndices, temporaryPath, percentProgress, byteProgress)
 		} else {
 			err = downloader.downloadAlbumWithFetcher(taskContext, execution.Fetcher(), data.Item, temporaryPath, percentProgress, byteProgress)
 		}
@@ -238,7 +245,11 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 			SHA256:    digest,
 			Primary:   true,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		bestEffortRemoveDouyinTempDir(execution, utils.AlbumTempDir(temporaryPath))
+		return nil
 	}
 
 	// Quality/stream fallback is platform semantics and is deliberately
@@ -247,24 +258,28 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 	if stream == nil || strings.TrimSpace(stream.URL) == "" {
 		return douyinPlatformError("douyin.stream_fallback_exhausted", "抖音视频没有可用清晰度", false, "refresh_source", ErrStreamNotFound)
 	}
-	result, err := downloader.downloadVideoURLWithFetcher(
+	videoKey := douyinVideoResourceKey(data.Item.ID, stream.QualityKey)
+	result, err := downloader.downloadVideoURLWithKey(
 		taskContext,
 		execution.Fetcher(),
+		videoKey,
 		stream.URL,
 		temporaryPath,
-		stream.Size,
-		nil,
-		func(downloaded, total int64) {
-			percent := 0.0
-			if total > 0 {
-				percent = float64(downloaded) * 100 / float64(total)
+		func(progress fetch.Progress) {
+			var stagePercent *float64
+			if progress.Kind == fetch.ProgressReset {
+				zero := 0.0
+				stagePercent = &zero
+			} else if progress.Total > 0 {
+				percent := float64(progress.Downloaded) * 100 / float64(progress.Total)
+				stagePercent = &percent
 			}
 			reportUpdate(downloadtask.TaskProgressUpdate{
 				StageID:      "video_download",
 				StageLabel:   "下载抖音视频",
-				StagePercent: downloadtask.ProgressPercent(percent),
-				BytesLoaded:  downloaded,
-				BytesTotal:   total,
+				StagePercent: stagePercent,
+				BytesLoaded:  progress.Downloaded,
+				BytesTotal:   progress.Total,
 			})
 		},
 	)
@@ -290,14 +305,53 @@ func (Adapter) CleanupTask(_ context.Context, task downloadtask.TaskSnapshot, re
 	if reason != downloadtask.StopReasonCancel && reason != downloadtask.StopReasonTaskRemoval {
 		return nil
 	}
-	temporaryPath := douyinTaskTemporaryPath(task.ID, task.OutputPolicy.PlannedFinalPath)
+	targetPath := strings.TrimSpace(task.OutputPolicy.PlannedFinalPath)
+	if targetPath == "" {
+		return nil
+	}
+	temporaryPath := douyinTaskTemporaryPath(task.ID, targetPath)
 	var cleanupErr error
-	for _, path := range []string{temporaryPath, temporaryPath + ".resume.json", utils.AlbumTempDir(temporaryPath)} {
+	for _, path := range []string{
+		temporaryPath,
+		temporaryPath + ".resume.json",
+		temporaryPath + ".tmp",
+		temporaryPath + ".assemble.tmp",
+		temporaryPath + ".multipart",
+		utils.AlbumTempDir(temporaryPath),
+	} {
 		if err := os.RemoveAll(path); err != nil {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
 	return cleanupErr
+}
+
+func bestEffortRemoveDouyinTempDir(execution downloadtask.TaskExecutionContext, dirPath string) {
+	if strings.TrimSpace(dirPath) == "" {
+		return
+	}
+	if err := os.RemoveAll(dirPath); err != nil && !os.IsNotExist(err) {
+		_ = execution.RecordPostPublishCleanupFailure(downloadtask.TaskArtifact{
+			Kind: downloadtask.TaskArtifactTemporary,
+			Path: dirPath,
+			Metadata: map[string]string{
+				"platform":     string(downloadtask.PlatformDouyin),
+				"cleanupError": err.Error(),
+			},
+		})
+	}
+}
+
+func douyinVideoResourceKey(itemID, qualityKey string) string {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return ""
+	}
+	qualityKey = strings.ToLower(strings.TrimSpace(qualityKey))
+	if qualityKey == "" {
+		qualityKey = "default"
+	}
+	return fmt.Sprintf("douyin:video:%s:%s", itemID, qualityKey)
 }
 
 func decodeTaskData(task downloadtask.TaskSnapshot) (TaskData, error) {

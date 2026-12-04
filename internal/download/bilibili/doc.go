@@ -9,7 +9,7 @@
 //   - Prioritizing Bilibili CDN mirrors (upos- > bilivideo/acgvideo > standard > mcdn/szbdyd/non-standard port) with validator-aware resume
 //   - Downloading DASH format videos with separate video/audio streams (ordinary, bangumi, playlist, and cheese)
 //   - Downloading Gongfang digital assets via fresh signed URLs (single-file or ZIP archive without requiring FFmpeg)
-//   - Resumable downloads with progress tracking
+//   - Resumable sequential and 4 MiB multipart chunked downloads across refreshed signed playurl links with progress tracking
 //   - Context-aware FFmpeg integration (-map 0:v:0 -map 1:a:0 -c copy and +faststart for .mp4) for merging video and audio streams
 //
 // Bilibili API Overview:

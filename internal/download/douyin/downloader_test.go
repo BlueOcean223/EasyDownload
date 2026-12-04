@@ -952,3 +952,42 @@ func TestEffectiveHeadersCustom(t *testing.T) {
 		t.Fatalf("expected custom referer, got %s", headers["Referer"])
 	}
 }
+
+func TestDownloadAlbumRecoversFromCorruptedStateJSON(t *testing.T) {
+	bodies := map[string]string{
+		"/img1.jpg": "image-one-data",
+		"/img2.jpg": "image-two-data",
+	}
+	ts, _ := newAlbumImageServer(t, bodies)
+	defer ts.Close()
+
+	item := &DouyinItem{
+		Type: "album",
+		Images: []Image{
+			{URL: ts.URL + "/img1.jpg"},
+			{URL: ts.URL + "/img2.jpg"},
+		},
+	}
+
+	dest := filepath.Join(t.TempDir(), "corrupt_recover.zip")
+	tempDir := utils.AlbumTempDir(dest)
+	if err := os.MkdirAll(tempDir, 0o755); err != nil {
+		t.Fatalf("mkdir tempDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "state.json"), []byte("{not valid json"), 0o600); err != nil {
+		t.Fatalf("write corrupt state: %v", err)
+	}
+
+	dl := NewDownloader()
+	dl.httpClient = ts.Client()
+	dl.fetcher = fetch.New(ts.Client())
+
+	if err := dl.DownloadAlbum(item, dest, nil); err != nil {
+		t.Fatalf("expected album download to recover from corrupted state.json, got %v", err)
+	}
+
+	zipFiles := readZipFiles(t, dest)
+	if len(zipFiles) != 2 {
+		t.Fatalf("expected 2 entries in zip, got %d", len(zipFiles))
+	}
+}

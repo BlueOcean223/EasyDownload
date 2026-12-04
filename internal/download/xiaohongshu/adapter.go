@@ -69,6 +69,11 @@ func (Adapter) ValidateTask(task downloadtask.TaskSnapshot) error {
 		if err := data.Item.ValidateSelectedImages(data.SelectedImages); err != nil {
 			return err
 		}
+	} else {
+		stream := selectStream(data.Item, data.Quality)
+		if stream == nil || strings.TrimSpace(stream.URL) == "" {
+			return xhsPlatformError("xiaohongshu.stream_fallback_exhausted", "小红书视频没有可用清晰度", false, "refresh_source", ErrStreamNotFound)
+		}
 	}
 	return nil
 }
@@ -105,15 +110,16 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 	}
 
 	var (
-		size       int64
-		digest     string
-		resumePath string
-		mediaType  string
+		size        int64
+		digest      string
+		resumePath  string
+		albumTmpDir string
+		mediaType   string
 	)
 	if data.Item.IsAlbum() {
 		indices := normalizeSelection(data.SelectedImages, len(data.Item.Images))
 		total := len(indices)
-		progressFn := func(done int) {
+		progressFn := func(done int, bytesLoaded int64) {
 			percent := 0.0
 			if total > 0 {
 				percent = float64(done) * 100 / float64(total)
@@ -122,44 +128,55 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 				StageID:      "album_download",
 				StageLabel:   "下载小红书图集",
 				StagePercent: downloadtask.ProgressPercent(percent),
+				BytesLoaded:  bytesLoaded,
 				ItemsDone:    done,
 				ItemsTotal:   total,
 			})
 		}
-		if err := downloader.downloadAlbumZip(taskContext, execution.Fetcher(), data.Item, indices, temporaryPath, progressFn); err != nil {
-			return xhsExecutionError(err)
-		}
+		dlErr := downloader.downloadAlbumZipWithBytes(taskContext, execution.Fetcher(), data.Item, indices, temporaryPath, progressFn)
 		progressMu.Lock()
 		reportErr := progressErr
 		progressMu.Unlock()
 		if reportErr != nil {
 			return reportErr
 		}
+		if dlErr != nil {
+			return xhsExecutionError(dlErr)
+		}
 		size, digest, err = inspectTemporaryArtifact(temporaryPath)
+		albumTmpDir = utils.AlbumTempDir(temporaryPath)
 		mediaType = "application/zip"
 	} else {
 		stream := selectStream(data.Item, quality)
 		if stream == nil || strings.TrimSpace(stream.URL) == "" {
 			return xhsPlatformError("xiaohongshu.stream_fallback_exhausted", "小红书视频没有可用清晰度", false, "refresh_source", ErrStreamNotFound)
 		}
-		result, fetchErr := downloader.downloadAlbumMedia(
+		videoKey := xhsVideoResourceKey(data.Item.ID, stream.QualityKey)
+		result, fetchErr := downloader.downloadMediaWithOptions(
 			taskContext,
 			execution.Fetcher(),
+			videoKey,
 			stream.URL,
 			stream.BackupURLs,
 			temporaryPath,
 			downloader.maxVideoSize,
-			func(downloaded, total int64) {
-				percent := 0.0
-				if total > 0 {
-					percent = float64(downloaded) * 100 / float64(total)
+			true,
+			true,
+			func(progress fetch.Progress) {
+				var stagePercent *float64
+				if progress.Kind == fetch.ProgressReset {
+					zero := 0.0
+					stagePercent = &zero
+				} else if progress.Total > 0 {
+					percent := float64(progress.Downloaded) * 100 / float64(progress.Total)
+					stagePercent = &percent
 				}
 				reportUpdate(downloadtask.TaskProgressUpdate{
 					StageID:      "video_download",
 					StageLabel:   "下载小红书视频",
-					StagePercent: downloadtask.ProgressPercent(percent),
-					BytesLoaded:  downloaded,
-					BytesTotal:   total,
+					StagePercent: stagePercent,
+					BytesLoaded:  progress.Downloaded,
+					BytesTotal:   progress.Total,
 				})
 			},
 		)
@@ -189,7 +206,38 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 	if resumePath != "" {
 		bestEffortRemoveXHSResumeState(execution, resumePath)
 	}
+	if albumTmpDir != "" {
+		bestEffortRemoveXHSTempDir(execution, albumTmpDir)
+	}
 	return nil
+}
+
+func bestEffortRemoveXHSTempDir(execution downloadtask.TaskExecutionContext, dirPath string) {
+	if strings.TrimSpace(dirPath) == "" {
+		return
+	}
+	if err := os.RemoveAll(dirPath); err != nil && !os.IsNotExist(err) {
+		_ = execution.RecordPostPublishCleanupFailure(downloadtask.TaskArtifact{
+			Kind: downloadtask.TaskArtifactTemporary,
+			Path: dirPath,
+			Metadata: map[string]string{
+				"platform":     string(downloadtask.PlatformXiaohongshu),
+				"cleanupError": err.Error(),
+			},
+		})
+	}
+}
+
+func xhsVideoResourceKey(noteID, qualityKey string) string {
+	noteID = strings.TrimSpace(noteID)
+	if noteID == "" {
+		return ""
+	}
+	qualityKey = strings.ToLower(strings.TrimSpace(qualityKey))
+	if qualityKey == "" {
+		qualityKey = "default"
+	}
+	return fmt.Sprintf("xhs:video:%s:%s", noteID, qualityKey)
 }
 
 func bestEffortRemoveXHSResumeState(execution downloadtask.TaskExecutionContext, path string) {
@@ -221,6 +269,8 @@ func xhsExecutionError(err error) error {
 		switch fetchErr.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
 			return xhsPlatformError("xiaohongshu.resource_expired", "小红书媒体地址已过期", false, "refresh_source", err)
+		case http.StatusTooManyRequests:
+			return xhsPlatformError("xiaohongshu.risk_control", "小红书请求触发风控，请稍后重试", true, "retry_later", err)
 		}
 	}
 	return err
@@ -244,11 +294,18 @@ func (Adapter) CleanupTask(_ context.Context, task downloadtask.TaskSnapshot, re
 	if reason != downloadtask.StopReasonCancel && reason != downloadtask.StopReasonTaskRemoval {
 		return nil
 	}
-	temporaryPath := xhsTaskTemporaryPath(task.ID, plannedTaskPath(task))
+	targetPath := plannedTaskPath(task)
+	if targetPath == "" {
+		return nil
+	}
+	temporaryPath := xhsTaskTemporaryPath(task.ID, targetPath)
 	var cleanupErr error
 	for _, path := range []string{
 		temporaryPath,
 		temporaryPath + ".resume.json",
+		temporaryPath + ".tmp",
+		temporaryPath + ".assemble.tmp",
+		temporaryPath + ".multipart",
 		utils.AlbumTempDir(temporaryPath),
 	} {
 		if err := os.RemoveAll(path); err != nil {

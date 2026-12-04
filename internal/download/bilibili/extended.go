@@ -1155,6 +1155,17 @@ func stripGongfangExtension(name, ext string) string {
 }
 
 func safeGongfangStem(value, fallback string) string {
+	clean := sanitizeGongfangComponent(value)
+	if clean != "" {
+		return clean
+	}
+	if safeFallback := sanitizeGongfangComponent(fallback); safeFallback != "" {
+		return safeFallback
+	}
+	return "file"
+}
+
+func sanitizeGongfangComponent(value string) string {
 	var b strings.Builder
 	prevSpace := false
 	count := 0
@@ -1182,9 +1193,9 @@ func safeGongfangStem(value, fallback string) string {
 			break
 		}
 	}
-	out := strings.TrimRight(strings.TrimSpace(b.String()), " .")
-	if out == "" {
-		return fallback
+	out := strings.Trim(strings.TrimSpace(b.String()), " .")
+	if out == "" || out == "." || out == ".." {
+		return ""
 	}
 	return out
 }

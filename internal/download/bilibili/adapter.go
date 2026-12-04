@@ -177,11 +177,20 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 	var totalSize int64
 	onSizeKnown := func(size int64) {
 		totalSize = size
+		initialLoaded := int64(0)
+		var initialPercent *float64
+		if task.Progress.BytesLoaded > 0 && (size <= 0 || task.Progress.BytesLoaded <= size) {
+			initialLoaded = task.Progress.BytesLoaded
+			if task.Progress.Percent > 0 {
+				initialPercent = downloadtask.ProgressPercent(task.Progress.Percent)
+			}
+		}
 		report(downloadtask.TaskProgressUpdate{
-			StageID:     "media_download",
-			StageLabel:  "下载B站音视频",
-			BytesTotal:  size,
-			BytesLoaded: 0,
+			StageID:      "media_download",
+			StageLabel:   "下载B站音视频",
+			StagePercent: initialPercent,
+			BytesTotal:   size,
+			BytesLoaded:  initialLoaded,
 		})
 	}
 	onProgress := func(percent float64) {
@@ -253,22 +262,34 @@ func (Adapter) CleanupTask(_ context.Context, task downloadtask.TaskSnapshot, re
 	for _, path := range []string{
 		temporaryPath,
 		temporaryPath + ".resume.json",
+		temporaryPath + ".assemble.tmp",
 		basePath + "_video.m4s",
 		basePath + "_audio.m4s",
 		basePath + "_video.m4s.resume.json",
 		basePath + "_audio.m4s.resume.json",
 		basePath + "_video.m4s.edstate.json",
 		basePath + "_audio.m4s.edstate.json",
+		basePath + "_video.m4s.assemble.tmp",
+		basePath + "_audio.m4s.assemble.tmp",
 		bilibiliGongfangZipTempPath(task.ID, task.OutputPolicy.PlannedFinalPath),
 		bilibiliGongfangFileTempPath(task.ID, task.OutputPolicy.PlannedFinalPath),
 		bilibiliGongfangFileTempPath(task.ID, task.OutputPolicy.PlannedFinalPath) + ".resume.json",
+		bilibiliGongfangFileTempPath(task.ID, task.OutputPolicy.PlannedFinalPath) + ".assemble.tmp",
 	} {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
-	if err := os.RemoveAll(bilibiliGongfangDirPath(task.ID, task.OutputPolicy.PlannedFinalPath)); err != nil && !os.IsNotExist(err) {
-		cleanupErr = errors.Join(cleanupErr, err)
+	for _, dirPath := range []string{
+		temporaryPath + ".multipart",
+		basePath + "_video.m4s.multipart",
+		basePath + "_audio.m4s.multipart",
+		bilibiliGongfangFileTempPath(task.ID, task.OutputPolicy.PlannedFinalPath) + ".multipart",
+		bilibiliGongfangDirPath(task.ID, task.OutputPolicy.PlannedFinalPath),
+	} {
+		if err := os.RemoveAll(dirPath); err != nil && !os.IsNotExist(err) {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
 	}
 	return cleanupErr
 }
@@ -309,10 +330,14 @@ func (a Adapter) runGongfangTask(ctx context.Context, downloader *BilibiliDownlo
 		_, err = fetcher.Download(taskContext, fetch.Request{
 			URL:     rawURL,
 			Headers: downloader.bilibiliMediaHeaders(),
+			Identity: fetch.ResourceIdentity{
+				Key: fmt.Sprintf("bilibili:gongfang:%s:%s", data.Video.OrderID, part.FileID),
+			},
 			ResumePolicy: fetch.ResumePolicy{
 				Enabled:                 true,
 				RestartWhenRangeIgnored: true,
 			},
+			MultipartPolicy: downloader.mediaMultipartPolicy(),
 			RetryPolicy: fetch.RetryPolicy{
 				MaxAttempts:    3,
 				InitialBackoff: 200 * time.Millisecond,
@@ -390,10 +415,14 @@ func (a Adapter) runGongfangTask(ctx context.Context, downloader *BilibiliDownlo
 		if _, err := fetcher.Download(taskContext, fetch.Request{
 			URL:     rawURL,
 			Headers: downloader.bilibiliMediaHeaders(),
+			Identity: fetch.ResourceIdentity{
+				Key: fmt.Sprintf("bilibili:gongfang:%s:%s", data.Video.OrderID, part.FileID),
+			},
 			ResumePolicy: fetch.ResumePolicy{
 				Enabled:                 true,
 				RestartWhenRangeIgnored: true,
 			},
+			MultipartPolicy: downloader.mediaMultipartPolicy(),
 			RetryPolicy: fetch.RetryPolicy{
 				MaxAttempts:    3,
 				InitialBackoff: 200 * time.Millisecond,

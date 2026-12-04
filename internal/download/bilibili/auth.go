@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -76,7 +77,7 @@ func (bd *BilibiliDownloader) GetQRCode() (*BilibiliQRCode, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBilibiliAPIResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +126,7 @@ func (bd *BilibiliDownloader) PollQRCodeStatus(qrcodeKey string) (*BilibiliLogin
 		return nil, fmt.Errorf("polling too frequently, please wait")
 	}
 
-	apiURL := fmt.Sprintf("https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=%s", qrcodeKey)
+	apiURL := fmt.Sprintf("https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=%s", url.QueryEscape(qrcodeKey))
 
 	req, err := http.NewRequest("GET", apiURL, nil)
 	if err != nil {
@@ -139,7 +140,7 @@ func (bd *BilibiliDownloader) PollQRCodeStatus(qrcodeKey string) (*BilibiliLogin
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBilibiliAPIResponseBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +205,9 @@ func (bd *BilibiliDownloader) PollQRCodeStatus(qrcodeKey string) (*BilibiliLogin
 
 		// Auto-save SESSDATA if obtained
 		if sessData != "" {
-			bd.SaveSessData(sessData)
+			if err := bd.SaveSessData(sessData); err != nil {
+				return nil, fmt.Errorf("failed to save bilibili credential: %w", err)
+			}
 			logger.Info("Bilibili login successful, SESSDATA saved")
 		}
 	}
@@ -240,7 +243,7 @@ func (bd *BilibiliDownloader) GetUserInfo() (*BilibiliUserInfo, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBilibiliAPIResponseBytes))
 	if err != nil {
 		return nil, err
 	}

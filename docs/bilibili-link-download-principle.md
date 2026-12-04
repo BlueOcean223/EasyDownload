@@ -160,11 +160,11 @@ ffmpeg -i video.m4s -i audio.m4s -map 0:v:0 -map 1:a:0 -c copy -movflags +fastst
 
 实际文件下载复用通用下载能力：
 
-- 已有临时文件时尝试断点续传
-- 视频、音频 `.m4s` 文件都通过 `internal/download/fetch` 下载
-- 主 URL 和 B站声明为同一 DASH 字节实体的备用 CDN 作为 `EquivalentMirrorURLs` 交给 Fetch；Fetch 继续校验 validator/size，不能把不同清晰度当成镜像
-- Fetch 负责 Range 续传、Range 被忽略时完整重下、短重试和字节级进度
-- 暂停保留临时文件；取消/删除在 join 后清理，shutdown 保留以便重启恢复
+- 视频、音频 `.m4s` 文件与工坊素材都通过 `internal/download/fetch` 下载，并按清晰度、编码与稳定媒体路径生成逻辑资源键（`ResourceIdentity.Key`），使暂停/重启后重新拉取的短期签名 CDN 链接在 `ETag`/`Last-Modified` 与总长验证通过时能够无损续传，而不会因签名参数变化清空进度
+- 默认对大于等于 8 MiB 的流启用 4 并发、4 MiB 分片的可恢复 multipart 下载（小于阈值走顺序续传），已完成分片与已刷盘部分分片均可在暂停/网络抖动后精确续传
+- 主 URL 和 B站声明为同一 DASH 字节实体的备用 CDN 作为 `EquivalentMirrorURLs` 交给 Fetch；Fetch 优先匹配上次节点并继续校验 validator/size，不能把不同清晰度当成镜像
+- Fetch 负责 Range 续传、`416` 尾部 1 字节验证、Range 被忽略时完整重下、短重试和字节级进度
+- 暂停保留临时文件、`.resume.json` sidecar 与 `.multipart` 分片目录；取消/删除在 join 后统一清理，shutdown 保留以便重启恢复
 
 ### 5.5 API context、媒体 Cookie、风控恢复与最终发布
 

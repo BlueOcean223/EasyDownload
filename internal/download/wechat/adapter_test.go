@@ -144,3 +144,41 @@ func mustReadWechatFile(t *testing.T, path string) []byte {
 	require.NoError(t, err)
 	return data
 }
+
+func TestWechatExecutionErrorMapsExpiredAndRiskControlStatus(t *testing.T) {
+	expired := wechatExecutionError(&fetch.Error{
+		Kind:       fetch.ErrorStatusCode,
+		StatusCode: 403,
+	})
+	var taskErr *downloadtask.TaskError
+	require.ErrorAs(t, expired, &taskErr)
+	require.Equal(t, "wechat.resource_expired", taskErr.Code)
+	require.False(t, taskErr.Retryable)
+
+	rateLimited := wechatExecutionError(&fetch.Error{
+		Kind:       fetch.ErrorStatusCode,
+		StatusCode: 429,
+	})
+	require.ErrorAs(t, rateLimited, &taskErr)
+	require.Equal(t, "wechat.risk_control", taskErr.Code)
+	require.True(t, taskErr.Retryable)
+}
+
+func TestDecryptPrefixValidatesWithoutFileCopy(t *testing.T) {
+	const key = uint64(123456789)
+	plain := testMP4Payload()
+	encrypted := append([]byte(nil), plain...)
+	DecryptData(encrypted, uint32(len(encrypted)), key)
+
+	encPath := filepath.Join(t.TempDir(), "enc.mp4")
+	require.NoError(t, os.WriteFile(encPath, encrypted, 0o600))
+
+	decryptor := NewVideoDecryptor()
+	out, size, err := decryptor.DecryptPrefix(encPath, "123456789")
+	require.NoError(t, err)
+	require.Equal(t, int64(len(plain)), size)
+	require.Equal(t, plain, out)
+
+	_, _, err = decryptor.DecryptPrefix(encPath, "987654321")
+	require.Error(t, err)
+}

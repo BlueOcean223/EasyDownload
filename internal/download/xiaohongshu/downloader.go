@@ -176,7 +176,21 @@ func selectStreamURL(item *XHSItem, quality string) string {
 
 // downloadAlbumZip downloads album images with resumable support.
 // Uses AlbumState to track progress and temp files for each image.
-func (d *Downloader) downloadAlbumZip(ctx context.Context, fetcher fetch.Fetcher, item *XHSItem, indices []int, destPath string, progressFn func(done int)) (err error) {
+func (d *Downloader) downloadAlbumZip(ctx context.Context, fetcher fetch.Fetcher, item *XHSItem, indices []int, destPath string, progressFn func(done int)) error {
+	var wrapped func(done int, bytesLoaded int64)
+	if progressFn != nil {
+		wrapped = func(done int, _ int64) {
+			progressFn(done)
+		}
+	}
+	if err := d.downloadAlbumZipWithBytes(ctx, fetcher, item, indices, destPath, wrapped); err != nil {
+		return err
+	}
+	_ = os.RemoveAll(utils.AlbumTempDir(destPath))
+	return nil
+}
+
+func (d *Downloader) downloadAlbumZipWithBytes(ctx context.Context, fetcher fetch.Fetcher, item *XHSItem, indices []int, destPath string, progressFn func(done int, bytesLoaded int64)) (err error) {
 	if item == nil {
 		return fmt.Errorf("nil xhs item")
 	}
@@ -208,7 +222,7 @@ func (d *Downloader) downloadAlbumZip(ctx context.Context, fetcher fetch.Fetcher
 	// Load existing state or create new one
 	state, err := utils.LoadAlbumState(tempDir)
 	if err != nil {
-		return err
+		state = nil
 	}
 
 	normalizedSelected := utils.NormalizeIndices(indices)
@@ -258,8 +272,19 @@ func (d *Downloader) downloadAlbumZip(ctx context.Context, fetcher fetch.Fetcher
 	}
 
 	completedCount := len(completed)
+	var downloadedBytes int64
+	for idx := range completed {
+		if fi, statErr := os.Stat(utils.AlbumImageTempPath(tempDir, idx)); statErr == nil {
+			downloadedBytes += fi.Size()
+		}
+		if strings.TrimSpace(item.Images[idx].LivePhotoURL) != "" {
+			if fi, statErr := os.Stat(albumLivePhotoTempPath(tempDir, idx)); statErr == nil {
+				downloadedBytes += fi.Size()
+			}
+		}
+	}
 	if progressFn != nil {
-		progressFn(completedCount)
+		progressFn(completedCount, downloadedBytes)
 	}
 
 	// Already complete?
@@ -285,20 +310,22 @@ func (d *Downloader) downloadAlbumZip(ctx context.Context, fetcher fetch.Fetcher
 		}
 
 		tempPath := utils.AlbumImageTempPath(tempDir, idx)
-		result, err := d.downloadAlbumMedia(ctx, fetcher, raw, img.BackupURLs, tempPath, maxImageSize, nil)
+		imgKey := xhsAlbumAssetKey(item.ID, idx, "img", img.FileID)
+		imgRes, err := d.downloadMediaWithOptions(ctx, fetcher, imgKey, raw, img.BackupURLs, tempPath, maxImageSize, false, false, nil)
 		if err != nil {
 			_ = utils.SaveAlbumState(state)
 			return err
 		}
-		_ = removeResumeState(result.ResumeStatePath)
+		downloadedBytes += imgRes.Downloaded
 
 		if liveURL := strings.TrimSpace(img.LivePhotoURL); liveURL != "" {
-			result, err := d.downloadAlbumMedia(ctx, fetcher, liveURL, nil, albumLivePhotoTempPath(tempDir, idx), maxLivePhotoSize, nil)
+			liveKey := xhsAlbumAssetKey(item.ID, idx, "live", img.FileID)
+			liveRes, err := d.downloadMediaWithOptions(ctx, fetcher, liveKey, liveURL, nil, albumLivePhotoTempPath(tempDir, idx), maxLivePhotoSize, false, true, nil)
 			if err != nil {
 				_ = utils.SaveAlbumState(state)
 				return err
 			}
-			_ = removeResumeState(result.ResumeStatePath)
+			downloadedBytes += liveRes.Downloaded
 		}
 
 		completed[idx] = struct{}{}
@@ -307,7 +334,7 @@ func (d *Downloader) downloadAlbumZip(ctx context.Context, fetcher fetch.Fetcher
 		completedSinceSave++
 
 		if progressFn != nil {
-			progressFn(completedCount)
+			progressFn(completedCount, downloadedBytes)
 		}
 
 		if completedSinceSave >= albumStateSaveBatch {
@@ -324,18 +351,28 @@ func (d *Downloader) downloadAlbumZip(ctx context.Context, fetcher fetch.Fetcher
 		return err
 	}
 
-	// Package into zip
-	if err := writeAlbumZip(destPath, tempDir, item.Images, indices); err != nil {
+	// Package into zip (context-aware, Store method for compressed images/MP4).
+	if err := writeAlbumZipContext(ctx, destPath, tempDir, item.Images, indices); err != nil {
 		_ = utils.SaveAlbumState(state)
 		return err
 	}
 
-	// Cleanup temp directory
-	_ = os.RemoveAll(tempDir)
 	if progressFn != nil {
-		progressFn(total)
+		progressFn(total, downloadedBytes)
 	}
 	return nil
+}
+
+func xhsAlbumAssetKey(noteID string, idx int, kind string, fileID string) string {
+	noteID = strings.TrimSpace(noteID)
+	fileID = strings.TrimSpace(fileID)
+	if noteID == "" && fileID == "" {
+		return ""
+	}
+	if fileID != "" {
+		return fmt.Sprintf("xhs:%s:%s:%s", kind, noteID, fileID)
+	}
+	return fmt.Sprintf("xhs:%s:%s:%d", kind, noteID, idx)
 }
 
 func albumLivePhotoTempPath(tempDir string, index int) string {
@@ -343,13 +380,18 @@ func albumLivePhotoTempPath(tempDir string, index int) string {
 }
 
 func albumAssetsComplete(tempDir string, index int, img XHSImage) bool {
-	if !utils.FileExists(utils.AlbumImageTempPath(tempDir, index)) {
+	if !isNonEmptyRegularFile(utils.AlbumImageTempPath(tempDir, index)) {
 		return false
 	}
 	if strings.TrimSpace(img.LivePhotoURL) == "" {
 		return true
 	}
-	return utils.FileExists(albumLivePhotoTempPath(tempDir, index))
+	return isNonEmptyRegularFile(albumLivePhotoTempPath(tempDir, index))
+}
+
+func isNonEmptyRegularFile(filePath string) bool {
+	fi, err := os.Stat(filePath)
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > 0
 }
 
 func mediaExt(raw string, fallback string) string {
@@ -496,7 +538,34 @@ const maxImageSize = 50 * 1024 * 1024
 // maxLivePhotoSize is the maximum allowed size for Live Photo video sidecars (200MB).
 const maxLivePhotoSize = 200 * 1024 * 1024
 
+const (
+	xhsMultipartPartSize  = 4 * 1024 * 1024
+	xhsMultipartThreshold = 8 * 1024 * 1024
+)
+
 func (d *Downloader) downloadAlbumMedia(ctx context.Context, fetcher fetch.Fetcher, primaryURL string, equivalentURLs []string, temporaryPath string, maxBytes int64, onProgress func(downloaded, total int64)) (fetch.FetchResult, error) {
+	isVideo := maxBytes > 0 && maxBytes == d.maxVideoSize
+	var reporter fetch.ProgressReporter
+	if onProgress != nil {
+		reporter = func(progress fetch.Progress) {
+			onProgress(progress.Downloaded, progress.Total)
+		}
+	}
+	return d.downloadMediaWithOptions(ctx, fetcher, "", primaryURL, equivalentURLs, temporaryPath, maxBytes, isVideo, isVideo, reporter)
+}
+
+func (d *Downloader) downloadMediaWithOptions(
+	ctx context.Context,
+	fetcher fetch.Fetcher,
+	resourceKey string,
+	primaryURL string,
+	equivalentURLs []string,
+	temporaryPath string,
+	maxBytes int64,
+	isVideo bool,
+	enableMultipart bool,
+	reporter fetch.ProgressReporter,
+) (fetch.FetchResult, error) {
 	urls := collectDownloadURLs(primaryURL, equivalentURLs)
 	if len(urls) == 0 {
 		return fetch.FetchResult{}, fmt.Errorf("empty url")
@@ -504,12 +573,15 @@ func (d *Downloader) downloadAlbumMedia(ctx context.Context, fetcher fetch.Fetch
 	if fetcher == nil {
 		return fetch.FetchResult{}, fmt.Errorf("fetcher is required")
 	}
-	result, err := fetcher.Download(ctx, fetch.FetchRequest{
+	req := fetch.FetchRequest{
 		URL:                  urls[0],
 		EquivalentMirrorURLs: urls[1:],
 		Headers:              d.downloadHeaders(),
-		MaxBytes:             maxBytes,
-		NoProgressTimeout:    d.noProgressTimeout,
+		Identity: fetch.ResourceIdentity{
+			Key: strings.TrimSpace(resourceKey),
+		},
+		MaxBytes:          maxBytes,
+		NoProgressTimeout: d.noProgressTimeout,
 		ResumePolicy: fetch.ResumePolicy{
 			Enabled:                 true,
 			RestartWhenRangeIgnored: true,
@@ -519,22 +591,26 @@ func (d *Downloader) downloadAlbumMedia(ctx context.Context, fetcher fetch.Fetch
 			InitialBackoff: 200 * time.Millisecond,
 			MaxBackoff:     2 * time.Second,
 		},
-	}, fetch.Destination{
+	}
+	if enableMultipart {
+		req.MultipartPolicy = fetch.MultipartPolicy{
+			Enabled:   true,
+			PartSize:  xhsMultipartPartSize,
+			Threshold: xhsMultipartThreshold,
+		}
+	}
+	result, err := fetcher.Download(ctx, req, fetch.Destination{
 		TemporaryPath:   temporaryPath,
 		ResumeStatePath: temporaryPath + ".resume.json",
-	}, func(progress fetch.Progress) {
-		if onProgress != nil {
-			onProgress(progress.Downloaded, progress.Total)
-		}
-	})
+	}, reporter)
 	if err != nil {
 		var fetchErr *fetch.Error
 		if errors.As(err, &fetchErr) && fetchErr.Kind == fetch.ErrorTimeout {
-			return fetch.FetchResult{}, fmt.Errorf("%w: %v", ErrNoProgressTimeout, fetchErr)
+			return fetch.FetchResult{}, fmt.Errorf("%w: %w", ErrNoProgressTimeout, fetchErr)
 		}
 		if errors.As(err, &fetchErr) && fetchErr.Kind == fetch.ErrorSizeLimit {
-			if maxBytes == d.maxVideoSize {
-				return fetch.FetchResult{}, fmt.Errorf("%w: %v", ErrVideoTooLarge, fetchErr.Err)
+			if isVideo {
+				return fetch.FetchResult{}, fmt.Errorf("%w: %w", ErrVideoTooLarge, fetchErr)
 			}
 			return fetch.FetchResult{}, fetchErr
 		}
@@ -566,7 +642,11 @@ func removeResumeState(path string) error {
 }
 
 // writeAlbumZip creates a ZIP archive from downloaded temp images.
-func writeAlbumZip(destPath, tempDir string, images []XHSImage, indices []int) (err error) {
+func writeAlbumZip(destPath, tempDir string, images []XHSImage, indices []int) error {
+	return writeAlbumZipContext(context.Background(), destPath, tempDir, images, indices)
+}
+
+func writeAlbumZipContext(ctx context.Context, destPath, tempDir string, images []XHSImage, indices []int) (err error) {
 	if len(indices) == 0 {
 		indices = make([]int, len(images))
 		for i := range images {
@@ -592,8 +672,9 @@ func writeAlbumZip(destPath, tempDir string, images []XHSImage, indices []int) (
 		}
 	}
 
-	return utils.WriteZipAtomic(destPath, files, utils.WriteZipOptions{
+	return utils.WriteZipAtomicContext(ctx, destPath, files, utils.WriteZipOptions{
 		BufferSize: zipBufferSize,
 		Overwrite:  true,
+		Store:      true,
 	})
 }

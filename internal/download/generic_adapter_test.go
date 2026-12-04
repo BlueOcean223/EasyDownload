@@ -137,3 +137,53 @@ func TestGenericAdapterForwardsRequestHeadersAndRemovesResumeStateAfterPublish(t
 	require.FileExists(t, finalPath)
 	require.NoFileExists(t, fetcher.destination.ResumeStatePath)
 }
+
+func TestGenericAdapterCleanupPreservesPauseAndCleansCancelArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	finalPath := filepath.Join(dir, "video.mp4")
+	const taskID = "generic-cleanup-test"
+	tempPath := filepath.Join(dir, "."+safePathToken(taskID)+".part")
+	sidecarPath := tempPath + ".resume.json"
+	multipartDir := tempPath + ".multipart"
+	assemblePath := tempPath + ".assemble.tmp"
+
+	require.NoError(t, os.WriteFile(tempPath, []byte("partial"), 0o600))
+	require.NoError(t, os.WriteFile(sidecarPath, []byte(`{"version":1}`), 0o600))
+	require.NoError(t, os.MkdirAll(multipartDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(multipartDir, "part-000000"), []byte("chunk"), 0o600))
+	require.NoError(t, os.WriteFile(assemblePath, []byte("assemble"), 0o600))
+
+	adapter := NewGenericAdapter()
+	snapshot := downloadtask.TaskSnapshot{
+		ID:           taskID,
+		OutputPolicy: downloadtask.OutputPolicy{PlannedFinalPath: finalPath},
+	}
+
+	// Pause must preserve all partial/resume/multipart files.
+	require.NoError(t, adapter.CleanupTask(context.Background(), snapshot, downloadtask.StopReasonPause))
+	require.FileExists(t, tempPath)
+	require.FileExists(t, sidecarPath)
+	require.DirExists(t, multipartDir)
+
+	// Cancel must clean all temporary, sidecar, assemble, and multipart artifacts.
+	require.NoError(t, adapter.CleanupTask(context.Background(), snapshot, downloadtask.StopReasonCancel))
+	require.NoFileExists(t, tempPath)
+	require.NoFileExists(t, sidecarPath)
+	require.NoFileExists(t, assemblePath)
+	require.NoDirExists(t, multipartDir)
+
+	// Empty PlannedFinalPath must be a safe no-op.
+	require.NoError(t, adapter.CleanupTask(context.Background(), downloadtask.TaskSnapshot{ID: "empty"}, downloadtask.StopReasonCancel))
+}
+
+func TestGenericAdapterValidateTaskRejectsNonHTTPScheme(t *testing.T) {
+	adapter := NewGenericAdapter()
+	_, err := MarshalGenericPlatformData("file:///etc/passwd", nil)
+	require.Error(t, err)
+
+	err = adapter.ValidateTask(downloadtask.TaskSnapshot{
+		PlatformDataVersion: downloadtask.CurrentPlatformDataVersion,
+		PlatformData:        []byte(`{"url":"file:///etc/passwd"}`),
+	})
+	require.Error(t, err)
+}

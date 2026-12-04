@@ -75,6 +75,104 @@ func ParseDecodeKey(decodeKey string) (uint64, error) {
 	return key, nil
 }
 
+// DecryptPrefix reads and validates only the encrypted leading prefix (128 KiB
+// up to 8 MiB) from filePath in memory without modifying or copying the source
+// file. On success it returns the decrypted prefix bytes and total file size so
+// callers can emit the decrypted video in a single streaming pass.
+func (vd *VideoDecryptor) DecryptPrefix(filePath string, decodeKey string) ([]byte, int64, error) {
+	if !vd.IsEncrypted(decodeKey) {
+		return nil, 0, nil
+	}
+	encKey, err := ParseDecodeKey(decodeKey)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to parse decodeKey '%s': %w", decodeKey, err)
+	}
+	file, err := os.Open(filePath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to open file: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to stat file: %w", err)
+	}
+	fileSize := info.Size()
+	if fileSize < 12 {
+		return nil, 0, fmt.Errorf("decryption did not produce a valid video container")
+	}
+	decrypted, err := decryptValidatedPrefix(file, fileSize, encKey)
+	if err != nil {
+		return nil, 0, err
+	}
+	return decrypted, fileSize, nil
+}
+
+func decryptValidatedPrefix(file *os.File, fileSize int64, encKey uint64) ([]byte, error) {
+	candidates := []int64{
+		DefaultEncryptedLength,
+		512 * 1024,
+		2 * 1024 * 1024,
+		maxPrefixEncryptedLength,
+	}
+
+	initialWindow := fileSize
+	if initialWindow > mp4BoxScanLimit {
+		initialWindow = mp4BoxScanLimit
+	}
+	origPrefix := make([]byte, initialWindow)
+	if err := readFullAt(file, origPrefix, 0); err != nil {
+		return nil, fmt.Errorf("failed to read file prefix: %w", err)
+	}
+
+	var scratch []byte
+	seen := make(map[int64]struct{}, len(candidates))
+	for _, cand := range candidates {
+		if cand <= 0 {
+			continue
+		}
+		if cand > fileSize {
+			cand = fileSize
+		}
+		if _, ok := seen[cand]; ok {
+			continue
+		}
+		seen[cand] = struct{}{}
+
+		// Grow origPrefix lazily only if a larger candidate (>4 MiB) is actually needed.
+		if cand > int64(len(origPrefix)) {
+			prevLen := int64(len(origPrefix))
+			extended := make([]byte, cand)
+			copy(extended, origPrefix)
+			if err := readFullAt(file, extended[prevLen:], prevLen); err != nil {
+				return nil, fmt.Errorf("failed to read extended file prefix: %w", err)
+			}
+			origPrefix = extended
+		}
+
+		windowLen := int64(len(origPrefix))
+		if cap(scratch) < int(windowLen) {
+			scratch = make([]byte, windowLen)
+		} else {
+			scratch = scratch[:windowLen]
+		}
+		copy(scratch, origPrefix[:windowLen])
+
+		DecryptData(scratch, uint32(cand), encKey)
+
+		validateLen := windowLen
+		if validateLen > mp4BoxScanLimit && cand <= mp4BoxScanLimit {
+			validateLen = mp4BoxScanLimit
+		}
+		if isLikelyValidContainerWithTotalSize(scratch[:validateLen], fileSize) {
+			out := make([]byte, cand)
+			copy(out, scratch[:cand])
+			return out, nil
+		}
+	}
+
+	return nil, fmt.Errorf("decryption did not produce a valid video container")
+}
+
 // DecryptFile decrypts a video file in-place using the ISAAC64 XOR algorithm with
 // the provided decodeKey. Only the encrypted leading prefix (typically 128 KiB, up
 // to 8 MiB) and container validation window (at most 4 MiB) are read into memory so
@@ -105,75 +203,17 @@ func (vd *VideoDecryptor) DecryptFile(filePath string, decodeKey string) error {
 		return fmt.Errorf("decryption did not produce a valid video container")
 	}
 
-	// Progressive decryption: try the standard 128 KiB prefix first, then larger
-	// prefix sizes in case a WeChat build encrypts a wider header region.
-	candidates := []int64{
-		DefaultEncryptedLength,
-		512 * 1024,
-		2 * 1024 * 1024,
-		maxPrefixEncryptedLength,
+	decryptedPrefix, err := decryptValidatedPrefix(file, fileSize, encKey)
+	if err != nil {
+		return err
 	}
-
-	initialWindow := fileSize
-	if initialWindow > mp4BoxScanLimit {
-		initialWindow = mp4BoxScanLimit
+	if err := writeFullAt(file, decryptedPrefix, 0); err != nil {
+		return fmt.Errorf("failed to write decrypted header: %w", err)
 	}
-	origPrefix := make([]byte, initialWindow)
-	if err := readFullAt(file, origPrefix, 0); err != nil {
-		return fmt.Errorf("failed to read file prefix: %w", err)
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("failed to sync decrypted file: %w", err)
 	}
-
-	var scratch []byte
-	seen := make(map[int64]struct{}, len(candidates))
-	for _, cand := range candidates {
-		if cand <= 0 {
-			continue
-		}
-		if cand > fileSize {
-			cand = fileSize
-		}
-		if _, ok := seen[cand]; ok {
-			continue
-		}
-		seen[cand] = struct{}{}
-
-		// Grow origPrefix lazily only if a larger candidate (>4 MiB) is actually needed.
-		if cand > int64(len(origPrefix)) {
-			prevLen := int64(len(origPrefix))
-			extended := make([]byte, cand)
-			copy(extended, origPrefix)
-			if err := readFullAt(file, extended[prevLen:], prevLen); err != nil {
-				return fmt.Errorf("failed to read extended file prefix: %w", err)
-			}
-			origPrefix = extended
-		}
-
-		windowLen := int64(len(origPrefix))
-		if cap(scratch) < int(windowLen) {
-			scratch = make([]byte, windowLen)
-		} else {
-			scratch = scratch[:windowLen]
-		}
-		copy(scratch, origPrefix[:windowLen])
-
-		DecryptData(scratch, uint32(cand), encKey)
-
-		validateLen := windowLen
-		if validateLen > mp4BoxScanLimit {
-			validateLen = mp4BoxScanLimit
-		}
-		if isLikelyValidContainerWithTotalSize(scratch[:validateLen], fileSize) {
-			if err := writeFullAt(file, scratch[:cand], 0); err != nil {
-				return fmt.Errorf("failed to write decrypted header: %w", err)
-			}
-			if err := file.Sync(); err != nil {
-				return fmt.Errorf("failed to sync decrypted file: %w", err)
-			}
-			return nil
-		}
-	}
-
-	return fmt.Errorf("decryption did not produce a valid video container")
+	return nil
 }
 
 func readFullAt(f *os.File, buf []byte, offset int64) error {

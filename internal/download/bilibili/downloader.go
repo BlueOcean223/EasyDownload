@@ -41,19 +41,22 @@ func NewAPIHTTPClient() *http.Client {
 // 3. Select quality and download DASH streams (video + audio separately)
 // 4. Merge streams using FFmpeg
 type BilibiliDownloader struct {
-	sessData       string                 // SESSDATA cookie for authenticated requests (enables higher quality)
-	sessDataMu     sync.RWMutex           // Mutex for thread-safe sessData access
-	buvidMu        sync.Mutex             // Mutex protecting ephemeral anonymous buvid3/buvid4 state
-	buvidAttempted bool                   // Whether finger/spi has already been attempted in this session
-	buvidCookie    string                 // Cached anonymous buvid3/buvid4 cookie header fragment
-	buvidFetchCh   chan struct{}          // In-flight finger/spi coordination channel
-	ffmpegPath     string                 // Path to FFmpeg executable (cached after first lookup)
-	ffmpegManager  FFmpegManagerInterface // Optional FFmpeg manager for advanced merging
-	configManager  ConfigManagerInterface // Optional read-only configuration view
-	rateLimiter    *QRCodeRateLimiter     // Rate limiter to prevent excessive QR code polling
-	httpDoer       fetch.HTTPDoer         // Injectable HTTP transport for API/auth requests
-	fileFetcher    fetch.Fetcher          // Compatibility seam; task execution passes Fetcher explicitly
-	storeSessData  func(string) error     // Injectable credential write used by auth tests
+	sessData           string                 // SESSDATA cookie for authenticated requests (enables higher quality)
+	sessDataMu         sync.RWMutex           // Mutex for thread-safe sessData access
+	buvidMu            sync.Mutex             // Mutex protecting ephemeral anonymous buvid3/buvid4 state
+	buvidAttempted     bool                   // Whether finger/spi has already been attempted in this session
+	buvidCookie        string                 // Cached anonymous buvid3/buvid4 cookie header fragment
+	buvidFetchCh       chan struct{}          // In-flight finger/spi coordination channel
+	ffmpegMu           sync.RWMutex           // Mutex protecting ffmpegPath and ffmpegManager across concurrent tasks
+	ffmpegPath         string                 // Path to FFmpeg executable (cached after first lookup)
+	ffmpegManager      FFmpegManagerInterface // Optional FFmpeg manager for advanced merging
+	configManager      ConfigManagerInterface // Optional read-only configuration view
+	rateLimiter        *QRCodeRateLimiter     // Rate limiter to prevent excessive QR code polling
+	httpDoer           fetch.HTTPDoer         // Injectable HTTP transport for API/auth requests
+	fileFetcher        fetch.Fetcher          // Compatibility seam; task execution passes Fetcher explicitly
+	storeSessData      func(string) error     // Injectable credential write used by auth tests
+	multipartPartSize  int64                  // Optional override for multipart chunk size (0 uses default)
+	multipartThreshold int64                  // Optional override for multipart size threshold (0 uses default)
 }
 
 // NewBilibiliDownloader creates a new BilibiliDownloader instance.
@@ -210,13 +213,24 @@ func (bd *BilibiliDownloader) Logout() error {
 // SetFFmpegPath manually sets the path to the FFmpeg executable.
 // FFmpeg is required for downloading DASH format videos (video + audio streams).
 func (bd *BilibiliDownloader) SetFFmpegPath(path string) {
+	bd.ffmpegMu.Lock()
 	bd.ffmpegPath = path
+	bd.ffmpegMu.Unlock()
 }
 
 // SetFFmpegManager sets the FFmpeg manager interface for video/audio merging.
 // The manager provides more advanced control over the merge process.
 func (bd *BilibiliDownloader) SetFFmpegManager(fm FFmpegManagerInterface) {
+	bd.ffmpegMu.Lock()
 	bd.ffmpegManager = fm
+	bd.ffmpegMu.Unlock()
+}
+
+func (bd *BilibiliDownloader) getFFmpegManager() FFmpegManagerInterface {
+	bd.ffmpegMu.RLock()
+	fm := bd.ffmpegManager
+	bd.ffmpegMu.RUnlock()
+	return fm
 }
 
 // GetFFmpegPath returns the path to the FFmpeg executable.
@@ -227,15 +241,18 @@ func (bd *BilibiliDownloader) SetFFmpegManager(fm FFmpegManagerInterface) {
 // Returns an empty string if FFmpeg is not found.
 func (bd *BilibiliDownloader) GetFFmpegPath() string {
 	// First check if FFmpegManager is set
-	if bd.ffmpegManager != nil {
-		path := bd.ffmpegManager.GetPath()
+	if fm := bd.getFFmpegManager(); fm != nil {
+		path := fm.GetPath()
 		if path != "" {
 			return path
 		}
 	}
 
-	if bd.ffmpegPath != "" {
-		return bd.ffmpegPath
+	bd.ffmpegMu.RLock()
+	cached := bd.ffmpegPath
+	bd.ffmpegMu.RUnlock()
+	if cached != "" {
+		return cached
 	}
 
 	// Check common locations
@@ -255,8 +272,13 @@ func (bd *BilibiliDownloader) GetFFmpegPath() string {
 
 	for _, p := range paths {
 		if _, err := exec.LookPath(p); err == nil {
-			bd.ffmpegPath = p
-			return p
+			bd.ffmpegMu.Lock()
+			if bd.ffmpegPath == "" {
+				bd.ffmpegPath = p
+			}
+			cached = bd.ffmpegPath
+			bd.ffmpegMu.Unlock()
+			return cached
 		}
 	}
 
@@ -268,7 +290,7 @@ func (bd *BilibiliDownloader) GetFFmpegPath() string {
 // are separate streams that need to be merged.
 func (bd *BilibiliDownloader) IsFFmpegAvailable() bool {
 	// First check FFmpegManager
-	if bd.ffmpegManager != nil && bd.ffmpegManager.IsAvailable() {
+	if fm := bd.getFFmpegManager(); fm != nil && fm.IsAvailable() {
 		return true
 	}
 	return bd.GetFFmpegPath() != ""
@@ -406,7 +428,23 @@ func (bd *BilibiliDownloader) downloadResolvedStream(
 
 	// 处理旧格式（无音频）
 	if stream.AudioURL == "" && len(stream.AudioBackupURLs) == 0 {
-		return bd.downloadFileWithFallback(ctx, fileFetcher, stream.VideoURL, stream.BackupURLs, outputPath, 0, onProgress)
+		singleKey := bilibiliMediaResourceKey("single", stream.Quality, stream.CodecID, stream.VideoURL, stream.BackupURLs)
+		var knownSingleSize int64
+		return bd.downloadFileWithResourceKey(ctx, fileFetcher, singleKey, stream.VideoURL, stream.BackupURLs, outputPath, 0, func(downloaded, total int64) {
+			if total > 0 && knownSingleSize != total {
+				knownSingleSize = total
+				if onSizeKnown != nil {
+					onSizeKnown(total)
+				}
+			}
+			if onProgress != nil && total > 0 {
+				onProgress(float64(downloaded) / float64(total) * 100)
+			}
+		}, func() {
+			if onProgress != nil {
+				onProgress(0)
+			}
+		})
 	}
 
 	// DASH 格式 - 需要分别下载视频和音频，然后合并
@@ -442,21 +480,37 @@ func (bd *BilibiliDownloader) downloadResolvedStream(
 		os.Remove(audioPath + ".edstate.json")
 		os.Remove(videoPath + ".resume.json")
 		os.Remove(audioPath + ".resume.json")
+		os.Remove(videoPath + ".assemble.tmp")
+		os.Remove(audioPath + ".assemble.tmp")
+		os.RemoveAll(videoPath + ".multipart")
+		os.RemoveAll(audioPath + ".multipart")
 		logger.Debug("Cleaned up temp files: %s, %s", videoPath, audioPath)
 	}
 
 	// 下载视频
+	videoKey := bilibiliMediaResourceKey("video", stream.Quality, stream.CodecID, stream.VideoURL, stream.BackupURLs)
 	logger.Debug("Downloading video stream to: %s (backups: %d)", videoPath, len(stream.BackupURLs))
-	if _, err := bd.downloadFileWithFallback(ctx, fileFetcher, stream.VideoURL, stream.BackupURLs, videoPath, videoSize, func(p float64) {
-		tracker.UpdateVideoProgress(p)
+	if _, err := bd.downloadFileWithResourceKey(ctx, fileFetcher, videoKey, stream.VideoURL, stream.BackupURLs, videoPath, videoSize, func(downloaded, total int64) {
+		if total > 0 && videoSize <= 0 {
+			videoSize = total
+			tracker.SetVideoSize(total)
+			if onSizeKnown != nil {
+				onSizeKnown(videoSize + audioSize)
+			}
+		}
+		if total > 0 {
+			tracker.UpdateVideoProgress(float64(downloaded) / float64(total) * 100)
+		}
+	}, func() {
+		tracker.ResetVideoProgress()
 	}); err != nil {
-		// 如果上下文被取消（暂停/取消），保留临时文件以便恢复
+		// 暂停、网络失败或临时错误均保留已落盘分片/临时文件以便重试恢复；
+		// 取消与移除任务时由 Adapter.CleanupTask 统一清理。
 		if ctx.Err() != nil {
 			logger.Info("Video download interrupted, keeping temp files for resume")
 			return "", err
 		}
 		logger.Error("Failed to download video stream: %v", err)
-		cleanupTempFiles()
 		return "", fmt.Errorf("failed to download video: %w", err)
 	}
 
@@ -468,18 +522,28 @@ func (bd *BilibiliDownloader) downloadResolvedStream(
 	default:
 	}
 
-	// 下载音频
+	// 下载音频（独立于视频清晰度/编码，避免视频编码回退导致音频缓存失效）
+	audioKey := bilibiliMediaResourceKey("audio", 0, 0, stream.AudioURL, stream.AudioBackupURLs)
 	logger.Debug("Downloading audio stream to: %s (backups: %d)", audioPath, len(stream.AudioBackupURLs))
-	if _, err := bd.downloadFileWithFallback(ctx, fileFetcher, stream.AudioURL, stream.AudioBackupURLs, audioPath, audioSize, func(p float64) {
-		tracker.UpdateAudioProgress(p)
+	if _, err := bd.downloadFileWithResourceKey(ctx, fileFetcher, audioKey, stream.AudioURL, stream.AudioBackupURLs, audioPath, audioSize, func(downloaded, total int64) {
+		if total > 0 && audioSize <= 0 {
+			audioSize = total
+			tracker.SetAudioSize(total)
+			if onSizeKnown != nil {
+				onSizeKnown(videoSize + audioSize)
+			}
+		}
+		if total > 0 {
+			tracker.UpdateAudioProgress(float64(downloaded) / float64(total) * 100)
+		}
+	}, func() {
+		tracker.ResetAudioProgress()
 	}); err != nil {
-		// 如果上下文被取消（暂停/取消），保留临时文件以便恢复
 		if ctx.Err() != nil {
 			logger.Info("Audio download interrupted, keeping temp files for resume")
 			return "", err
 		}
 		logger.Error("Failed to download audio stream: %v", err)
-		cleanupTempFiles()
 		return "", fmt.Errorf("failed to download audio: %w", err)
 	}
 
@@ -496,14 +560,15 @@ func (bd *BilibiliDownloader) downloadResolvedStream(
 	tracker.SetMergeProgress(0)
 
 	// 如果可用，使用 FFmpegManager，否则回退到直接执行
-	if bd.ffmpegManager != nil && stream.DRMKey == "" {
+	fm := bd.getFFmpegManager()
+	if fm != nil && stream.DRMKey == "" {
 		var err error
-		if ctxMerger, ok := bd.ffmpegManager.(interface {
+		if ctxMerger, ok := fm.(interface {
 			MergeWithContext(context.Context, string, string, string) error
 		}); ok {
 			err = ctxMerger.MergeWithContext(ctx, videoPath, audioPath, outputPath)
 		} else {
-			err = bd.ffmpegManager.Merge(videoPath, audioPath, outputPath)
+			err = fm.Merge(videoPath, audioPath, outputPath)
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -511,16 +576,15 @@ func (bd *BilibiliDownloader) downloadResolvedStream(
 				return "", ctx.Err()
 			}
 			logger.Error("FFmpeg merge failed: %v", err)
-			cleanupTempFiles()
 			return "", fmt.Errorf("failed to merge video and audio: %w", err)
 		}
-	} else if bd.ffmpegManager != nil && stream.DRMKey != "" {
+	} else if fm != nil && stream.DRMKey != "" {
 		var err error
-		if drmMerger, ok := bd.ffmpegManager.(interface {
+		if drmMerger, ok := fm.(interface {
 			MergeWithDecryptionWithContext(context.Context, string, string, string, string) error
 		}); ok {
 			err = drmMerger.MergeWithDecryptionWithContext(ctx, videoPath, audioPath, outputPath, stream.DRMKey)
-		} else if drmMerger, ok := bd.ffmpegManager.(interface {
+		} else if drmMerger, ok := fm.(interface {
 			MergeWithDecryption(videoPath, audioPath, outputPath, decryptionKey string) error
 		}); ok {
 			err = drmMerger.MergeWithDecryption(videoPath, audioPath, outputPath, stream.DRMKey)
@@ -533,18 +597,16 @@ func (bd *BilibiliDownloader) downloadResolvedStream(
 				return "", ctx.Err()
 			}
 			logger.Error("FFmpeg DRM merge failed: %v", err)
-			cleanupTempFiles()
 			return "", fmt.Errorf("failed to merge DRM video and audio: %w", err)
 		}
 	} else {
-		if err := bd.mergeWithFFmpegCommand(ctx, videoPath, audioPath, outputPath, ""); err != nil {
+		if err := bd.mergeWithFFmpegCommand(ctx, videoPath, audioPath, outputPath, stream.DRMKey); err != nil {
 			// 如果在合并期间上下文被取消，保留临时文件
 			if ctx.Err() != nil {
 				logger.Info("Merge interrupted, keeping temp files")
 				return "", ctx.Err()
 			}
 			logger.Error("FFmpeg merge failed: %v", err)
-			cleanupTempFiles()
 			return "", fmt.Errorf("failed to merge video and audio: %w", err)
 		}
 	}

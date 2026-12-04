@@ -105,6 +105,7 @@ type CommentScanner struct {
 
 	mu           sync.Mutex
 	activeCancel context.CancelFunc
+	activeScanID uint64
 	cache        map[string]cachedCommentScan
 }
 
@@ -167,12 +168,16 @@ func (s *CommentScanner) Scan(
 	if s.activeCancel != nil {
 		s.activeCancel()
 	}
+	s.activeScanID++
+	currentScanID := s.activeScanID
 	s.activeCancel = cancel
 	s.mu.Unlock()
 	defer func() {
 		cancel()
 		s.mu.Lock()
-		s.activeCancel = nil
+		if s.activeScanID == currentScanID {
+			s.activeCancel = nil
+		}
 		s.mu.Unlock()
 	}()
 

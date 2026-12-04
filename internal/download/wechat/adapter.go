@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -61,6 +62,22 @@ func (data PlatformData) Validate() error {
 	return nil
 }
 
+const (
+	wechatMultipartPartSize  = 4 * 1024 * 1024
+	wechatMultipartThreshold = 8 * 1024 * 1024
+)
+
+func wechatResourceKey(rawURL, fileFormat string) string {
+	stable := strings.TrimSpace(ExtractStableURLParams(rawURL))
+	if stable == "" {
+		return ""
+	}
+	if fileFormat = strings.TrimSpace(fileFormat); fileFormat != "" {
+		return "wechat:" + stable + ":fmt:" + fileFormat
+	}
+	return "wechat:" + stable
+}
+
 type Adapter struct{}
 
 func NewAdapter() Adapter { return Adapter{} }
@@ -101,14 +118,18 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 		if progressErr != nil {
 			return
 		}
-		stagePercent := 0.0
-		if progress.Total > 0 {
-			stagePercent = float64(progress.Downloaded) * 100 / float64(progress.Total)
+		var stagePercent *float64
+		if progress.Kind == fetch.ProgressReset {
+			zero := 0.0
+			stagePercent = &zero
+		} else if progress.Total > 0 {
+			percent := float64(progress.Downloaded) * 100 / float64(progress.Total)
+			stagePercent = &percent
 		}
 		progressErr = execution.UpdateTaskProgress(downloadtask.TaskProgressUpdate{
 			StageID:      "download",
 			StageLabel:   "下载微信视频",
-			StagePercent: downloadtask.ProgressPercent(stagePercent),
+			StagePercent: stagePercent,
 			BytesLoaded:  progress.Downloaded,
 			BytesTotal:   progress.Total,
 		})
@@ -116,12 +137,21 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 			cancelFetch()
 		}
 	}
+	downloadURL := prepareDownloadURL(data.URL, data.FileFormat)
 	result, err := execution.Fetcher().Download(fetchContext, fetch.FetchRequest{
-		URL:     prepareDownloadURL(data.URL, data.FileFormat),
+		URL:     downloadURL,
 		Headers: wechatDownloadHeaders(data.Headers),
+		Identity: fetch.ResourceIdentity{
+			Key: wechatResourceKey(data.URL, data.FileFormat),
+		},
 		ResumePolicy: fetch.ResumePolicy{
 			Enabled:                 true,
 			RestartWhenRangeIgnored: true,
+		},
+		MultipartPolicy: fetch.MultipartPolicy{
+			Enabled:   true,
+			PartSize:  wechatMultipartPartSize,
+			Threshold: wechatMultipartThreshold,
 		},
 		RetryPolicy: fetch.RetryPolicy{
 			MaxAttempts:    3,
@@ -139,40 +169,64 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 		return reportErr
 	}
 	if err != nil {
-		return err
+		return wechatExecutionError(err)
 	}
 
 	publishPath := result.TemporaryPath
 	publishHash := result.SHA256
+	publishSize := result.Downloaded
 	if data.DecodeKey != "" && !ValidateVideoFormat(result.TemporaryPath) {
-		decryptPath := wechatDecryptTemporaryPath(result.TemporaryPath)
-		if err := copyEncryptedTemporary(result.TemporaryPath, decryptPath); err != nil {
-			return fmt.Errorf("prepare wechat decrypt temporary: %w", err)
+		// Validate & decrypt the leading prefix in memory before touching disk so
+		// an invalid DecodeKey fails in milliseconds instead of copying gigabytes.
+		decryptedPrefix, fileSize, decryptErr := NewVideoDecryptor().DecryptPrefix(result.TemporaryPath, data.DecodeKey)
+		if decryptErr != nil {
+			return wechatPlatformError("wechat.decrypt_failed", "微信视频解密失败", false, "refresh_decode_key", decryptErr)
 		}
-		if err := NewVideoDecryptor().DecryptFile(decryptPath, data.DecodeKey); err != nil {
+		if err := execution.UpdateTaskProgress(downloadtask.TaskProgressUpdate{
+			StageID:      "decrypt",
+			StageLabel:   "解密微信视频",
+			StagePercent: downloadtask.ProgressPercent(98),
+			BytesLoaded:  fileSize,
+			BytesTotal:   fileSize,
+		}); err != nil {
+			return err
+		}
+		decryptPath := wechatDecryptTemporaryPath(result.TemporaryPath)
+		hashHex, writeErr := writeDecryptedTemporaryWithContext(ctx, result.TemporaryPath, decryptPath, decryptedPrefix)
+		if writeErr != nil {
 			_ = os.Remove(decryptPath)
-			return wechatPlatformError("wechat.decrypt_failed", "微信视频解密失败", false, "refresh_decode_key", err)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("prepare wechat decrypt temporary: %w", writeErr)
 		}
 		if !ValidateVideoFormat(decryptPath) {
 			_ = os.Remove(decryptPath)
 			return wechatPlatformError("wechat.invalid_resource", "微信视频解密后格式无效", false, "refresh_source", errors.New("decrypted file is not a valid video format"))
 		}
 		publishPath = decryptPath
-		publishHash, err = sha256File(decryptPath)
-		if err != nil {
-			return fmt.Errorf("hash decrypted video: %w", err)
-		}
+		publishHash = hashHex
+		publishSize = fileSize
 	}
-	info, err := os.Stat(publishPath)
-	if err != nil {
-		return err
+	if publishSize <= 0 {
+		info, err := os.Stat(publishPath)
+		if err != nil {
+			if publishPath != result.TemporaryPath {
+				_ = os.Remove(publishPath)
+			}
+			return err
+		}
+		publishSize = info.Size()
 	}
 	if _, err := execution.PublishFinal(ctx, publishPath, downloadtask.TaskArtifactDraft{
 		MediaType: "video/mp4",
-		Size:      info.Size(),
+		Size:      publishSize,
 		SHA256:    publishHash,
 		Primary:   true,
 	}); err != nil {
+		if publishPath != result.TemporaryPath {
+			_ = os.Remove(publishPath)
+		}
 		return err
 	}
 	if publishPath != result.TemporaryPath {
@@ -186,12 +240,24 @@ func (Adapter) CleanupTask(_ context.Context, task downloadtask.TaskSnapshot, re
 	if reason != downloadtask.StopReasonCancel && reason != downloadtask.StopReasonTaskRemoval {
 		return nil
 	}
-	temporaryPath := wechatTemporaryPath(task.ID, plannedPath(task))
+	targetPath := plannedPath(task)
+	if targetPath == "" {
+		return nil
+	}
+	temporaryPath := wechatTemporaryPath(task.ID, targetPath)
 	var cleanupErr error
-	for _, path := range []string{temporaryPath, temporaryPath + ".resume.json", wechatDecryptTemporaryPath(temporaryPath)} {
+	for _, path := range []string{
+		temporaryPath,
+		temporaryPath + ".resume.json",
+		temporaryPath + ".assemble.tmp",
+		wechatDecryptTemporaryPath(temporaryPath),
+	} {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			cleanupErr = errors.Join(cleanupErr, err)
 		}
+	}
+	if err := os.RemoveAll(temporaryPath + ".multipart"); err != nil && !os.IsNotExist(err) {
+		cleanupErr = errors.Join(cleanupErr, err)
 	}
 	return cleanupErr
 }
@@ -265,18 +331,21 @@ func wechatDecryptTemporaryPath(encryptedPath string) string {
 	return encryptedPath + ".decrypt"
 }
 
-func copyEncryptedTemporary(sourcePath, destinationPath string) error {
+func writeDecryptedTemporaryWithContext(ctx context.Context, sourcePath, destinationPath string, decryptedPrefix []byte) (string, error) {
 	if err := os.Remove(destinationPath); err != nil && !os.IsNotExist(err) {
-		return err
+		return "", err
 	}
 	source, err := os.Open(sourcePath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer source.Close()
+	if _, err := source.Seek(int64(len(decryptedPrefix)), io.SeekStart); err != nil {
+		return "", err
+	}
 	destination, err := os.OpenFile(destinationPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return "", err
 	}
 	removeDestination := true
 	defer func() {
@@ -285,17 +354,68 @@ func copyEncryptedTemporary(sourcePath, destinationPath string) error {
 			_ = os.Remove(destinationPath)
 		}
 	}()
-	if _, err := io.Copy(destination, source); err != nil {
-		return err
+
+	hash := sha256.New()
+	writer := io.MultiWriter(destination, hash)
+	if len(decryptedPrefix) > 0 {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if _, err := writer.Write(decryptedPrefix); err != nil {
+			return "", err
+		}
+	}
+
+	buf := make([]byte, 256*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, readErr := source.Read(buf)
+		if n > 0 {
+			written, writeErr := writer.Write(buf[:n])
+			if writeErr != nil {
+				return "", writeErr
+			}
+			if written != n {
+				return "", io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", readErr
+		}
 	}
 	if err := destination.Sync(); err != nil {
-		return err
+		return "", err
 	}
 	if err := destination.Close(); err != nil {
-		return err
+		return "", err
 	}
 	removeDestination = false
-	return nil
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func wechatExecutionError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var taskErr *downloadtask.TaskError
+	if errors.As(err, &taskErr) {
+		return err
+	}
+	var fetchErr *fetch.Error
+	if errors.As(err, &fetchErr) {
+		switch fetchErr.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+			return wechatPlatformError("wechat.resource_expired", "微信视频链接已过期", false, "refresh_source", err)
+		case http.StatusTooManyRequests:
+			return wechatPlatformError("wechat.risk_control", "微信视频请求频率受限，请稍后重试", true, "retry_later", err)
+		}
+	}
+	return err
 }
 
 func bestEffortRemoveWeChatTemporary(execution downloadtask.TaskExecutionContext, path, role string) {
@@ -327,17 +447,4 @@ func wechatPlatformError(code, message string, retryable bool, userAction string
 		taskErr.Cause = cause.Error()
 	}
 	return taskErr
-}
-
-func sha256File(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
 }

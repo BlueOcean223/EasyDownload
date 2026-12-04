@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -17,8 +18,10 @@ import (
 )
 
 const (
-	bilibiliUserAgent           = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-	maxBilibiliAPIResponseBytes = 16 * 1024 * 1024
+	bilibiliUserAgent                 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+	maxBilibiliAPIResponseBytes       = 16 * 1024 * 1024
+	bilibiliDefaultMultipartPartSize  = 4 * 1024 * 1024
+	bilibiliDefaultMultipartThreshold = 8 * 1024 * 1024
 )
 
 func (bd *BilibiliDownloader) getContentLength(ctx context.Context, fetcher fetch.Fetcher, rawURL string) (int64, error) {
@@ -56,6 +59,24 @@ func (bd *BilibiliDownloader) getContentLengthWithFallback(ctx context.Context, 
 // backups for the same DASH resource. Different qualities/media candidates
 // are selected by the adapter and never placed in EquivalentMirrorURLs.
 func (bd *BilibiliDownloader) downloadFileWithFallback(ctx context.Context, fetcher fetch.Fetcher, primaryURL string, backupURLs []string, temporaryPath string, knownSize int64, onProgress func(float64)) (string, error) {
+	return bd.downloadFileWithResourceKey(ctx, fetcher, "", primaryURL, backupURLs, temporaryPath, knownSize, func(downloaded, total int64) {
+		if onProgress != nil && total > 0 {
+			onProgress(float64(downloaded) / float64(total) * 100)
+		}
+	}, nil)
+}
+
+func (bd *BilibiliDownloader) downloadFileWithResourceKey(
+	ctx context.Context,
+	fetcher fetch.Fetcher,
+	resourceKey string,
+	primaryURL string,
+	backupURLs []string,
+	temporaryPath string,
+	knownSize int64,
+	onProgress func(downloaded, total int64),
+	onReset func(),
+) (string, error) {
 	urls := collectDownloadURLs(primaryURL, backupURLs)
 	if len(urls) == 0 {
 		return "", fmt.Errorf("no download URL available")
@@ -68,12 +89,14 @@ func (bd *BilibiliDownloader) downloadFileWithFallback(ctx context.Context, fetc
 		EquivalentMirrorURLs: urls[1:],
 		Headers:              bd.bilibiliMediaHeaders(),
 		Identity: fetch.ResourceIdentity{
+			Key:          strings.TrimSpace(resourceKey),
 			ExpectedSize: knownSize,
 		},
 		ResumePolicy: fetch.ResumePolicy{
 			Enabled:                 true,
 			RestartWhenRangeIgnored: true,
 		},
+		MultipartPolicy: bd.mediaMultipartPolicy(),
 		RetryPolicy: fetch.RetryPolicy{
 			MaxAttempts:    3,
 			InitialBackoff: 200 * time.Millisecond,
@@ -83,17 +106,55 @@ func (bd *BilibiliDownloader) downloadFileWithFallback(ctx context.Context, fetc
 		TemporaryPath:   temporaryPath,
 		ResumeStatePath: temporaryPath + ".resume.json",
 	}, func(progress fetch.Progress) {
-		if onProgress != nil && progress.Total > 0 {
-			onProgress(float64(progress.Downloaded) / float64(progress.Total) * 100)
+		if progress.Kind == fetch.ProgressReset {
+			if onReset != nil {
+				onReset()
+			}
+			return
+		}
+		if onProgress != nil {
+			onProgress(progress.Downloaded, progress.Total)
 		}
 	})
 	if err != nil {
 		return "", fmt.Errorf("all byte-equivalent Bilibili CDN URLs failed: %w", err)
 	}
 	if onProgress != nil && result.Total > 0 {
-		onProgress(float64(result.Downloaded) / float64(result.Total) * 100)
+		onProgress(result.Downloaded, result.Total)
 	}
 	return result.TemporaryPath, nil
+}
+
+func (bd *BilibiliDownloader) mediaMultipartPolicy() fetch.MultipartPolicy {
+	partSize := bd.multipartPartSize
+	if partSize <= 0 {
+		partSize = bilibiliDefaultMultipartPartSize
+	}
+	threshold := bd.multipartThreshold
+	if threshold <= 0 {
+		threshold = bilibiliDefaultMultipartThreshold
+	}
+	return fetch.MultipartPolicy{
+		Enabled:   true,
+		PartSize:  partSize,
+		Threshold: threshold,
+	}
+}
+
+func bilibiliMediaResourceKey(kind string, quality int, codecID int, primaryURL string, backupURLs []string) string {
+	urls := collectDownloadURLs(primaryURL, backupURLs)
+	for _, raw := range urls {
+		parsed, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		base := path.Base(strings.TrimSpace(parsed.Path))
+		if base == "" || base == "." || base == "/" {
+			continue
+		}
+		return fmt.Sprintf("bilibili:%s:q%d:c%d:%s", kind, quality, codecID, base)
+	}
+	return ""
 }
 
 func collectDownloadURLs(primaryURL string, backupURLs []string) []string {
@@ -257,8 +318,6 @@ func (bd *BilibiliDownloader) ensureEphemeralBuvid(ctx context.Context) string {
 	bd.buvidMu.Lock()
 	if cookie != "" {
 		bd.buvidCookie = cookie
-	}
-	if ctx.Err() == nil {
 		bd.buvidAttempted = true
 	}
 	bd.buvidFetchCh = nil
