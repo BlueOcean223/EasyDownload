@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-04
+
 ### Added
 - **抖音账号扫码授权与评论区无水印原图下载（复用官方 `douyin-open-cli`）**：
   - 新增 `internal/infra/douyincli` 外部 CLI 管理层，支持自动发现本机 `douyin-open-cli`、设置页/弹窗一键调用官方安装脚本安装，以及复用 `douyin-open-cli` 认证体系完成抖音扫码登录、个人资料展示与退出登录（凭据由官方 CLI 托管在系统安全存储中）。
@@ -20,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - 顶部居中 4 项分段导航（**链接下载 / 视频号 / 下载队列 / 设置**），支持 `⌘/Ctrl + 1~4` 快捷键；移除旧版常驻侧边栏与启动强制证书弹窗，macOS 采用 `mac.TitleBarHiddenInset()` 将红黄绿交通灯融入单层 `52px` 一体化顶栏，Windows 启用无边框自定义窗口控制按钮，并同步原生窗口底色与 360ms 纯 GPU 交叉淡入主题切换动效；仅在视频号代理开启时在顶栏显示脉冲运行状态胶囊，新增统一「平台账号中心」胶囊（`AccountHubModal.vue`、`stores/accounts.ts`）。
   - **聚合链接下载首页**（`Home.vue`、`platformDetector.ts`）：将 B 站、抖音（含评论区无水印原图）与小红书合并为极简单一默认首页入口，支持 Wails 原生剪贴板一键粘贴、实时自动识别链接/分享口令/裸 ID、按平台渲染专属结果工作区与切页 `keep-alive` 保态，并提供「支持的平台」快捷查看弹窗。
   - **视频号按需 MITM 引导**（`WechatChannels.vue`）：将视频号移出首页，仅在首次访问视频号且未安装 CA 证书时页内展示两步式证书安装与代理启动引导，并支持一键跳过或不再提示。
-  - 重构下载队列（顶部胶囊筛选 + 平台色标进度卡片）、设置页（左侧 4 分组导航布局）及全部弹窗/网格组件，并同步更新前端单元测试与中英文 README。
+  - 重构下载队列（顶部胶囊筛选 + 平台色标进度卡片）、设置页（左侧 4 分组导航布局）及全部弹窗/网格组件，并同步更新前端单元测试、中英文 README 与全新原生桌面端截图。
 
 ### Fixed
 - **B 站暂停/恢复断点续传与分片下载修复**：
@@ -79,6 +81,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - 统一可靠下载架构：持久化 v2 任务队列、共享 Fetch 断点续传与镜像回退、原子无覆盖最终发布、事务型设置补丁与本地回环安全边界。
 - 自动化 GitHub Actions 构建与发布工作流（macOS Universal 与 Windows x64）。
 
-[Unreleased]: https://github.com/BlueOcean223/EasyDownload/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/BlueOcean223/EasyDownload/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/BlueOcean223/EasyDownload/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/BlueOcean223/EasyDownload/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/BlueOcean223/EasyDownload/releases/tag/v1.0.0

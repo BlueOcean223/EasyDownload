@@ -832,7 +832,7 @@ async function clearLogs() {
               <div class="text-sm font-semibold mb-1">关于 EasyDownload</div>
               <div class="flex items-center justify-between text-xs">
                 <span class="text-text-secondary">应用版本</span>
-                <span class="font-mono tabular-nums">{{ store.appInfo?.version || '1.1.0' }}</span>
+                <span class="font-mono tabular-nums">{{ store.appInfo?.version || '2.0.0' }}</span>
               </div>
               <div class="flex items-center justify-between text-xs">
                 <span class="text-text-secondary">技术架构</span>
