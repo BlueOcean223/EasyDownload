@@ -653,11 +653,11 @@ func (dm *DownloadManager) finalizeStop(task *DownloadTask, execution *taskExecu
 
 	dm.tasksMu.RLock()
 	reservationOwnerStillCurrent := dm.tasks[task.ID] == task
-	dm.tasksMu.RUnlock()
 	if cleanupErr == nil && persistenceErr == nil && !reservationReleased && reservationOwnerStillCurrent &&
 		(destructiveStopReason(reason) || completionWon) {
 		dm.outputAllocator.Release(task.ID)
 	}
+	dm.tasksMu.RUnlock()
 
 	terminalState := StopOperationCompleted
 	phase := TaskLifecycleCompleted
@@ -773,6 +773,9 @@ func (dm *DownloadManager) Shutdown(ctx context.Context) ShutdownResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Freeze queued dispatch before canceling active workers so finishing tasks
+	// cannot dequeue and start pending work mid-shutdown.
+	dm.shuttingDown.Store(true)
 	dm.tasksMu.RLock()
 	tasks := make([]*DownloadTask, 0, len(dm.tasks))
 	for _, task := range dm.tasks {
@@ -780,15 +783,23 @@ func (dm *DownloadManager) Shutdown(ctx context.Context) ShutdownResult {
 	}
 	dm.tasksMu.RUnlock()
 
-	receipts := make([]StopReceipt, 0, len(tasks))
+	var queuedIDs []string
+	var activeIDs []string
 	for _, task := range tasks {
 		task.mu.RLock()
-		active := task.execution != nil || task.Status == StatusDownloading || task.Status == StatusPending
 		id := task.ID
+		status := task.Status
+		hasExec := task.execution != nil
 		task.mu.RUnlock()
-		if !active {
-			continue
+		if status == StatusPending {
+			queuedIDs = append(queuedIDs, id)
+		} else if hasExec || status == StatusDownloading {
+			activeIDs = append(activeIDs, id)
 		}
+	}
+
+	receipts := make([]StopReceipt, 0, len(queuedIDs)+len(activeIDs))
+	for _, id := range append(queuedIDs, activeIDs...) {
 		receipt, err := dm.requestStop(id, downloadtask.StopReasonShutdown)
 		if err == nil && receipt.completion != nil {
 			receipts = append(receipts, receipt)

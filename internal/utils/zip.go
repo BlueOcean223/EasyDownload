@@ -4,6 +4,7 @@ package utils
 import (
 	"archive/zip"
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -20,42 +21,40 @@ type ZipFile struct {
 type WriteZipOptions struct {
 	// BufferSize 指定写入缓冲区大小，大于 0 时启用缓冲写入
 	BufferSize int
-	// Overwrite 若为 true，在重命名临时文件前先删除目标文件
-	// 这在 Windows 上很有用，因为 os.Rename 在目标文件已存在时会失败
+	// Overwrite 若为 true，允许原子替换已存在的目标文件
 	Overwrite bool
+	// Store 若为 true，使用无压缩 zip.Store 打包（适合 JPEG/WEBP/PNG/MP4 等已压缩媒体）
+	Store bool
 }
 
-// WriteZipAtomic 以原子方式创建 ZIP 压缩包
-//
-// 原子性保证：先写入临时文件，成功后再重命名为目标文件，
-// 避免写入过程中出错导致目标文件损坏或不完整。
-//
-// 参数:
-//   - destPath: 目标 ZIP 文件路径
-//   - files: 要压缩的文件列表
-//   - opts: 写入选项
-//
-// 返回:
-//   - error: 创建失败时返回错误，成功返回 nil
-func WriteZipAtomic(destPath string, files []ZipFile, opts WriteZipOptions) (err error) {
-	// 参数校验
+// WriteZipAtomic 以原子方式创建 ZIP 压缩包。
+func WriteZipAtomic(destPath string, files []ZipFile, opts WriteZipOptions) error {
+	return WriteZipAtomicContext(context.Background(), destPath, files, opts)
+}
+
+// WriteZipAtomicContext 以原子方式创建 ZIP 压缩包并响应上下文取消。
+func WriteZipAtomicContext(ctx context.Context, destPath string, files []ZipFile, opts WriteZipOptions) (err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if destPath == "" {
 		return fmt.Errorf("empty dest path")
 	}
-
-	// 确保目标目录存在
-	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	// 创建临时文件，避免直接写入目标文件
-	tmpPath := destPath + ".tmp"
-	outFile, err := os.Create(tmpPath)
+	destDir := filepath.Dir(destPath)
+	if err := os.MkdirAll(destDir, 0755); err != nil {
+		return err
+	}
+
+	outFile, err := os.CreateTemp(destDir, "."+filepath.Base(destPath)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmpPath := outFile.Name()
 
-	// 清理逻辑：确保文件关闭，出错时删除临时文件
 	closed := false
 	defer func() {
 		if !closed {
@@ -66,7 +65,6 @@ func WriteZipAtomic(destPath string, files []ZipFile, opts WriteZipOptions) (err
 		}
 	}()
 
-	// 根据配置决定是否使用缓冲写入
 	var writer io.Writer = outFile
 	var bw *bufio.Writer
 	if opts.BufferSize > 0 {
@@ -74,10 +72,14 @@ func WriteZipAtomic(destPath string, files []ZipFile, opts WriteZipOptions) (err
 		writer = bw
 	}
 
-	// 遍历文件列表，逐个写入 ZIP
+	copyBuf := make([]byte, 256*1024)
 	zw := zip.NewWriter(writer)
 	for _, f := range files {
-		// 校验文件条目
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			_ = zw.Close()
+			err = ctxErr
+			return err
+		}
 		if f.Path == "" {
 			_ = zw.Close()
 			err = fmt.Errorf("empty zip source path")
@@ -89,7 +91,6 @@ func WriteZipAtomic(destPath string, files []ZipFile, opts WriteZipOptions) (err
 			return err
 		}
 
-		// 打开源文件
 		in, openErr := os.Open(f.Path)
 		if openErr != nil {
 			_ = zw.Close()
@@ -97,15 +98,25 @@ func WriteZipAtomic(destPath string, files []ZipFile, opts WriteZipOptions) (err
 			return err
 		}
 
-		// 在 ZIP 中创建条目并写入内容
-		entry, createErr := zw.Create(f.Name)
+		var (
+			entry     io.Writer
+			createErr error
+		)
+		if opts.Store {
+			entry, createErr = zw.CreateHeader(&zip.FileHeader{
+				Name:   f.Name,
+				Method: zip.Store,
+			})
+		} else {
+			entry, createErr = zw.Create(f.Name)
+		}
 		if createErr != nil {
 			_ = in.Close()
 			_ = zw.Close()
 			err = createErr
 			return err
 		}
-		if _, copyErr := io.Copy(entry, in); copyErr != nil {
+		if copyErr := copyWithContext(ctx, entry, in, copyBuf); copyErr != nil {
 			_ = in.Close()
 			_ = zw.Close()
 			err = copyErr
@@ -114,21 +125,16 @@ func WriteZipAtomic(destPath string, files []ZipFile, opts WriteZipOptions) (err
 		_ = in.Close()
 	}
 
-	// 关闭 ZIP writer，完成压缩包结构
 	if closeErr := zw.Close(); closeErr != nil {
 		err = closeErr
 		return err
 	}
-
-	// 刷新缓冲区（如果启用了缓冲写入）
 	if bw != nil {
 		if flushErr := bw.Flush(); flushErr != nil {
 			err = flushErr
 			return err
 		}
 	}
-
-	// 强制刷盘，确保数据持久化
 	if syncErr := outFile.Sync(); syncErr != nil {
 		err = syncErr
 		return err
@@ -139,13 +145,45 @@ func WriteZipAtomic(destPath string, files []ZipFile, opts WriteZipOptions) (err
 	}
 	closed = true
 
-	// 原子重命名：将临时文件移动到目标路径
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+		return err
+	}
+
 	if opts.Overwrite {
-		_ = os.Remove(destPath) // Windows 兼容：先删除已存在的目标文件
+		if replaceErr := atomicReplaceFile(tmpPath, destPath); replaceErr != nil {
+			err = replaceErr
+			return err
+		}
+		return nil
 	}
 	if renameErr := os.Rename(tmpPath, destPath); renameErr != nil {
 		err = renameErr
 		return err
 	}
 	return nil
+}
+
+func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader, buf []byte) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			written, writeErr := dst.Write(buf[:n])
+			if writeErr != nil {
+				return writeErr
+			}
+			if written != n {
+				return io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
 }

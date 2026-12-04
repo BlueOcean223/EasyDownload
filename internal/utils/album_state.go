@@ -65,13 +65,35 @@ func SaveAlbumState(state *AlbumState) error {
 		return err
 	}
 
-	tmpPath := AlbumStatePath(state.TempDir) + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
+	tmpFile, err := os.CreateTemp(state.TempDir, "."+albumStateFileName+".tmp-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, AlbumStatePath(state.TempDir)); err != nil {
-		_ = os.Remove(tmpPath) // cleanup temp file on rename failure
+	tmpPath := tmpFile.Name()
+	removeTmp := true
+	defer func() {
+		if removeTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
 		return err
 	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := atomicReplaceFile(tmpPath, AlbumStatePath(state.TempDir)); err != nil {
+		return err
+	}
+	removeTmp = false
 	return nil
 }

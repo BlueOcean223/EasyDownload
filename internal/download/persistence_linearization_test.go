@@ -481,6 +481,15 @@ func TestQueuedGenerationRemainsStableAcrossAutomaticDispatch(t *testing.T) {
 		t.Fatalf("automatic dispatch changed generation: queued=%#v running=%#v", queuedReference, current)
 	}
 
+	cleanupEntered := make(chan struct{}, 1)
+	cleanupRelease := make(chan struct{})
+	dm.beforeStopCleanup = func() {
+		select {
+		case cleanupEntered <- struct{}{}:
+		default:
+		}
+		<-cleanupRelease
+	}
 	cancel, err := dm.RequestCancelTaskExpected(queuedTask.ID, queuedReference.Instance, queuedReference.Generation)
 	if err != nil {
 		t.Fatalf("queued reference could not cancel auto-dispatched task: %v", err)
@@ -488,13 +497,21 @@ func TestQueuedGenerationRemainsStableAcrossAutomaticDispatch(t *testing.T) {
 	if cancel.TaskGeneration != queuedReference.Generation {
 		t.Fatalf("cancel receipt generation=%d, want reserved %d", cancel.TaskGeneration, queuedReference.Generation)
 	}
+	select {
+	case <-cleanupEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel stop operation did not enter cleanup barrier")
+	}
 	remove, err := dm.RequestRemoveTaskExpected(queuedTask.ID, cancel.TaskInstance, cancel.TaskGeneration)
 	if err != nil {
+		close(cleanupRelease)
 		t.Fatalf("cancel -> remove upgrade failed: %v", err)
 	}
 	if remove.OperationID != cancel.OperationID || remove.EffectiveReason != downloadtask.StopReasonTaskRemoval {
+		close(cleanupRelease)
 		t.Fatalf("unexpected upgraded removal: cancel=%#v remove=%#v", cancel, remove)
 	}
+	close(cleanupRelease)
 	select {
 	case terminal := <-cancel.completion:
 		if terminal.ExecutionState != string(StopOperationCompleted) {

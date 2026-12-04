@@ -14,13 +14,15 @@ import (
 const resumeStateVersion = 1
 
 type resumeState struct {
-	Version        int    `json:"version"`
-	SelectedURL    string `json:"selectedUrl"`
-	ETag           string `json:"etag,omitempty"`
-	LastModified   string `json:"lastModified,omitempty"`
-	Total          int64  `json:"total,omitempty"`
-	TotalKnown     bool   `json:"totalKnown,omitempty"`
-	ExpectedSHA256 string `json:"expectedSha256,omitempty"`
+	Version           int    `json:"version"`
+	ResourceKey       string `json:"resourceKey,omitempty"`
+	SelectedURL       string `json:"selectedUrl"`
+	ETag              string `json:"etag,omitempty"`
+	LastModified      string `json:"lastModified,omitempty"`
+	Total             int64  `json:"total,omitempty"`
+	TotalKnown        bool   `json:"totalKnown,omitempty"`
+	ExpectedSHA256    string `json:"expectedSha256,omitempty"`
+	MultipartPartSize int64  `json:"multipartPartSize,omitempty"`
 }
 
 type sidecarStore interface {
@@ -68,6 +70,7 @@ func (fileSidecarStore) Load(path string) (resumeState, error) {
 	if state.Version != resumeStateVersion {
 		return resumeState{}, fmt.Errorf("unsupported resume sidecar version %d", state.Version)
 	}
+	state.ResourceKey = strings.TrimSpace(state.ResourceKey)
 	state.SelectedURL = strings.TrimSpace(state.SelectedURL)
 	state.ETag = normalizeStrongETag(state.ETag)
 	state.LastModified = strings.TrimSpace(state.LastModified)
@@ -77,6 +80,9 @@ func (fileSidecarStore) Load(path string) (resumeState, error) {
 	}
 	if state.Total < 0 {
 		return resumeState{}, errors.New("resume sidecar total is negative")
+	}
+	if state.MultipartPartSize < 0 {
+		return resumeState{}, errors.New("resume sidecar multipart part size is negative")
 	}
 	return state, nil
 }

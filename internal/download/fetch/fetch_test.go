@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -858,4 +859,459 @@ func TestValidateSHA256RejectsMalformedValue(t *testing.T) {
 		URL: "https://example.invalid", Identity: ResourceIdentity{SHA256: strings.Repeat("x", 64)},
 	}, destination, nil)
 	require.ErrorContains(t, err, "SHA256")
+}
+
+func TestDownloadResumesAcrossRefreshedSignedURLsWithResourceKey(t *testing.T) {
+	payload := []byte("0123456789abcdef")
+	var gotRange atomic.Value
+	var gotIfRange atomic.Value
+	var gotQuery atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRange.Store(r.Header.Get("Range"))
+		gotIfRange.Store(r.Header.Get("If-Range"))
+		gotQuery.Store(r.URL.RawQuery)
+		require.Equal(t, "bytes=6-", r.Header.Get("Range"))
+		require.Equal(t, `"v1"`, r.Header.Get("If-Range"))
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Content-Range", "bytes 6-15/16")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[6:])
+	}))
+	defer server.Close()
+
+	destination := testDestination(t)
+	require.NoError(t, os.WriteFile(destination.TemporaryPath, payload[:6], 0o644))
+	writeState(t, destination, resumeState{
+		ResourceKey: "media:video:1080p",
+		SelectedURL: server.URL + "/stream.m4s?deadline=100&sign=old",
+		ETag:        `"v1"`,
+		Total:       int64(len(payload)),
+		TotalKnown:  true,
+	})
+
+	refreshedURL := server.URL + "/stream.m4s?deadline=200&sign=new"
+	result, err := New(server.Client()).Download(context.Background(), Request{
+		URL: refreshedURL,
+		Identity: ResourceIdentity{
+			Key:          "media:video:1080p",
+			ExpectedSize: int64(len(payload)),
+		},
+		ResumePolicy: ResumePolicy{Enabled: true, RequireRange: true},
+	}, destination, nil)
+	require.NoError(t, err)
+	require.True(t, result.Resumed)
+	require.Equal(t, refreshedURL, result.URL)
+	require.Equal(t, "bytes=6-", gotRange.Load())
+	require.Equal(t, `"v1"`, gotIfRange.Load())
+	require.Equal(t, "deadline=200&sign=new", gotQuery.Load())
+	require.Equal(t, payload, mustReadFile(t, destination.TemporaryPath))
+	require.Equal(t, sha256Hex(payload), result.SHA256)
+	state := readState(t, destination)
+	require.Equal(t, refreshedURL, state.SelectedURL)
+	require.Equal(t, "media:video:1080p", state.ResourceKey)
+}
+
+func TestDownloadRejectsMismatchedResourceKeyAndRestartsSafely(t *testing.T) {
+	payload := []byte("fresh-4k-stream!")
+	var gotRange atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRange.Store(r.Header.Get("Range"))
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	destination := testDestination(t)
+	require.NoError(t, os.WriteFile(destination.TemporaryPath, []byte("stale-"), 0o644))
+	writeState(t, destination, resumeState{
+		ResourceKey: "media:video:1080p",
+		SelectedURL: server.URL + "/stream.m4s?sign=old",
+		ETag:        `"v1"`,
+		Total:       int64(len(payload)),
+		TotalKnown:  true,
+	})
+
+	var events []Progress
+	result, err := New(server.Client()).Download(context.Background(), Request{
+		URL: server.URL + "/stream.m4s?sign=new",
+		Identity: ResourceIdentity{
+			Key:          "media:video:4k",
+			ExpectedSize: int64(len(payload)),
+		},
+		ResumePolicy: ResumePolicy{Enabled: true, RestartWhenRangeIgnored: true},
+	}, destination, func(progress Progress) {
+		events = append(events, progress)
+	})
+	require.NoError(t, err)
+	require.False(t, result.Resumed)
+	require.Equal(t, "", gotRange.Load())
+	require.True(t, containsProgressKind(events, ProgressReset))
+	require.Equal(t, payload, mustReadFile(t, destination.TemporaryPath))
+}
+
+func TestDownloadPrefersMatchingMirrorOriginOnResume(t *testing.T) {
+	payload := []byte("abcdefghij")
+	var otherMirrorHits atomic.Int32
+	otherMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		otherMirrorHits.Add(1)
+		http.Error(w, "should not be tried before original mirror", http.StatusInternalServerError)
+	}))
+	defer otherMirror.Close()
+
+	var preferredHits atomic.Int32
+	preferredMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		preferredHits.Add(1)
+		require.Equal(t, "bytes=4-", r.Header.Get("Range"))
+		require.Equal(t, `"v1"`, r.Header.Get("If-Range"))
+		w.Header().Set("ETag", `"v1"`)
+		w.Header().Set("Content-Range", "bytes 4-9/10")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[4:])
+	}))
+	defer preferredMirror.Close()
+
+	destination := testDestination(t)
+	require.NoError(t, os.WriteFile(destination.TemporaryPath, payload[:4], 0o644))
+	writeState(t, destination, resumeState{
+		ResourceKey: "media:video:1080p",
+		SelectedURL: preferredMirror.URL + "/video.m4s?sign=old",
+		ETag:        `"v1"`,
+		Total:       int64(len(payload)),
+		TotalKnown:  true,
+	})
+
+	result, err := New(preferredMirror.Client()).Download(context.Background(), Request{
+		URL:                  otherMirror.URL + "/video.m4s?sign=new",
+		EquivalentMirrorURLs: []string{preferredMirror.URL + "/video.m4s?sign=new"},
+		Identity:             ResourceIdentity{Key: "media:video:1080p", ExpectedSize: int64(len(payload))},
+		ResumePolicy:         ResumePolicy{Enabled: true, RequireRange: true},
+	}, destination, nil)
+	require.NoError(t, err)
+	require.True(t, result.Resumed)
+	require.Equal(t, int32(0), otherMirrorHits.Load())
+	require.Equal(t, int32(1), preferredHits.Load())
+	require.Equal(t, payload, mustReadFile(t, destination.TemporaryPath))
+}
+
+func Test416WithoutValidatorVerifiesViaTailProbeAndCompletes(t *testing.T) {
+	payload := []byte("0123456789abcdef")
+	var requests []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeHeader := r.Header.Get("Range")
+		mu.Lock()
+		requests = append(requests, rangeHeader)
+		mu.Unlock()
+		switch rangeHeader {
+		case "bytes=16-":
+			// Simulate CDNs that strip ETag/Last-Modified on 416 responses.
+			w.Header().Set("Content-Range", "bytes */16")
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		case "bytes=15-15":
+			require.Equal(t, `"v1"`, r.Header.Get("If-Range"))
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Content-Range", "bytes 15-15/16")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[15:16])
+		default:
+			http.Error(w, "unexpected full redownload: "+rangeHeader, http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	destination := testDestination(t)
+	require.NoError(t, os.WriteFile(destination.TemporaryPath, payload, 0o644))
+	writeState(t, destination, resumeState{
+		SelectedURL: server.URL,
+		ETag:        `"v1"`,
+		Total:       int64(len(payload)),
+		TotalKnown:  true,
+	})
+
+	result, err := New(server.Client()).Download(context.Background(), Request{
+		URL:          server.URL,
+		Identity:     ResourceIdentity{ExpectedSize: int64(len(payload))},
+		ResumePolicy: ResumePolicy{Enabled: true, RequireRange: true},
+	}, destination, nil)
+	require.NoError(t, err)
+	require.True(t, result.Resumed)
+	require.Equal(t, sha256Hex(payload), result.SHA256)
+	require.Equal(t, []string{"bytes=16-", "bytes=15-15"}, requests)
+}
+
+func Test416TailProbeDetectsCorruptedTailByteAndSafelyRestarts(t *testing.T) {
+	payload := []byte("0123456789abcdef")
+	corrupted := append([]byte(nil), payload...)
+	corrupted[len(corrupted)-1] ^= 0xff
+	var fullDownloadHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Range") {
+		case "bytes=16-":
+			w.Header().Set("Content-Range", "bytes */16")
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		case "bytes=15-15":
+			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("Content-Range", "bytes 15-15/16")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[15:16])
+		case "":
+			fullDownloadHits.Add(1)
+			w.Header().Set("ETag", `"v1"`)
+			_, _ = w.Write(payload)
+		default:
+			http.Error(w, "unexpected range", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	destination := testDestination(t)
+	require.NoError(t, os.WriteFile(destination.TemporaryPath, corrupted, 0o644))
+	writeState(t, destination, resumeState{
+		SelectedURL: server.URL,
+		ETag:        `"v1"`,
+		Total:       int64(len(payload)),
+		TotalKnown:  true,
+	})
+
+	var events []Progress
+	result, err := New(server.Client()).Download(context.Background(), Request{
+		URL:          server.URL,
+		Identity:     ResourceIdentity{ExpectedSize: int64(len(payload))},
+		ResumePolicy: ResumePolicy{Enabled: true, RestartWhenRangeIgnored: true},
+	}, destination, func(progress Progress) {
+		events = append(events, progress)
+	})
+	require.NoError(t, err)
+	require.False(t, result.Resumed)
+	require.Equal(t, int32(1), fullDownloadHits.Load())
+	require.True(t, containsProgressKind(events, ProgressReset))
+	require.Equal(t, payload, mustReadFile(t, destination.TemporaryPath))
+}
+
+func TestMultipartPauseAndResumeAcrossRefreshedSignedURLsReusesCompletedAndPartialChunks(t *testing.T) {
+	payload := []byte("0123456789abcdefghijklmnopqrstuv") // 32 bytes = 4 x 8-byte chunks
+	var phase atomic.Int32
+	phase.Store(1)
+
+	part0Done := make(chan struct{})
+	part1HalfSent := make(chan struct{})
+	var part0Once sync.Once
+	var part1Once sync.Once
+
+	var run2Mu sync.Mutex
+	var run2Ranges []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		_, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		require.NoError(t, err)
+		w.Header().Set("ETag", `"multi-v1"`)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+
+		if start == 0 && end == 0 {
+			_, _ = w.Write(payload[:1])
+			return
+		}
+
+		if phase.Load() == 1 {
+			switch start {
+			case 0:
+				_, _ = w.Write(payload[start : end+1])
+				w.(http.Flusher).Flush()
+				part0Once.Do(func() { close(part0Done) })
+			case 8:
+				_, _ = w.Write(payload[8:12]) // 4 of 8 bytes
+				w.(http.Flusher).Flush()
+				part1Once.Do(func() { close(part1HalfSent) })
+				<-r.Context().Done()
+			default:
+				// Hold parts 2 and 3 until pause cancels Run 1.
+				<-r.Context().Done()
+			}
+			return
+		}
+
+		run2Mu.Lock()
+		run2Ranges = append(run2Ranges, r.Header.Get("Range"))
+		run2Mu.Unlock()
+		require.Equal(t, `"multi-v1"`, r.Header.Get("If-Range"))
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer server.Close()
+
+	destination := testDestination(t)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	run1ErrCh := make(chan error, 1)
+	go func() {
+		_, err := New(server.Client()).Download(ctx1, Request{
+			URL: server.URL + "/video.m4s?sign=run1",
+			Identity: ResourceIdentity{
+				Key:          "media:multipart:video",
+				ExpectedSize: int64(len(payload)),
+			},
+			ResumePolicy:    ResumePolicy{Enabled: true, RestartWhenRangeIgnored: true},
+			MultipartPolicy: MultipartPolicy{Enabled: true, PartSize: 8, Threshold: 1},
+		}, destination, func(progress Progress) {
+			if progress.Kind == ProgressUpdate && progress.Downloaded >= 12 {
+				select {
+				case <-part0Done:
+					select {
+					case <-part1HalfSent:
+						cancel1()
+					default:
+					}
+				default:
+				}
+			}
+		})
+		run1ErrCh <- err
+	}()
+
+	<-part0Done
+	<-part1HalfSent
+	// Wait until part-000000 is finalized and part-000001.partial has 4 bytes,
+	// or cancel1 already fired from the progress callback.
+	partsDir := destination.TemporaryPath + ".multipart"
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		info0, err0 := os.Stat(filepath.Join(partsDir, "part-000000"))
+		info1, err1 := os.Stat(filepath.Join(partsDir, "part-000001.partial"))
+		if err0 == nil && info0.Size() == 8 && err1 == nil && info1.Size() == 4 {
+			cancel1()
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel1()
+
+	err1 := <-run1ErrCh
+	requireFetchErrorKind(t, err1, ErrorCanceled)
+	require.DirExists(t, partsDir)
+	require.FileExists(t, filepath.Join(partsDir, "part-000000"))
+	require.FileExists(t, filepath.Join(partsDir, "part-000001.partial"))
+
+	// Phase 2: resume with a brand new signed URL.
+	phase.Store(2)
+	var run2Events []Progress
+	var run2EventsMu sync.Mutex
+	result, err := New(server.Client()).Download(context.Background(), Request{
+		URL: server.URL + "/video.m4s?sign=run2",
+		Identity: ResourceIdentity{
+			Key:          "media:multipart:video",
+			ExpectedSize: int64(len(payload)),
+		},
+		ResumePolicy:    ResumePolicy{Enabled: true, RestartWhenRangeIgnored: true},
+		MultipartPolicy: MultipartPolicy{Enabled: true, PartSize: 8, Threshold: 1},
+	}, destination, func(progress Progress) {
+		run2EventsMu.Lock()
+		run2Events = append(run2Events, progress)
+		run2EventsMu.Unlock()
+	})
+	require.NoError(t, err)
+	require.True(t, result.Resumed)
+	require.Equal(t, payload, mustReadFile(t, destination.TemporaryPath))
+	require.Equal(t, sha256Hex(payload), result.SHA256)
+	require.NoDirExists(t, partsDir)
+
+	require.NotContains(t, run2Ranges, "bytes=0-7", "completed part 0 must not be redownloaded")
+	require.Contains(t, run2Ranges, "bytes=12-15", "partial part 1 must resume from flushed byte offset")
+	require.Contains(t, run2Ranges, "bytes=16-23")
+	require.Contains(t, run2Ranges, "bytes=24-31")
+	require.False(t, containsProgressKind(run2Events, ProgressReset), "resumed multipart must not reset progress")
+	require.NotEmpty(t, run2Events)
+	require.GreaterOrEqual(t, run2Events[0].Downloaded, int64(12))
+}
+
+func TestMultipartAlreadyAssembledTemporaryCompletesWithoutRedownload(t *testing.T) {
+	payload := []byte("0123456789abcdef")
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		require.Equal(t, "bytes=0-0", r.Header.Get("Range"))
+		w.Header().Set("ETag", `"assembled-v1"`)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[:1])
+	}))
+	defer server.Close()
+
+	destination := testDestination(t)
+	require.NoError(t, os.WriteFile(destination.TemporaryPath, payload, 0o644))
+	writeState(t, destination, resumeState{
+		ResourceKey:       "media:assembled:video",
+		SelectedURL:       server.URL + "/video.m4s?sign=old",
+		ETag:              `"assembled-v1"`,
+		Total:             int64(len(payload)),
+		TotalKnown:        true,
+		MultipartPartSize: 4,
+	})
+
+	result, err := New(server.Client()).Download(context.Background(), Request{
+		URL:             server.URL + "/video.m4s?sign=new",
+		Identity:        ResourceIdentity{Key: "media:assembled:video", ExpectedSize: int64(len(payload))},
+		ResumePolicy:    ResumePolicy{Enabled: true, RestartWhenRangeIgnored: true},
+		MultipartPolicy: MultipartPolicy{Enabled: true, PartSize: 4, Threshold: 1},
+	}, destination, nil)
+	require.NoError(t, err)
+	require.True(t, result.Resumed)
+	require.Equal(t, int32(1), requests.Load(), "already-assembled file should only require the 1-byte identity probe")
+	require.Equal(t, sha256Hex(payload), result.SHA256)
+}
+
+func TestMultipartResumeResetsSafelyWhenValidatorOrPartSizeChanges(t *testing.T) {
+	tests := []struct {
+		name           string
+		serverETag     string
+		requestPartSz  int64
+		savedPartSz    int64
+		expectedStatus bool
+	}{
+		{name: "validator changed", serverETag: `"v2"`, requestPartSz: 4, savedPartSz: 4},
+		{name: "part size changed", serverETag: `"v1"`, requestPartSz: 8, savedPartSz: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := []byte("0123456789abcdef")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var start, end int64
+				_, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+				require.NoError(t, err)
+				w.Header().Set("ETag", tt.serverETag)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[start : end+1])
+			}))
+			defer server.Close()
+
+			destination := testDestination(t)
+			partsDir := destination.TemporaryPath + ".multipart"
+			require.NoError(t, os.MkdirAll(partsDir, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(partsDir, "part-000000"), []byte("XXXX"), 0o600))
+			writeState(t, destination, resumeState{
+				ResourceKey:       "media:reset:video",
+				SelectedURL:       server.URL + "/video.m4s?sign=old",
+				ETag:              `"v1"`,
+				Total:             int64(len(payload)),
+				TotalKnown:        true,
+				MultipartPartSize: tt.savedPartSz,
+			})
+
+			var events []Progress
+			result, err := New(server.Client()).Download(context.Background(), Request{
+				URL:             server.URL + "/video.m4s?sign=new",
+				Identity:        ResourceIdentity{Key: "media:reset:video", ExpectedSize: int64(len(payload))},
+				ResumePolicy:    ResumePolicy{Enabled: true, RestartWhenRangeIgnored: true},
+				MultipartPolicy: MultipartPolicy{Enabled: true, PartSize: tt.requestPartSz, Threshold: 1},
+			}, destination, func(progress Progress) {
+				events = append(events, progress)
+			})
+			require.NoError(t, err)
+			require.False(t, result.Resumed)
+			require.True(t, containsProgressKind(events, ProgressReset))
+			require.Equal(t, payload, mustReadFile(t, destination.TemporaryPath))
+			require.NoDirExists(t, partsDir)
+		})
+	}
 }

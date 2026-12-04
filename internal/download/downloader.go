@@ -102,6 +102,7 @@ type DownloadManager struct {
 	cleanupTimeout    time.Duration
 	onStopEvent       func(StopEvent)
 	beforeStopCleanup func()
+	shuttingDown      atomic.Bool
 
 	// Event callbacks for external notification
 	// onProgress is called periodically during download with updated progress.
@@ -688,7 +689,13 @@ func (dm *DownloadManager) removeQueuedTaskInstanceLocked(expected *DownloadTask
 }
 
 func (dm *DownloadManager) dispatchQueued() {
+	if dm.shuttingDown.Load() {
+		return
+	}
 	for {
+		if dm.shuttingDown.Load() {
+			return
+		}
 		var taskToStart *DownloadTask
 
 		dm.configMu.RLock()
@@ -698,11 +705,21 @@ func (dm *DownloadManager) dispatchQueued() {
 			dm.persistenceMu.Lock()
 		}
 		dm.activeTasksMu.Lock()
+		if dm.shuttingDown.Load() {
+			dm.activeTasksMu.Unlock()
+			if persistenceLocked {
+				dm.persistenceMu.Unlock()
+			}
+			dm.startTransitionMu.Unlock()
+			dm.configMu.RUnlock()
+			return
+		}
 		if dm.queuedTaskIDs == nil {
 			dm.queuedTaskIDs = make(map[string]struct{})
 		}
 		for dm.activeTasks < dm.maxConcurrent && len(dm.queuedTasks) > 0 {
 			task := dm.queuedTasks[0]
+			dm.queuedTasks[0] = nil
 			dm.queuedTasks = dm.queuedTasks[1:]
 			if task == nil {
 				continue
@@ -878,19 +895,7 @@ func (dm *DownloadManager) downloadTask(task *DownloadTask, execution *taskExecu
 		return
 	}
 
-	task.mu.RLock()
-	stopping := execution == nil || task.execution != execution || execution.stopRequested || execution.phase == executionStopping
-	task.mu.RUnlock()
-	if stopping {
-		return
-	}
-	task.mu.Lock()
-	if task.execution == execution {
-		execution.phase = executionFinished
-		execution.mutationOpen = false
-	}
-	task.mu.Unlock()
-	dm.handleError(task, err)
+	dm.handleError(task, execution, err)
 }
 
 // performDownload executes a single download attempt.
@@ -951,6 +956,7 @@ func (dm *DownloadManager) performDownload(task *DownloadTask, execution *taskEx
 	execution.phase = executionFinished
 	execution.mutationOpen = false
 	task.Status = StatusCompleted
+	task.Speed = 0
 	task.ProgressSummary.Percent = 100
 	task.ProgressSummary.CurrentStage = "completed"
 	task.ProgressSummary.StageLabel = "已完成"
@@ -973,13 +979,15 @@ func (dm *DownloadManager) performDownload(task *DownloadTask, execution *taskEx
 }
 
 type managerExecutionContext struct {
-	dm          *DownloadManager
-	task        *DownloadTask
-	fetcher     fetch.Fetcher
-	execution   *taskExecution
-	mu          sync.Mutex
-	lastPersist time.Time
-	lastPercent float64
+	dm               *DownloadManager
+	task             *DownloadTask
+	fetcher          fetch.Fetcher
+	execution        *taskExecution
+	mu               sync.Mutex
+	lastPersist      time.Time
+	lastPercent      float64
+	speedSampleAt    time.Time
+	speedSampleBytes int64
 }
 
 func newManagerExecutionContext(dm *DownloadManager, task *DownloadTask, execution *taskExecution) *managerExecutionContext {
@@ -1038,7 +1046,11 @@ func (ctx *managerExecutionContext) UpdateTaskProgress(update downloadtask.TaskP
 	if ctx.task.ProgressSummary.StageLabel == "" {
 		ctx.task.ProgressSummary.StageLabel = "下载中"
 	}
-	if update.BytesLoaded > 0 || update.BytesTotal > 0 {
+	explicitReset := update.BytesLoaded == 0 && ((update.StagePercent != nil && *update.StagePercent == 0) || (update.OverallPercent != nil && *update.OverallPercent == 0))
+	if explicitReset {
+		ctx.task.ProgressSummary.BytesLoaded = 0
+		ctx.task.Speed = 0
+	} else if update.BytesLoaded > 0 || update.BytesTotal > 0 {
 		ctx.task.ProgressSummary.BytesLoaded = update.BytesLoaded
 	}
 	if update.BytesTotal > 0 {
@@ -1050,16 +1062,37 @@ func (ctx *managerExecutionContext) UpdateTaskProgress(update downloadtask.TaskP
 	if update.ItemsTotal > 0 {
 		ctx.task.ProgressSummary.ItemsTotal = update.ItemsTotal
 	}
-	ctx.task.mu.Unlock()
 
 	now := time.Now()
 	ctx.mu.Lock()
+	if explicitReset {
+		ctx.speedSampleAt = time.Time{}
+		ctx.speedSampleBytes = 0
+	} else if update.BytesLoaded > 0 {
+		if ctx.speedSampleAt.IsZero() || update.BytesLoaded < ctx.speedSampleBytes {
+			ctx.speedSampleAt = now
+			ctx.speedSampleBytes = update.BytesLoaded
+		} else if elapsed := now.Sub(ctx.speedSampleAt); elapsed >= 300*time.Millisecond {
+			delta := update.BytesLoaded - ctx.speedSampleBytes
+			if delta > 0 {
+				instant := int64(float64(delta) / elapsed.Seconds())
+				if ctx.task.Speed > 0 {
+					ctx.task.Speed = (ctx.task.Speed*3 + instant*7) / 10
+				} else {
+					ctx.task.Speed = instant
+				}
+			}
+			ctx.speedSampleAt = now
+			ctx.speedSampleBytes = update.BytesLoaded
+		}
+	}
 	persist := now.Sub(ctx.lastPersist) >= 2*time.Second || absFloat(percent-ctx.lastPercent) >= 1 || percent >= 100
 	if persist {
 		ctx.lastPersist = now
 		ctx.lastPercent = percent
 	}
 	ctx.mu.Unlock()
+	ctx.task.mu.Unlock()
 
 	if ctx.dm != nil && ctx.dm.onProgress != nil {
 		ctx.dm.onProgress(ctx.task)
@@ -1288,27 +1321,37 @@ func (dm *DownloadManager) performPlatformDownload(ctx context.Context, task *Do
 
 // handleError handles download errors by updating task status and invoking the error callback.
 // This is called when a download fails after exhausting all retry attempts.
-func (dm *DownloadManager) handleError(task *DownloadTask, err error) {
+func (dm *DownloadManager) handleError(task *DownloadTask, execution *taskExecution, err error) {
 	taskErr := taskErrorFromError(err)
 	publicErr := publicTaskError(taskErr)
-	logger.Error("Download failed: task=%s title=%q code=%s host=%s", task.ID, task.Title, publicErr.Code, publicErr.Metadata["urlHost"])
 
-	// Update task status to failed unless the user paused/cancelled while the
-	// error was being handled.
+	// Fence error transition against concurrent stop/pause/cancel/remove inside
+	// a single lock domain so an accepted stop operation is never clobbered.
 	task.mu.Lock()
-	if task.Status == StatusCancelled || task.Status == StatusPaused {
+	if execution == nil || task.execution != execution || execution.stopRequested || execution.phase == executionStopping ||
+		task.Status == StatusCancelled || task.Status == StatusPaused {
 		task.mu.Unlock()
 		return
 	}
+	execution.phase = executionFinished
+	execution.mutationOpen = false
 	task.Status = StatusFailed
+	task.Speed = 0
 	task.ProgressSummary.CurrentStage = "failed"
 	task.ProgressSummary.StageLabel = "失败"
 	task.Error = publicErr.Message
 	task.LastError = publicErr.Message
 	task.LastErrorDetail = taskErr
 	task.mu.Unlock()
+
+	logger.Error("Download failed: task=%s title=%q code=%s host=%s", task.ID, task.Title, publicErr.Code, publicErr.Metadata["urlHost"])
 	if !taskErr.Retryable {
-		dm.outputAllocator.Release(task.ID)
+		dm.tasksMu.RLock()
+		stillOwner := dm.tasks[task.ID] == task
+		if stillOwner {
+			dm.outputAllocator.Release(task.ID)
+		}
+		dm.tasksMu.RUnlock()
 	}
 
 	// Persist state for potential recovery

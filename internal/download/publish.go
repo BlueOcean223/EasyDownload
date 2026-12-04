@@ -62,7 +62,23 @@ func (ctx *managerExecutionContext) PublishFinal(callContext context.Context, te
 	ctx.task.PublishIntent = clonePublishIntent(intent)
 	ctx.task.mu.Unlock()
 
+	rollbackUncommittedIntent := func() {
+		ctx.task.mu.Lock()
+		if ctx.task.execution == ctx.execution {
+			ctx.task.PublishIntent = nil
+			if ctx.execution.stopRequested {
+				ctx.execution.phase = executionStopping
+				ctx.execution.cancel()
+			} else if ctx.execution.phase == executionPublishing {
+				ctx.execution.phase = executionRunning
+				ctx.execution.mutationOpen = true
+			}
+		}
+		ctx.task.mu.Unlock()
+	}
+
 	if err := ctx.dm.persistIfConfiguredWithLock(persistenceLocked); err != nil {
+		rollbackUncommittedIntent()
 		if persistenceLocked {
 			ctx.dm.persistenceMu.Unlock()
 		}
@@ -76,10 +92,12 @@ func (ctx *managerExecutionContext) PublishFinal(callContext context.Context, te
 		outcome, err := publishNoReplace(temporaryPath, intent.PlannedFinalPath)
 		if err != nil {
 			if !errors.Is(err, ErrOutputExists) {
+				rollbackUncommittedIntent()
 				return downloadtask.TaskArtifact{}, err
 			}
 			policy, err = ctx.dm.outputAllocator.Reallocate(ctx.task.ID, policy)
 			if err != nil {
+				rollbackUncommittedIntent()
 				return downloadtask.TaskArtifact{}, err
 			}
 			intent.PlannedFinalPath = policy.PlannedFinalPath
@@ -99,6 +117,7 @@ func (ctx *managerExecutionContext) PublishFinal(callContext context.Context, te
 			ctx.task.PublishIntent = clonePublishIntent(intent)
 			ctx.task.mu.Unlock()
 			if err := ctx.dm.persistIfConfiguredWithLock(persistenceLocked); err != nil {
+				rollbackUncommittedIntent()
 				if persistenceLocked {
 					ctx.dm.persistenceMu.Unlock()
 				}
@@ -135,6 +154,7 @@ func (ctx *managerExecutionContext) PublishFinal(callContext context.Context, te
 		// window in which restart can redownload an already-published file.
 		if artifact.Primary {
 			ctx.task.Status = StatusCompleted
+			ctx.task.Speed = 0
 			ctx.task.ProgressSummary.Percent = 100
 			ctx.task.ProgressSummary.CurrentStage = "completed"
 			ctx.task.ProgressSummary.StageLabel = "已完成"

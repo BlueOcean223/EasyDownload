@@ -12,8 +12,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +53,12 @@ type FetchRequest struct {
 type Request = FetchRequest
 
 type ResourceIdentity struct {
+	// Key optionally declares a stable platform-owned logical identity for an
+	// immutable byte entity whose signed CDN URLs change across retries or
+	// pause/resume executions. When set, resume matches Key rather than exact
+	// SelectedURL string while still requiring matching ETag/Last-Modified
+	// validators, If-Range, Content-Range, and total size.
+	Key          string
 	ExpectedSize int64
 	ETag         string
 	LastModified string
@@ -227,7 +235,7 @@ func (c *Client) Download(ctx context.Context, request Request, destination Dest
 	if err := validateRequest(request, resolved); err != nil {
 		return Result{}, err
 	}
-	urls := requestURLs(request)
+	urls := c.preferResumableMirrorOrder(request, resolved, requestURLs(request))
 	var lastErr error
 	totalAttempts := 0
 	for _, rawURL := range urls {
@@ -279,7 +287,7 @@ func (c *Client) downloadURL(ctx context.Context, rawURL string, allURLs []strin
 		var result Result
 		var err error
 		if request.MultipartPolicy.Enabled {
-			result, err = c.downloadMultipartOnce(ctx, rawURL, request, destination, progress)
+			result, err = c.downloadMultipartOnce(ctx, rawURL, allURLs, request, destination, progress)
 		} else {
 			result, err = c.downloadOnce(ctx, rawURL, allURLs, request, destination, progress)
 		}
@@ -329,8 +337,14 @@ func (c *Client) prepareResume(request Request, destination resolvedDestination,
 		return resumeCandidate{}, &Error{Kind: ErrorDestination, Err: statErr}
 	}
 	if os.IsNotExist(statErr) {
-		if err := c.sidecars.Remove(destination.statePath); err != nil {
-			return resumeCandidate{}, &Error{Kind: ErrorResumeState, Err: err}
+		// If a multipart directory exists, do not delete the sidecar here: a
+		// failed sequential fallback on mirror 1 must not destroy resumable
+		// multipart metadata needed by mirror 2. writeFullResponse will replace
+		// the sidecar once a fresh transfer commits.
+		if dirInfo, dirErr := os.Stat(destination.temporaryPath + ".multipart"); dirErr != nil || !dirInfo.IsDir() {
+			if err := c.sidecars.Remove(destination.statePath); err != nil {
+				return resumeCandidate{}, &Error{Kind: ErrorResumeState, Err: err}
+			}
 		}
 		return resumeCandidate{}, nil
 	}
@@ -405,7 +419,7 @@ func (c *Client) transferOnce(ctx context.Context, rawURL string, request Reques
 		}
 		return result, false, err
 	case http.StatusRequestedRangeNotSatisfiable:
-		result, ok, err := c.completeFrom416(rawURL, request, destination, candidate, resp)
+		result, ok, err := c.completeFrom416(requestContext, rawURL, request, destination, candidate, resp, progress)
 		if ok || err != nil && !shouldSafeRestart(err, request.ResumePolicy) {
 			return result, false, err
 		}
@@ -429,6 +443,7 @@ func (c *Client) writeFullResponse(ctx context.Context, rawURL string, request R
 	}
 	state := resumeState{
 		Version:        resumeStateVersion,
+		ResourceKey:    strings.TrimSpace(request.Identity.Key),
 		SelectedURL:    rawURL,
 		ETag:           validator.ETag,
 		LastModified:   validator.LastModified,
@@ -465,6 +480,8 @@ func (c *Client) writeFullResponse(ctx context.Context, rawURL string, request R
 			return Result{}, &Error{Kind: ErrorResumeState, URL: rawURL, Err: err}
 		}
 	}
+	_ = os.RemoveAll(destination.temporaryPath + ".multipart")
+	_ = os.Remove(destination.temporaryPath + ".assemble.tmp")
 	return c.verifyCompleted(rawURL, request, destination, copied, total, false, validator)
 }
 
@@ -501,9 +518,11 @@ func (c *Client) appendPartialResponse(ctx context.Context, rawURL string, reque
 		return Result{}, &Error{Kind: ErrorSizeLimit, URL: rawURL, Err: fmt.Errorf("total=%d limit=%d", contentRange.total, request.MaxBytes)}
 	}
 	state := *candidate.state
+	state.ResourceKey = strings.TrimSpace(request.Identity.Key)
 	state.SelectedURL = rawURL
 	state.Total = contentRange.total
 	state.TotalKnown = true
+	state.MultipartPartSize = 0
 	if err := c.sidecars.Save(destination.statePath, state); err != nil {
 		return Result{}, &Error{Kind: ErrorResumeState, URL: rawURL, Err: err}
 	}
@@ -513,6 +532,9 @@ func (c *Client) appendPartialResponse(ctx context.Context, rawURL string, reque
 	}
 	if info.Size() != candidate.offset {
 		return Result{}, &Error{Kind: ErrorIntegrity, URL: rawURL, Err: fmt.Errorf("partial size changed from %d to %d", candidate.offset, info.Size())}
+	}
+	if progress != nil {
+		progress(Progress{Downloaded: candidate.offset, Total: contentRange.total, Kind: ProgressUpdate})
 	}
 	file, err := os.OpenFile(destination.temporaryPath, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -544,29 +566,134 @@ func (c *Client) appendPartialResponse(ctx context.Context, rawURL string, reque
 	return c.verifyCompleted(rawURL, request, destination, downloaded, contentRange.total, true, validator)
 }
 
-func (c *Client) completeFrom416(rawURL string, request Request, destination resolvedDestination, candidate resumeCandidate, resp *http.Response) (Result, bool, error) {
+func (c *Client) completeFrom416(ctx context.Context, rawURL string, request Request, destination resolvedDestination, candidate resumeCandidate, resp *http.Response, progress ProgressReporter) (Result, bool, error) {
 	if candidate.offset <= 0 || candidate.state == nil {
 		return Result{}, false, &Error{Kind: ErrorRangeUnsupported, URL: rawURL, StatusCode: resp.StatusCode, Err: errors.New("416 without resumable partial")}
 	}
-	contentRange, err := parseContentRange(resp.Header.Get("Content-Range"))
-	if err != nil || !contentRange.unsatisfied || !contentRange.totalKnown {
-		if err == nil {
-			err = errors.New("416 response has invalid Content-Range")
+	if request.MaxBytes > 0 && candidate.offset > request.MaxBytes {
+		return Result{}, false, &Error{Kind: ErrorSizeLimit, URL: rawURL, StatusCode: resp.StatusCode, Err: fmt.Errorf("total=%d limit=%d", candidate.offset, request.MaxBytes)}
+	}
+	expected, expectedKnown := expectedSize(request)
+	if candidate.state.TotalKnown && candidate.state.Total != candidate.offset {
+		return Result{}, false, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, StatusCode: resp.StatusCode, Err: fmt.Errorf("416 state total=%d partial=%d", candidate.state.Total, candidate.offset)}
+	}
+	if expectedKnown && expected != candidate.offset {
+		return Result{}, false, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, StatusCode: resp.StatusCode, Err: fmt.Errorf("416 expected=%d partial=%d", expected, candidate.offset)}
+	}
+	contentRange, rangeErr := parseContentRange(resp.Header.Get("Content-Range"))
+	rangeValid := rangeErr == nil && contentRange.unsatisfied && contentRange.totalKnown
+	if rangeValid && contentRange.total != candidate.offset {
+		return Result{}, false, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, StatusCode: resp.StatusCode, Err: fmt.Errorf("416 total=%d partial=%d", contentRange.total, candidate.offset)}
+	}
+	validator := responseValidator(resp)
+	if rangeValid && validatorMatchesState(*candidate.state, validator) {
+		if err := validateExpectedValidator(request.Identity, validator); err != nil {
+			return Result{}, false, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, Err: err}
 		}
-		return Result{}, false, &Error{Kind: ErrorIntegrity, URL: rawURL, StatusCode: resp.StatusCode, Err: err}
+		if progress != nil {
+			progress(Progress{Downloaded: candidate.offset, Total: contentRange.total, Kind: ProgressUpdate})
+		}
+		result, err := c.verifyCompleted(rawURL, request, destination, candidate.offset, contentRange.total, true, validator)
+		return result, err == nil, err
+	}
+	if validatorContradictsState(*candidate.state, validator) {
+		return Result{}, false, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, StatusCode: resp.StatusCode, Err: errors.New("416 validator is downgraded or changed")}
+	}
+	// Some CDNs omit ETag/Last-Modified (or send only Last-Modified when the
+	// sidecar also has ETag) or omit Content-Range on 416 responses even when
+	// the local file is already complete. Verify identity with a 1-byte tail
+	// Range probe (with If-Range) and compare the tail byte on disk.
+	completedSizeMatches := (candidate.state.TotalKnown && candidate.offset == candidate.state.Total) ||
+		(rangeValid && contentRange.total == candidate.offset)
+	if completedSizeMatches && candidate.offset > 0 {
+		verifiedValidator, probeErr := c.verifyCompletedTailProbe(ctx, rawURL, request, destination, candidate)
+		if probeErr != nil {
+			return Result{}, false, probeErr
+		}
+		if progress != nil {
+			progress(Progress{Downloaded: candidate.offset, Total: candidate.offset, Kind: ProgressUpdate})
+		}
+		result, err := c.verifyCompleted(rawURL, request, destination, candidate.offset, candidate.offset, true, verifiedValidator)
+		return result, err == nil, err
+	}
+	if !rangeValid {
+		if rangeErr == nil {
+			rangeErr = errors.New("416 response has invalid Content-Range")
+		}
+		return Result{}, false, &Error{Kind: ErrorIntegrity, URL: rawURL, StatusCode: resp.StatusCode, Err: rangeErr}
+	}
+	return Result{}, false, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, StatusCode: resp.StatusCode, Err: errors.New("416 validator is missing, downgraded, or changed")}
+}
+
+func (c *Client) verifyCompletedTailProbe(ctx context.Context, rawURL string, request Request, destination resolvedDestination, candidate resumeCandidate) (ResourceValidator, error) {
+	tailOffset := candidate.offset - 1
+	requestContext, watchdog := withNoProgressWatchdog(ctx, effectiveNoProgressTimeout(request.NoProgressTimeout))
+	defer watchdog.Stop()
+	req, err := http.NewRequestWithContext(requestContext, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return ResourceValidator{}, err
+	}
+	applyTransferHeaders(req, request.Headers)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", tailOffset, tailOffset))
+	req.Header.Set("If-Range", ifRangeValue(*candidate.state))
+	resp, err := c.doer.Do(req)
+	if err != nil {
+		return ResourceValidator{}, classifyDoError(requestContext, rawURL, err)
+	}
+	watchdog.Touch()
+	resp.Body = &activityReadCloser{ReadCloser: resp.Body, touch: watchdog.Touch}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return ResourceValidator{}, &Error{Kind: ErrorRangeUnsupported, URL: rawURL, StatusCode: resp.StatusCode, Err: errors.New("tail verification probe returned 200")}
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		return ResourceValidator{}, &Error{Kind: ErrorStatusCode, URL: rawURL, StatusCode: resp.StatusCode}
+	}
+	contentRange, err := parseContentRange(resp.Header.Get("Content-Range"))
+	if err != nil || contentRange.unsatisfied || !contentRange.totalKnown ||
+		contentRange.start != tailOffset || contentRange.end != tailOffset || contentRange.total != candidate.offset {
+		if err == nil {
+			err = fmt.Errorf("tail verification probe returned range %d-%d/%d expected %d-%d/%d", contentRange.start, contentRange.end, contentRange.total, tailOffset, tailOffset, candidate.offset)
+		}
+		return ResourceValidator{}, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, StatusCode: resp.StatusCode, Err: err}
 	}
 	validator := responseValidator(resp)
 	if !validatorMatchesState(*candidate.state, validator) {
-		return Result{}, false, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, StatusCode: resp.StatusCode, Err: errors.New("416 validator is missing, downgraded, or changed")}
+		return ResourceValidator{}, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, StatusCode: resp.StatusCode, Err: errors.New("tail verification probe validator mismatch")}
 	}
-	expected, expectedKnown := expectedSize(request)
-	if candidate.offset != contentRange.total ||
-		candidate.state.TotalKnown && candidate.state.Total != contentRange.total ||
-		expectedKnown && expected != contentRange.total {
-		return Result{}, false, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, StatusCode: resp.StatusCode, Err: fmt.Errorf("416 total=%d partial=%d", contentRange.total, candidate.offset)}
+	if err := validateExpectedValidator(request.Identity, validator); err != nil {
+		return ResourceValidator{}, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, Err: err}
 	}
-	result, err := c.verifyCompleted(rawURL, request, destination, candidate.offset, contentRange.total, true, validator)
-	return result, err == nil, err
+	probeBody, err := io.ReadAll(io.LimitReader(resp.Body, 2))
+	if err != nil {
+		if contextErr := transferContextError(requestContext); contextErr != nil {
+			return ResourceValidator{}, addErrorURL(contextErr, rawURL)
+		}
+		return ResourceValidator{}, &Error{Kind: ErrorNetwork, URL: rawURL, Err: err}
+	}
+	if len(probeBody) != 1 {
+		return ResourceValidator{}, &Error{Kind: ErrorIntegrity, URL: rawURL, Err: fmt.Errorf("tail verification probe body length=%d expected=1", len(probeBody))}
+	}
+	if err := verifyFileByteAt(destination.temporaryPath, tailOffset, probeBody[0]); err != nil {
+		return ResourceValidator{}, &Error{Kind: ErrorIdentityMismatch, URL: rawURL, Err: err}
+	}
+	return validator, nil
+}
+
+func verifyFileByteAt(path string, offset int64, expected byte) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	var buf [1]byte
+	if _, err := file.ReadAt(buf[:], offset); err != nil {
+		return err
+	}
+	if buf[0] != expected {
+		return fmt.Errorf("local byte at offset %d differs from remote probe", offset)
+	}
+	return nil
 }
 
 func (c *Client) verifyCompleted(rawURL string, request Request, destination resolvedDestination, downloaded, total int64, resumed bool, validator ResourceValidator) (Result, error) {
@@ -598,6 +725,9 @@ func (c *Client) resetResumeFiles(destination resolvedDestination) error {
 		return err
 	}
 	if err := os.Remove(destination.temporaryPath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.RemoveAll(destination.temporaryPath + ".multipart"); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return syncParentDir(filepath.Dir(destination.temporaryPath))
@@ -728,9 +858,52 @@ func requestURLs(request Request) []string {
 	return result
 }
 
+func (c *Client) preferResumableMirrorOrder(request Request, destination resolvedDestination, urls []string) []string {
+	if !request.ResumePolicy.Enabled || len(urls) <= 1 {
+		return urls
+	}
+	state, err := c.sidecars.Load(destination.statePath)
+	if err != nil || !resumeStateMatchesRequest(state, request, urls) || ifRangeValue(state) == "" {
+		return urls
+	}
+	selectedParsed, parseErr := url.Parse(state.SelectedURL)
+	rank := func(raw string) int {
+		if raw == state.SelectedURL {
+			return 0
+		}
+		if parseErr != nil {
+			return 3
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			return 3
+		}
+		if strings.EqualFold(parsed.Scheme, selectedParsed.Scheme) &&
+			strings.EqualFold(parsed.Host, selectedParsed.Host) {
+			if parsed.Path == selectedParsed.Path {
+				return 1
+			}
+			return 2
+		}
+		return 3
+	}
+	ordered := append([]string(nil), urls...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return rank(ordered[i]) < rank(ordered[j])
+	})
+	return ordered
+}
+
 func resumeStateMatchesRequest(state resumeState, request Request, allowedURLs []string) bool {
-	if !containsString(allowedURLs, state.SelectedURL) {
-		return false
+	requestKey := strings.TrimSpace(request.Identity.Key)
+	if requestKey != "" {
+		if state.ResourceKey != requestKey {
+			return false
+		}
+	} else {
+		if state.ResourceKey != "" || !containsString(allowedURLs, state.SelectedURL) {
+			return false
+		}
 	}
 	expected, expectedKnown := expectedSize(request)
 	if expectedKnown && (!state.TotalKnown || state.Total != expected) {
@@ -739,7 +912,7 @@ func resumeStateMatchesRequest(state resumeState, request Request, allowedURLs [
 	if etag := normalizeStrongETag(request.Identity.ETag); etag != "" && state.ETag != etag {
 		return false
 	}
-	if request.Identity.ETag == "" && request.Identity.LastModified != "" &&
+	if strings.TrimSpace(request.Identity.ETag) == "" && strings.TrimSpace(request.Identity.LastModified) != "" &&
 		!sameHTTPDate(state.LastModified, request.Identity.LastModified) {
 		return false
 	}
@@ -766,6 +939,16 @@ func validatorMatchesState(state resumeState, actual ResourceValidator) bool {
 	}
 	if state.LastModified != "" {
 		return actual.LastModified != "" && sameHTTPDate(actual.LastModified, state.LastModified)
+	}
+	return false
+}
+
+func validatorContradictsState(state resumeState, actual ResourceValidator) bool {
+	if state.ETag != "" && actual.ETag != "" && actual.ETag != state.ETag {
+		return true
+	}
+	if state.LastModified != "" && actual.LastModified != "" && !sameHTTPDate(actual.LastModified, state.LastModified) {
+		return true
 	}
 	return false
 }

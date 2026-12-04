@@ -442,7 +442,9 @@ func (dm *DownloadManager) claimRecoveredArtifact(task *DownloadTask, intent *do
 		task.CompletedAt = time.Now().Unix()
 	}
 	task.mu.Unlock()
-	dm.outputAllocator.Release(task.ID)
+	if intent.Draft.Primary {
+		dm.outputAllocator.Release(task.ID)
+	}
 }
 
 func markPublishRecoveryFailure(task *DownloadTask, err error) {
