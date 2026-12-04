@@ -84,6 +84,7 @@ const showCommentPreview = ref(false)
 const commentPreviewIndex = ref(0)
 
 let unsubscribeCommentProgress: (() => void) | null = null
+let scanRequestId = 0
 
 const commentModeOptions: { label: string; value: DouyinCommentScanMode }[] = [
   { label: '智能楼中楼（推荐）', value: 'smart' },
@@ -118,8 +119,18 @@ watch(
   () => props.sourceUrl,
   (next, prev) => {
     if (prev && next !== prev) {
+      scanRequestId++
+      if (scanningComments.value) {
+        scanningComments.value = false
+        void CancelDouyinCommentScan()
+      }
       commentResult.value = null
       commentError.value = ''
+      commentProgress.value = null
+      showImageSelector.value = false
+      showPreview.value = false
+      showCommentSelector.value = false
+      showCommentPreview.value = false
     }
   }
 )
@@ -219,11 +230,14 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  scanRequestId++
   if (unsubscribeCommentProgress) {
     unsubscribeCommentProgress()
     unsubscribeCommentProgress = null
   }
   if (scanningComments.value) {
+    scanningComments.value = false
+    emit('scanning-change', false)
     void CancelDouyinCommentScan()
   }
 })
@@ -292,7 +306,9 @@ async function scanCommentImages(overrideUrl?: string) {
     return
   }
 
+  const reqId = ++scanRequestId
   const latestStatus = await accounts.refreshDouyin()
+  if (reqId !== scanRequestId) return
   if (!latestStatus?.cliAvailable || !latestStatus?.commentsReady) {
     showLoginModal.value = true
     return
@@ -317,6 +333,7 @@ async function scanCommentImages(overrideUrl?: string) {
       authorOnly: commentAuthorOnly.value,
     })
     const result = await ScanDouyinCommentImages(targetUrl, opts)
+    if (reqId !== scanRequestId) return
     commentResult.value = {
       ...result,
       images: result.images || [],
@@ -328,6 +345,7 @@ async function scanCommentImages(overrideUrl?: string) {
       message.success(`扫描完成，发现 ${result.images.length} 张无水印原图`)
     }
   } catch (e) {
+    if (reqId !== scanRequestId) return
     const errMsg = getErrorMessage(e, '扫描评论区图片失败')
     if (errMsg.includes('context canceled')) {
       message.info('已取消评论区扫描')
@@ -340,7 +358,9 @@ async function scanCommentImages(overrideUrl?: string) {
       }
     }
   } finally {
-    scanningComments.value = false
+    if (reqId === scanRequestId) {
+      scanningComments.value = false
+    }
   }
 }
 
@@ -529,7 +549,7 @@ defineExpose({
     </div>
 
     <!-- Album Preview Grid -->
-    <div v-if="douyinItem && isAlbum && douyinItem.Images.length > 0" class="ed-card p-5">
+    <div v-if="douyinItem && isAlbum && (douyinItem.Images?.length || 0) > 0" class="ed-card p-5">
       <div class="flex items-center justify-between mb-3">
         <div class="flex items-center gap-2">
           <ImagesOutline class="w-4 h-4 text-[var(--plat-douyin)]" />

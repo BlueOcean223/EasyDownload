@@ -97,23 +97,58 @@ const qualityOptions = computed<{ label: string; value: number }[]>(() => {
   return []
 })
 
-watch(
-  () => props.videoInfo,
-  (info) => {
-    const kind = info.contentType || (info.isBangumi ? 'bangumi' : 'video')
-    const streams = info.streams || []
-    if (kind === 'gongfang') {
-      selectedQuality.value = undefined
-    } else if (streams.length > 0) {
-      selectedQuality.value = streams[0].quality
-    } else if (kind !== 'video') {
-      selectedQuality.value = 127
-    } else {
-      selectedQuality.value = undefined
+const videoIdentityKey = computed(() =>
+  [
+    props.sourceUrl,
+    contentType.value,
+    props.videoInfo.bv || '',
+    props.videoInfo.av || '',
+    props.videoInfo.seasonId ?? '',
+    props.videoInfo.orderId || '',
+  ].join('|')
+)
+
+function syncDefaultQuality(info: BilibiliVideo, preserveSelection: boolean) {
+  const kind = info.contentType || (info.isBangumi ? 'bangumi' : 'video')
+  const streams = info.streams || []
+  if (kind === 'gongfang') {
+    selectedQuality.value = undefined
+    return
+  }
+  if (streams.length > 0) {
+    if (
+      preserveSelection &&
+      selectedQuality.value !== undefined &&
+      streams.some((s) => s.quality === selectedQuality.value)
+    ) {
+      return
     }
+    selectedQuality.value = streams[0].quality
+    return
+  }
+  if (kind !== 'video') {
+    if (!preserveSelection || selectedQuality.value === undefined) {
+      selectedQuality.value = 127
+    }
+    return
+  }
+  selectedQuality.value = undefined
+}
+
+watch(
+  videoIdentityKey,
+  () => {
+    syncDefaultQuality(props.videoInfo, false)
     showPartSelector.value = false
   },
   { immediate: true }
+)
+
+watch(
+  () => props.videoInfo.streams,
+  () => {
+    syncDefaultQuality(props.videoInfo, true)
+  }
 )
 
 const selectedStreamSize = computed(() => {
@@ -223,6 +258,7 @@ function formatDuration(seconds: number) {
 }
 
 async function openPartSelector() {
+  const requestUrl = props.sourceUrl
   if (!isLazyMultiItem.value) {
     const hasPartStreams = (props.videoInfo.parts || []).some(
       (p) => p.streams && p.streams.length > 0
@@ -231,20 +267,24 @@ async function openPartSelector() {
       loadingParts.value = true
       try {
         const fullInfo = (await GetBilibiliVideoInfoWithAllParts(
-          props.sourceUrl
+          requestUrl
         )) as BilibiliVideo
+        if (props.sourceUrl !== requestUrl) return
         emit('update:videoInfo', fullInfo)
       } catch (e) {
+        if (props.sourceUrl !== requestUrl) return
         console.error('Failed to load parts info:', e)
       } finally {
         loadingParts.value = false
       }
     }
   }
+  if (props.sourceUrl !== requestUrl) return
   showPartSelector.value = true
 }
 
 async function downloadVideo() {
+  if (downloading.value) return
   if (!isGongfang.value && selectedQuality.value === undefined) {
     message.warning('当前内容没有可用清晰度，可能需要登录或大会员权限')
     return
@@ -270,6 +310,7 @@ async function downloadVideo() {
 }
 
 async function downloadSelectedParts(partIndices: number[]) {
+  if (downloading.value) return
   if (!isGongfang.value && selectedQuality.value === undefined) return
 
   downloading.value = true

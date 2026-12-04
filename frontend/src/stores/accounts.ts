@@ -17,12 +17,18 @@ export const useAccountsStore = defineStore('accounts', () => {
   const douyinReady = computed(() => Boolean(douyinStatus.value?.commentsReady))
   const connectedCount = computed(() => (bilibiliLoggedIn.value ? 1 : 0) + (douyinReady.value ? 1 : 0))
 
+  let bilibiliRefreshSeq = 0
+  let douyinRefreshSeq = 0
+
   async function refreshBilibili() {
+    const seq = ++bilibiliRefreshSeq
     try {
       const hasSess = await HasBilibiliSessData()
+      if (seq !== bilibiliRefreshSeq) return bilibiliUser.value
       hasBilibiliSessData.value = hasSess
       if (hasSess) {
         const info = await GetBilibiliUserInfo()
+        if (seq !== bilibiliRefreshSeq) return bilibiliUser.value
         bilibiliUser.value = info && info.isLogin ? info : null
       } else {
         bilibiliUser.value = null
@@ -34,8 +40,11 @@ export const useAccountsStore = defineStore('accounts', () => {
   }
 
   async function refreshDouyin() {
+    const seq = ++douyinRefreshSeq
     try {
-      douyinStatus.value = await GetDouyinCLIStatus()
+      const status = await GetDouyinCLIStatus()
+      if (seq !== douyinRefreshSeq) return douyinStatus.value
+      douyinStatus.value = status
     } catch (e) {
       console.error('Failed to refresh Douyin CLI status:', e)
     }
@@ -48,28 +57,36 @@ export const useAccountsStore = defineStore('accounts', () => {
   }
 
   function setBilibiliUser(info: BilibiliUserInfo | null) {
+    bilibiliRefreshSeq++
     bilibiliUser.value = info && info.isLogin ? info : null
     hasBilibiliSessData.value = Boolean(info?.isLogin)
   }
 
   function clearBilibili() {
+    bilibiliRefreshSeq++
     bilibiliUser.value = null
     hasBilibiliSessData.value = false
   }
 
   function setDouyinStatus(status: DouyinCLIStatus | null) {
+    douyinRefreshSeq++
     douyinStatus.value = status
   }
 
   function clearDouyinAuth() {
+    douyinRefreshSeq++
     if (douyinStatus.value) {
       douyinStatus.value = {
         ...douyinStatus.value,
         loggedIn: false,
         commentsReady: false,
+        credentialStatus: '',
+        expiresAt: '',
+        openId: '',
         nickname: '',
         avatar: '',
         uniqueId: '',
+        missingScopes: [],
       }
     }
   }

@@ -76,6 +76,16 @@ describe('WechatChannels.vue on-demand MITM onboarding', () => {
 
     expect(mocks.app.InstallCert).toHaveBeenCalledTimes(1)
     expect(store.certInstalled).toBe(true)
+
+    // Step 2 must remain mounted after Step 1 succeeds so user can click "立即启动视频号嗅探".
+    expect(wrapper.text()).toContain('立即启动视频号嗅探')
+    const startProxyBtn = wrapper.findAll('button').find((b) => b.text().includes('立即启动视频号嗅探'))
+    expect(startProxyBtn).toBeDefined()
+    expect(startProxyBtn!.attributes('disabled')).toBeUndefined()
+    await startProxyBtn!.trigger('click')
+    await flushPromises()
+    expect(mocks.app.StartProxy).toHaveBeenCalledTimes(1)
+    expect(store.proxyRunning).toBe(true)
   })
 
   it('skips onboarding directly to sniffer view when certificate is already installed', () => {

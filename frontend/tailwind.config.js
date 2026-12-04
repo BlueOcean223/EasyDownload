@@ -7,14 +7,14 @@ export default {
   theme: {
     extend: {
       colors: {
-        'canvas': 'var(--bg-canvas)',
-        'chrome': 'var(--bg-chrome)',
+        'canvas': 'rgb(var(--bg-canvas-rgb) / <alpha-value>)',
+        'chrome': 'rgb(var(--bg-chrome-rgb) / <alpha-value>)',
         'surface': 'var(--bg-surface)',
         'surface-hover': 'var(--bg-surface-hover)',
         'surface-2': 'var(--bg-surface-2)',
         'inset': 'var(--bg-inset)',
         // Legacy semantic aliases mapped to the new Scheme A system
-        'primary': 'var(--bg-canvas)',
+        'primary': 'rgb(var(--bg-canvas-rgb) / <alpha-value>)',
         'secondary': 'var(--bg-surface)',
         'tertiary': 'var(--bg-surface-2)',
         'accent': {

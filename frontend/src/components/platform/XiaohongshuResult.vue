@@ -11,6 +11,7 @@ import {
 } from '@vicons/ionicons5'
 import type { DisplayImage, XHSItem, XHSStream } from '@/types'
 import { DownloadXHSNote } from '../../../wailsjs/go/main/App'
+import { xiaohongshu as xiaohongshuModels } from '../../../wailsjs/go/models'
 import ImagePreviewModal from '@/components/ImagePreviewModal.vue'
 import ImageSelector from '@/components/ImageSelector.vue'
 import LazyImageGrid from '@/components/LazyImageGrid.vue'
@@ -98,6 +99,7 @@ function formatFileSize(bytes?: number | null) {
 }
 
 async function downloadXHS(indices: number[] = []) {
+  if (downloading.value) return
   const qualityKey = isVideo.value ? selectedQuality.value || '' : ''
   if (isVideo.value && !qualityKey) {
     message.warning('请选择清晰度')
@@ -106,7 +108,7 @@ async function downloadXHS(indices: number[] = []) {
 
   downloading.value = true
   try {
-    await DownloadXHSNote(props.xhsItem as any, indices, qualityKey, '')
+    await DownloadXHSNote(xiaohongshuModels.XHSItem.createFrom(props.xhsItem), indices, qualityKey, '')
     message.success('已添加到下载队列')
   } catch (e) {
     message.error(getErrorMessage(e, '下载失败'))

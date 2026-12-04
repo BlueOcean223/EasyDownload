@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, onDeactivated, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { NAlert, NButton, NModal, NSpin, NTooltip, useMessage } from 'naive-ui'
 import {
@@ -111,6 +111,7 @@ function resetAll() {
   parseRequestId++
   inputText.value = ''
   loading.value = false
+  douyinScanning.value = false
   clearResults()
 }
 
@@ -156,6 +157,7 @@ async function parseInput() {
 
   const requestId = ++parseRequestId
   loading.value = true
+  douyinScanning.value = false
   errorText.value = ''
   bilibiliItem.value = null
   douyinItem.value = null
@@ -200,6 +202,8 @@ async function triggerDouyinCommentScan() {
     return
   }
 
+  parseRequestId++
+  loading.value = false
   errorText.value = ''
   bilibiliItem.value = null
   xhsItem.value = null
@@ -212,6 +216,12 @@ async function triggerDouyinCommentScan() {
   await nextTick()
   await douyinResultRef.value?.scanCommentImages(raw)
 }
+
+onDeactivated(() => {
+  showSupportedModal.value = false
+  showBiliLogin.value = false
+  showDouyinLogin.value = false
+})
 
 function goToWechat() {
   showSupportedModal.value = false

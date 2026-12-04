@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { PlayCircleOutline } from '@vicons/ionicons5'
 import { LogFrontend } from '../../wailsjs/go/main/App'
@@ -10,46 +10,67 @@ const props = defineProps<{
   class?: string
 }>()
 
+const MAX_CACHE_ENTRIES = 500
+
 const store = useAppStore()
 const hasError = ref(false)
 const isLoading = ref(true)
 const isVisible = ref(false)
+let loadRAF: number | null = null
 
-// Global image cache - MODULE LEVEL, persists across all component instances
+// Bounded global cache for successfully loaded proxied image URLs only.
+// Transient errors are not permanently cached so retries / late token init recover cleanly.
 const globalImageCache = (() => {
   const key = '__proxied_image_cache__'
-  if (!(window as any)[key]) {
-    (window as any)[key] = new Map<string, 'loading' | 'loaded' | 'error'>()
+  if (!(window as unknown as Record<string, unknown>)[key]) {
+    ;(window as unknown as Record<string, unknown>)[key] = new Set<string>()
   }
-  return (window as any)[key] as Map<string, 'loading' | 'loaded' | 'error'>
+  return (window as unknown as Record<string, unknown>)[key] as Set<string>
 })()
 
-// Both values describe the currently running internal API. A newly committed
-// settings port is not effective until the application restarts.
-const apiPort = computed(() => {
-  return store.appInfo?.apiPort || 18899
-})
+function rememberLoaded(url: string) {
+  if (!url) return
+  if (globalImageCache.has(url)) return
+  if (globalImageCache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = globalImageCache.values().next().value
+    if (oldest !== undefined) {
+      globalImageCache.delete(oldest)
+    }
+  }
+  globalImageCache.add(url)
+}
 
+function cancelPendingReveal() {
+  if (loadRAF !== null) {
+    cancelAnimationFrame(loadRAF)
+    loadRAF = null
+  }
+}
+
+// Wait until runtime appInfo is available so requests always include the
+// internal API port and per-process auth token instead of failing with 401.
+const apiPort = computed(() => store.appInfo?.apiPort || 18899)
 const apiToken = computed(() => store.appInfo?.apiToken || '')
 
 const proxiedSrc = computed(() => {
-  if (!props.src) return ''
+  if (!props.src || !store.appInfo) return ''
   const tokenParam = apiToken.value ? `&token=${encodeURIComponent(apiToken.value)}` : ''
   return `http://127.0.0.1:${apiPort.value}/api/proxy-image?url=${encodeURIComponent(props.src)}${tokenParam}`
 })
 
-function initFromCache() {
-  if (!proxiedSrc.value) return
+function syncStateForSrc(url: string) {
+  cancelPendingReveal()
+  if (!url) {
+    isLoading.value = true
+    hasError.value = false
+    isVisible.value = false
+    return
+  }
 
-  const status = globalImageCache.get(proxiedSrc.value)
-  if (status === 'loaded') {
+  if (globalImageCache.has(url)) {
     isLoading.value = false
     hasError.value = false
     isVisible.value = true
-  } else if (status === 'error') {
-    isLoading.value = false
-    hasError.value = true
-    isVisible.value = false
   } else {
     isLoading.value = true
     hasError.value = false
@@ -58,35 +79,43 @@ function initFromCache() {
 }
 
 watch(
-  () => props.src,
-  (newSrc) => {
-    if (newSrc) {
-      initFromCache()
-    }
+  proxiedSrc,
+  (url) => {
+    syncStateForSrc(url)
   },
   { immediate: true }
 )
 
 function handleError() {
+  cancelPendingReveal()
   hasError.value = true
   isLoading.value = false
   isVisible.value = false
   if (proxiedSrc.value) {
-    globalImageCache.set(proxiedSrc.value, 'error')
+    globalImageCache.delete(proxiedSrc.value)
   }
-  LogFrontend(`[ProxiedImage] ERROR: ${props.src.substring(0, 60)}...`)
+  Promise.resolve(LogFrontend(`[ProxiedImage] ERROR: ${props.src.substring(0, 60)}...`)).catch(() => {})
 }
 
 function handleLoad() {
+  const loadedUrl = proxiedSrc.value
   isLoading.value = false
   hasError.value = false
-  if (proxiedSrc.value) {
-    globalImageCache.set(proxiedSrc.value, 'loaded')
+  if (loadedUrl) {
+    rememberLoaded(loadedUrl)
   }
-  requestAnimationFrame(() => {
-    isVisible.value = true
+  cancelPendingReveal()
+  loadRAF = requestAnimationFrame(() => {
+    loadRAF = null
+    if (proxiedSrc.value === loadedUrl) {
+      isVisible.value = true
+    }
   })
 }
+
+onUnmounted(() => {
+  cancelPendingReveal()
+})
 </script>
 
 <template>

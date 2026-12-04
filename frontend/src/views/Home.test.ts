@@ -392,4 +392,42 @@ describe('Home.vue unified link downloader', () => {
     expect(document.body.textContent).toContain('当前支持的解析平台')
     expect(document.body.textContent).toContain('微信视频号')
   })
+
+  it('keeps Bilibili PartSelector open after lazy GetBilibiliVideoInfoWithAllParts updates videoInfo', async () => {
+    const initialMultiPart: BilibiliVideo = {
+      bv: 'BV1multipart',
+      av: '12345',
+      title: '多P教程合集',
+      cover: '',
+      author: 'UP主',
+      duration: 600,
+      desc: '',
+      contentType: 'video',
+      streams: [{ quality: 80, qualityName: '1080P 高清', format: 'mp4', size: 1024, videoUrl: 'https://cdn.example/v.m4s', audioUrl: 'https://cdn.example/a.m4s' }],
+      parts: [
+        { cid: 1, page: 1, partName: '第一讲', duration: 300 },
+        { cid: 2, page: 2, partName: '第二讲', duration: 300 },
+      ],
+    }
+    const expandedMultiPart: BilibiliVideo = {
+      ...initialMultiPart,
+      parts: [
+        { cid: 1, page: 1, partName: '第一讲', duration: 300, streams: [{ quality: 80, qualityName: '1080P 高清', format: 'mp4', size: 512, videoUrl: 'https://cdn.example/v1.m4s', audioUrl: 'https://cdn.example/a1.m4s' }] },
+        { cid: 2, page: 2, partName: '第二讲', duration: 300, streams: [{ quality: 80, qualityName: '1080P 高清', format: 'mp4', size: 512, videoUrl: 'https://cdn.example/v2.m4s', audioUrl: 'https://cdn.example/a2.m4s' }] },
+      ],
+    }
+    mocks.app.GetBilibiliVideoInfo.mockResolvedValue(initialMultiPart)
+    mocks.app.GetBilibiliVideoInfoWithAllParts.mockResolvedValue(expandedMultiPart)
+
+    const wrapper = mountHome()
+    await enterAndParse(wrapper, 'https://www.bilibili.com/video/BV1multipart')
+
+    const selectPartBtn = wrapper.findAll('button').find((b) => b.text().includes('选择分P下载'))
+    expect(selectPartBtn).toBeDefined()
+    await selectPartBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.app.GetBilibiliVideoInfoWithAllParts).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.part-selector-stub').attributes('data-show')).toBe('true')
+  })
 })

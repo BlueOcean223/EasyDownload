@@ -46,7 +46,6 @@ const emit = defineEmits<{
 }>()
 
 const selectedParts = ref<number[]>([])
-const selectAll = ref(false)
 const localSelectedQuality = ref<number | null>(null)
 
 // Reset selection when modal opens
@@ -56,7 +55,6 @@ watch(() => props.show, (newVal) => {
     selectedParts.value = isExtended.value && !isGongfang.value && currentIndex >= 0 && currentIndex < props.parts.length
       ? [currentIndex]
       : []
-    selectAll.value = false
     // Initialize local quality from prop
     if (isGongfang.value) {
       localSelectedQuality.value = null
@@ -77,19 +75,17 @@ watch(localSelectedQuality, (newVal) => {
   }
 })
 
-// Watch selectAll changes
-watch(selectAll, (newVal) => {
-  if (newVal) {
+const selectAll = computed(() =>
+  props.parts.length > 0 && selectedParts.value.length === props.parts.length
+)
+
+function handleToggleSelectAll(checked: boolean) {
+  if (checked) {
     selectedParts.value = props.parts.map((_, index) => index)
-  } else if (selectedParts.value.length === props.parts.length) {
+  } else {
     selectedParts.value = []
   }
-})
-
-// Watch selectedParts to update selectAll
-watch(selectedParts, (newVal) => {
-  selectAll.value = newVal.length === props.parts.length && props.parts.length > 0
-}, { deep: true })
+}
 
 // Quality options for selector
 const qualityOptions = computed(() => {
@@ -223,8 +219,8 @@ function formatDuration(seconds: number) {
 }
 
 function formatFileSize(bytes?: number | null) {
-  if (!bytes || bytes <= 0) return '-'
-  const units = ['B', 'KB', 'MB', 'GB']
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '-'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
   let unitIndex = 0
   let size = bytes
   while (size >= 1024 && unitIndex < units.length - 1) {
@@ -363,7 +359,7 @@ const getRowKey = (row: BilibiliPart & { index: number }) => row.index
         <!-- Quality selector and selection info -->
         <div class="mb-3 flex items-center justify-between flex-wrap gap-2">
           <div class="flex items-center gap-3">
-            <NCheckbox v-model:checked="selectAll">
+            <NCheckbox :checked="selectAll" @update:checked="handleToggleSelectAll">
               全选
             </NCheckbox>
             

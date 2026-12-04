@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { NModal, NCard, NButton, NSpace, NCheckbox, NRadioGroup, NRadio } from 'naive-ui'
+import { NModal, NCard, NButton, NSpace, NCheckbox, NRadioGroup, NRadio, useMessage } from 'naive-ui'
 import { useAppStore } from '@/stores/app'
+import { getErrorMessage } from '@/utils/errors'
 
 const props = defineProps<{
   show: boolean
@@ -12,32 +13,45 @@ const emit = defineEmits<{
 }>()
 
 const store = useAppStore()
+const message = useMessage()
 
 const selectedAction = ref<'exit' | 'minimize'>('minimize')
 const rememberChoice = ref(false)
+const submitting = ref(false)
 
 // Reset state when dialog opens
 watch(() => props.show, (newVal) => {
   if (newVal) {
     selectedAction.value = store.closeAction || 'minimize'
     rememberChoice.value = false
+    submitting.value = false
   }
 })
 
 async function handleConfirm() {
-  // Save preference if "remember" is checked
-  if (rememberChoice.value) {
-    await store.setCloseBehavior(selectedAction.value)
+  if (submitting.value) return
+  submitting.value = true
+  try {
+    // Save preference if "remember" is checked; never trap window close if saving fails.
+    if (rememberChoice.value) {
+      try {
+        await store.setCloseBehavior(selectedAction.value)
+      } catch (e) {
+        message.warning(getErrorMessage(e, '保存关闭偏好失败，将继续执行关闭操作'))
+      }
+    }
+
+    emit('update:show', false)
+    await store.requestAppClose(selectedAction.value)
+  } catch (e) {
+    message.error(getErrorMessage(e, '执行关闭操作失败'))
+  } finally {
+    submitting.value = false
   }
-  
-  // Close dialog
-  emit('update:show', false)
-  
-  // Perform the action
-  await store.requestAppClose(selectedAction.value)
 }
 
 function handleCancel() {
+  if (submitting.value) return
   emit('update:show', false)
 }
 </script>
@@ -78,8 +92,8 @@ function handleCancel() {
       
       <template #footer>
         <NSpace justify="end">
-          <NButton @click="handleCancel">取消</NButton>
-          <NButton type="primary" @click="handleConfirm">确定</NButton>
+          <NButton :disabled="submitting" @click="handleCancel">取消</NButton>
+          <NButton type="primary" :loading="submitting" @click="handleConfirm">确定</NButton>
         </NSpace>
       </template>
     </NCard>

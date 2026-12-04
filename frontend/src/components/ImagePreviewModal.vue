@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onDeactivated, onUnmounted } from 'vue'
 import { CloseOutline, ChevronBackOutline, ChevronForwardOutline, PlayCircleOutline } from '@vicons/ionicons5'
 import type { DouyinImage } from '@/types'
 import { useAppStore } from '@/stores/app'
@@ -54,11 +54,18 @@ function getProxiedMediaUrl(url: string) {
 
 watch(() => props.show, (newVal) => {
   if (newVal) {
-    currentIndex.value = props.startIndex || 0
+    const maxIdx = Math.max(0, props.images.length - 1)
+    const rawStart = props.startIndex ?? 0
+    currentIndex.value = Math.min(Math.max(0, rawStart), maxIdx)
     preloadImages()
     document.body.style.overflow = 'hidden'
   } else {
     document.body.style.overflow = ''
+    if (tipTimer) {
+      clearTimeout(tipTimer)
+      tipTimer = null
+    }
+    showTip.value = false
   }
 }, { immediate: true })
 
@@ -92,15 +99,21 @@ function next() {
 
 function handleKeydown(e: KeyboardEvent) {
   if (!props.show) return
-  
+
   switch (e.key) {
     case 'Escape':
+      e.preventDefault()
+      e.stopPropagation()
       close()
       break
     case 'ArrowLeft':
+      e.preventDefault()
+      e.stopPropagation()
       prev()
       break
     case 'ArrowRight':
+      e.preventDefault()
+      e.stopPropagation()
       next()
       break
   }
@@ -128,9 +141,24 @@ onMounted(() => {
   window.addEventListener('keydown', handleKeydown)
 })
 
+onDeactivated(() => {
+  if (props.show) {
+    close()
+  }
+  document.body.style.overflow = ''
+  if (tipTimer) {
+    clearTimeout(tipTimer)
+    tipTimer = null
+  }
+})
+
 onUnmounted(() => {
   window.removeEventListener('keydown', handleKeydown)
   document.body.style.overflow = ''
+  if (tipTimer) {
+    clearTimeout(tipTimer)
+    tipTimer = null
+  }
 })
 </script>
 

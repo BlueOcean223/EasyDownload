@@ -379,27 +379,26 @@ export const useAppStore = defineStore('app', () => {
     return !current || compareTaskVersions(next, current) > 0
   }
 
-  function acceptDownloadTaskVersion(task: DownloadTask) {
-    const next = taskVersion(task)
-    if (!isNewerTaskVersion(next, downloadTaskVersions.get(task.id))) return false
-    downloadTaskVersions.set(task.id, next)
-    return true
-  }
-
-  function markerAllows(task: DownloadTask) {
-    const marker = downloadTerminalStatuses.get(task.id)
+  function markerAllowsVersion(taskId: string, next: DownloadTaskVersion) {
+    const marker = downloadTerminalStatuses.get(taskId)
     if (!marker) return true
-    const next = taskVersion(task)
     // A removed marker fences the whole task object, including all of its
     // execution generations. Only a new manager-assigned instance may reuse
     // the same public ID. Other terminal states may be superseded by retry or
     // resume on a later execution generation of the same instance.
-    if (next.instance > marker.instance ||
-      (next.instance === marker.instance && marker.status !== 'removed' && next.generation > marker.generation)) {
-      downloadTerminalStatuses.delete(task.id)
-      return true
-    }
-    return false
+    return next.instance > marker.instance ||
+      (next.instance === marker.instance && marker.status !== 'removed' && next.generation > marker.generation)
+  }
+
+  function acceptDownloadTask(task: DownloadTask) {
+    const next = taskVersion(task)
+    // Pure validation first so a rejected stale/terminal snapshot never
+    // mutates downloadTaskVersions or clears terminal markers.
+    if (!isNewerTaskVersion(next, downloadTaskVersions.get(task.id))) return false
+    if (!markerAllowsVersion(task.id, next)) return false
+    downloadTaskVersions.set(task.id, next)
+    downloadTerminalStatuses.delete(task.id)
+    return true
   }
 
   function markTerminal(task: DownloadTask, status: DownloadTerminalMarker['status']) {
@@ -408,13 +407,16 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function upsertDownload(task: DownloadTask) {
-    if (!acceptDownloadTaskVersion(task) || !markerAllows(task)) return false
+    if (!acceptDownloadTask(task)) return false
     replaceDownload(task)
+    if (!isActiveDownloadStatus(task.status)) {
+      markTerminal(task, task.status)
+    }
     return true
   }
 
   function applyTerminalDownload(task: DownloadTask, fallbackStatus: DownloadTask['status']) {
-    if (!acceptDownloadTaskVersion(task) || !markerAllows(task)) return false
+    if (!acceptDownloadTask(task)) return false
     const terminalTask = isActiveDownloadStatus(task.status)
       ? { ...task, status: fallbackStatus }
       : task
@@ -425,7 +427,7 @@ export const useAppStore = defineStore('app', () => {
 
   function applyDownloadStart(task: DownloadTask) {
     const previous = downloadTaskVersions.get(task.id)
-    if (!acceptDownloadTaskVersion(task) || !markerAllows(task)) return false
+    if (!acceptDownloadTask(task)) return false
     if (previous && (task.instance > previous.instance ||
       (task.instance === previous.instance && task.generation > previous.generation))) {
       clearDownloadStopOperation(task.id)
@@ -466,7 +468,7 @@ export const useAppStore = defineStore('app', () => {
     // the task it restarted, so merge that one task and never prune or replace
     // unrelated IDs from the full-list response.
     const task = tasks.find(item => item.id === restartedTaskId)
-    if (!task || !acceptDownloadTaskVersion(task) || !markerAllows(task)) return
+    if (!task || !acceptDownloadTask(task)) return
     replaceDownload(task)
     if (!isActiveDownloadStatus(task.status)) {
       markTerminal(task, task.status)
@@ -595,6 +597,8 @@ export const useAppStore = defineStore('app', () => {
     const eventPayloadVersion = event.task ? taskVersion(event.task) : undefined
     const hasMatchingPayload = event.task != null && eventPayloadVersion != null &&
       compareTaskVersions(eventPayloadVersion, eventTaskVersion) === 0
+    const nextStatus = event.resultStatus ?? task?.status
+    const clearStaleError = !event.error && (nextStatus === 'completed' || nextStatus === 'paused' || nextStatus === 'canceled')
     const terminalTask: DownloadTask | undefined = hasMatchingPayload
       ? event.task!
       : task
@@ -603,9 +607,10 @@ export const useAppStore = defineStore('app', () => {
             instance: eventTaskVersion.instance,
             generation: eventTaskVersion.generation,
             revision: eventTaskVersion.revision,
-            status: event.resultStatus ?? task.status,
-            lastErrorDetail: event.error ?? task.lastErrorDetail,
-            error: event.error?.message ?? task.error,
+            status: nextStatus ?? task.status,
+            speed: 0,
+            lastErrorDetail: clearStaleError ? undefined : (event.error ?? task.lastErrorDetail),
+            error: clearStaleError ? '' : (event.error?.message ?? task.error),
             executionState: 'finished'
           }
         : undefined
@@ -752,6 +757,19 @@ export const useAppStore = defineStore('app', () => {
         douyinCliAvailable.value = true
       }
     })
+  }
+
+  function disposeListeners() {
+    while (eventUnsubscribers.length > 0) {
+      const unsubscribe = eventUnsubscribers.pop()
+      try {
+        unsubscribe?.()
+      } catch {
+        // Ignore teardown errors outside runtime
+      }
+    }
+    listenersReady = false
+    detectionListenerReady = false
   }
 
   async function toggleProxy() {
@@ -984,6 +1002,7 @@ export const useAppStore = defineStore('app', () => {
 
     // Actions
     initApp,
+    disposeListeners,
     toggleProxy,
     installCertificate,
     uninstallCertificate,

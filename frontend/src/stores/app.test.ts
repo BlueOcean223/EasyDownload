@@ -779,4 +779,37 @@ describe('app store', () => {
     expect(store.settingsDiagnostic).toBeNull()
     expect(store.settingsWarnings).toHaveLength(1)
   })
+
+  it('does not poison task version fence when rejecting a late event on a terminal task', async () => {
+    const store = useAppStore()
+    await store.initApp()
+
+    // Generation 1 finishes at revision 10.
+    emit('download:start', downloadTask('t-fence', 'running', 10, 1, 5, 1))
+    emit('download:complete', downloadTask('t-fence', 'completed', 100, 1, 10, 1))
+    expect(store.downloads.find(t => t.id === 't-fence')?.status).toBe('completed')
+
+    // Late progress event from generation 1 with HIGHER revision 99 must be rejected
+    // AND must NOT poison downloadTaskVersions with revision 99.
+    emit('download:progress', downloadTask('t-fence', 'running', 50, 1, 99, 1))
+    expect(store.downloads.find(t => t.id === 't-fence')?.status).toBe('completed')
+
+    // A legitimate generation 2 start at revision 11 must still be accepted cleanly.
+    emit('download:start', downloadTask('t-fence', 'running', 0, 2, 11, 1))
+    expect(store.downloads.find(t => t.id === 't-fence')?.status).toBe('running')
+    expect(store.downloads.find(t => t.id === 't-fence')?.generation).toBe(2)
+  })
+
+  it('marks terminal download:progress snapshots so late active progress cannot reopen them', async () => {
+    const store = useAppStore()
+    await store.initApp()
+
+    emit('download:start', downloadTask('t-term-prog', 'running', 20, 1, 1, 1))
+    emit('download:progress', downloadTask('t-term-prog', 'completed', 100, 1, 5, 1))
+    expect(store.downloads.find(t => t.id === 't-term-prog')?.status).toBe('completed')
+
+    // A stale active progress snapshot with higher revision in the same generation must not reopen completed.
+    emit('download:progress', downloadTask('t-term-prog', 'running', 95, 1, 6, 1))
+    expect(store.downloads.find(t => t.id === 't-term-prog')?.status).toBe('completed')
+  })
 })

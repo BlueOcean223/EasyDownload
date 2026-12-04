@@ -12,6 +12,7 @@ import {
 } from '../../wailsjs/go/main/App'
 import QRCode from 'qrcode'
 import ProxiedImage from '@/components/ProxiedImage.vue'
+import { getErrorMessage } from '@/utils/errors'
 
 const props = defineProps<{
   show: boolean
@@ -31,20 +32,28 @@ const userInfo = ref<BilibiliUserInfo | null>(null)
 const pollTimer = ref<number | null>(null)
 const qrStatus = ref<'loading' | 'ready' | 'scanned' | 'expired' | 'success'>('loading')
 const logoutSuccess = ref(false)
+let modalSessionId = 0
+
+function isSessionActive(sessionId: number) {
+  return sessionId === modalSessionId && props.show
+}
 
 // Check if already logged in
-async function checkLoginStatus() {
+async function checkLoginStatus(sessionId: number) {
   try {
     // Use HasBilibiliSessData instead of GetBilibiliSessData for security
     // This only checks if credentials exist without exposing the actual value
     const hasSessData = await HasBilibiliSessData()
+    if (!isSessionActive(sessionId)) return false
     if (hasSessData) {
       const info = await GetBilibiliUserInfo()
+      if (!isSessionActive(sessionId)) return false
       if (info && info.isLogin) {
         userInfo.value = info
         return true
       }
     }
+    userInfo.value = null
   } catch (e) {
     console.error('Failed to check login status:', e)
   }
@@ -52,18 +61,21 @@ async function checkLoginStatus() {
 }
 
 // Generate QR code
-async function generateQRCode() {
+async function generateQRCode(existingSessionId?: number) {
+  const sessionId = existingSessionId ?? ++modalSessionId
+  stopPolling()
   loading.value = true
   qrStatus.value = 'loading'
   qrCodeImage.value = ''
   logoutSuccess.value = false
-  
+
   try {
     const qr = await GetBilibiliQRCode()
+    if (!isSessionActive(sessionId)) return
     qrCodeData.value = qr
-    
+
     // Generate QR code image
-    qrCodeImage.value = await QRCode.toDataURL(qr.url, {
+    const dataUrl = await QRCode.toDataURL(qr.url, {
       width: 200,
       margin: 2,
       color: {
@@ -71,39 +83,57 @@ async function generateQRCode() {
         light: '#ffffff'
       }
     })
-    
+    if (!isSessionActive(sessionId)) return
+    qrCodeImage.value = dataUrl
+
     qrStatus.value = 'ready'
-    
+
     // Start polling
-    startPolling()
-  } catch (e: any) {
-    message.error(e.message || '生成二维码失败')
+    startPolling(sessionId)
+  } catch (e) {
+    if (!isSessionActive(sessionId)) return
+    message.error(getErrorMessage(e, '生成二维码失败'))
     qrStatus.value = 'expired'
   } finally {
-    loading.value = false
+    if (sessionId === modalSessionId) {
+      loading.value = false
+    }
   }
 }
 
 // Poll QR code status
-function startPolling() {
+function startPolling(sessionId: number) {
   stopPolling()
-  
+  let inFlight = false
+  let consecutiveErrors = 0
+
   pollTimer.value = window.setInterval(async () => {
-    if (!qrCodeData.value) return
-    
+    if (!isSessionActive(sessionId)) {
+      stopPolling()
+      return
+    }
+    if (inFlight || !qrCodeData.value) return
+    inFlight = true
+
     try {
       const status = await PollBilibiliQRCode(qrCodeData.value.qrcodeKey)
-      
+      if (!isSessionActive(sessionId)) {
+        stopPolling()
+        return
+      }
+      consecutiveErrors = 0
+
       switch (status.code) {
-        case 0: // Success
+        case 0: { // Success
           qrStatus.value = 'success'
           stopPolling()
           message.success('登录成功')
-          // Fetch user info
           const info = await GetBilibiliUserInfo()
+          if (!isSessionActive(sessionId)) return
           userInfo.value = info
           emit('login', info)
           break
+        }
         case 86090: // Scanned, waiting confirm
           qrStatus.value = 'scanned'
           break
@@ -116,57 +146,78 @@ function startPolling() {
           break
       }
     } catch (e) {
+      if (!isSessionActive(sessionId)) {
+        stopPolling()
+        return
+      }
       console.error('Poll error:', e)
+      consecutiveErrors++
+      if (consecutiveErrors >= 3) {
+        stopPolling()
+        qrStatus.value = 'expired'
+        message.error(getErrorMessage(e, '检查扫码状态失败，请刷新重试'))
+      }
+    } finally {
+      inFlight = false
     }
   }, 2000)
 }
 
 function stopPolling() {
-  if (pollTimer.value) {
+  if (pollTimer.value !== null) {
     clearInterval(pollTimer.value)
     pollTimer.value = null
   }
 }
 
 async function handleLogout() {
+  modalSessionId++
+  stopPolling()
   try {
     await BilibiliLogout()
     userInfo.value = null
     logoutSuccess.value = true
     emit('logout')
-  } catch (e: any) {
-    message.error(e.message || '退出失败')
+  } catch (e) {
+    message.error(getErrorMessage(e, '退出失败'))
   }
 }
 
 function close() {
+  modalSessionId++
   stopPolling()
   emit('update:show', false)
+}
+
+async function openModalSession() {
+  const sessionId = ++modalSessionId
+  stopPolling()
+  logoutSuccess.value = false
+  const isLoggedIn = await checkLoginStatus(sessionId)
+  if (!isSessionActive(sessionId)) return
+  if (!isLoggedIn) {
+    await generateQRCode(sessionId)
+  }
 }
 
 // Watch show prop
 watch(() => props.show, async (newVal) => {
   if (newVal) {
-    logoutSuccess.value = false
-    const isLoggedIn = await checkLoginStatus()
-    if (!isLoggedIn) {
-      generateQRCode()
-    }
+    await openModalSession()
   } else {
+    modalSessionId++
     stopPolling()
   }
 })
 
 onMounted(async () => {
   if (props.show) {
-    const isLoggedIn = await checkLoginStatus()
-    if (!isLoggedIn) {
-      generateQRCode()
-    }
+    await openModalSession()
   }
 })
 
 onUnmounted(() => {
+  modalSessionId++
   stopPolling()
 })
 
@@ -236,7 +287,7 @@ function getVipLabel(userInfo: BilibiliUserInfo): string {
         <p class="text-sm text-text-secondary mb-4">
           您已成功退出B站账号
         </p>
-        <NButton type="primary" @click="generateQRCode">
+        <NButton type="primary" @click="generateQRCode()">
           重新登录
         </NButton>
       </div>
@@ -249,39 +300,41 @@ function getVipLabel(userInfo: BilibiliUserInfo): string {
         
         <!-- QR Code -->
         <div class="qr-container relative inline-block mb-4">
-          <div v-if="loading" class="qr-placeholder w-[200px] h-[200px] flex items-center justify-center bg-tertiary rounded">
-            <NSpin size="large" />
+          <div class="relative w-[200px] h-[200px]">
+            <div v-if="loading" class="qr-placeholder w-full h-full flex items-center justify-center bg-tertiary rounded">
+              <NSpin size="large" />
+            </div>
+            <template v-else>
+              <img
+                v-if="qrCodeImage"
+                :src="qrCodeImage"
+                alt="QR Code"
+                class="w-full h-full rounded"
+                :class="{ 'opacity-30': qrStatus === 'expired' || qrStatus === 'scanned' }"
+              />
+
+              <!-- Overlay for expired/scanned -->
+              <div
+                v-if="qrStatus === 'expired'"
+                class="absolute inset-0 flex flex-col items-center justify-center bg-black/60 rounded"
+              >
+                <p class="text-white mb-2">二维码已过期</p>
+                <NButton size="small" @click="generateQRCode()">
+                  <template #icon>
+                    <RefreshOutline class="w-4 h-4" />
+                  </template>
+                  刷新
+                </NButton>
+              </div>
+
+              <div
+                v-if="qrStatus === 'scanned'"
+                class="absolute inset-0 flex items-center justify-center bg-black/60 rounded"
+              >
+                <p class="text-white">请在手机上确认登录</p>
+              </div>
+            </template>
           </div>
-          <template v-else>
-            <img 
-              v-if="qrCodeImage" 
-              :src="qrCodeImage" 
-              alt="QR Code"
-              class="rounded"
-              :class="{ 'opacity-30': qrStatus === 'expired' || qrStatus === 'scanned' }"
-            />
-            
-            <!-- Overlay for expired/scanned -->
-            <div 
-              v-if="qrStatus === 'expired'" 
-              class="absolute inset-0 flex flex-col items-center justify-center bg-black/50 rounded"
-            >
-              <p class="text-white mb-2">二维码已过期</p>
-              <NButton size="small" @click="generateQRCode">
-                <template #icon>
-                  <RefreshOutline class="w-4 h-4" />
-                </template>
-                刷新
-              </NButton>
-            </div>
-            
-            <div 
-              v-if="qrStatus === 'scanned'" 
-              class="absolute inset-0 flex items-center justify-center bg-black/50 rounded"
-            >
-              <p class="text-white">请在手机上确认登录</p>
-            </div>
-          </template>
         </div>
 
         <!-- Status text -->

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, onActivated, onBeforeUnmount, watch, nextTick } from 'vue'
 import { ImagesOutline, PlayCircleOutline } from '@vicons/ionicons5'
 import ProxiedImage from './ProxiedImage.vue'
 import type { DouyinImage } from '@/types'
@@ -55,9 +55,15 @@ const { totalHeight, rowHeight, visibleItems, handleScroll, resetScroll } = useV
 )
 
 function updateContainerSize() {
-  if (containerRef.value) {
-    containerWidth.value = containerRef.value.clientWidth
-    containerHeight.value = containerRef.value.clientHeight
+  if (!containerRef.value) return
+  const width = containerRef.value.clientWidth
+  const height = containerRef.value.clientHeight
+  // Ignore 0x0 measurements while hidden inside <keep-alive> so the grid doesn't blank out.
+  if (width > 0) {
+    containerWidth.value = width
+  }
+  if (height > 0) {
+    containerHeight.value = height
   }
 }
 
@@ -82,6 +88,13 @@ watch(() => props.images, () => {
 onMounted(() => {
   window.addEventListener('resize', handleResize)
   updateContainerSize()
+})
+
+onActivated(() => {
+  columnsCount.value = getColumnsCount()
+  nextTick(() => {
+    updateContainerSize()
+  })
 })
 
 onBeforeUnmount(() => {

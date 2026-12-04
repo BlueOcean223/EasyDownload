@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { NAlert, NButton, NEmpty, useMessage } from 'naive-ui'
 import {
   AlertCircleOutline,
@@ -21,10 +21,12 @@ const message = useMessage()
 function pickInitialTab(): QueueTab {
   if (store.pendingDownloads.length > 0) return 'downloading'
   if (store.problemDownloads.length > 0) return 'problems'
-  return 'completed'
+  if (store.completedDownloads.length > 0) return 'completed'
+  return 'downloading'
 }
 
 const activeTab = ref<QueueTab>(pickInitialTab())
+const pendingActionTasks = reactive<Record<string, boolean>>({})
 
 const tabs = computed(() => [
   {
@@ -56,44 +58,36 @@ const currentMode = computed<'downloading' | 'completed' | 'problem'>(() => {
   return 'completed'
 })
 
-async function handlePause(task: DownloadTask) {
+async function runTaskAction(taskId: string, action: () => Promise<void>, fallbackError: string) {
+  if (pendingActionTasks[taskId]) return
+  pendingActionTasks[taskId] = true
   try {
-    await store.pauseDownloadTask(task.id)
+    await action()
   } catch (e) {
-    message.error(getErrorMessage(e, '暂停失败'))
+    message.error(getErrorMessage(e, fallbackError))
+  } finally {
+    delete pendingActionTasks[taskId]
   }
+}
+
+async function handlePause(task: DownloadTask) {
+  await runTaskAction(task.id, () => store.pauseDownloadTask(task.id), '暂停失败')
 }
 
 async function handleResume(task: DownloadTask) {
-  try {
-    await store.resumeDownloadTask(task.id)
-  } catch (e) {
-    message.error(getErrorMessage(e, '恢复失败'))
-  }
+  await runTaskAction(task.id, () => store.resumeDownloadTask(task.id), '恢复失败')
 }
 
 async function handleCancel(task: DownloadTask) {
-  try {
-    await store.cancelDownloadTask(task.id)
-  } catch (e) {
-    message.error(getErrorMessage(e, '取消失败'))
-  }
+  await runTaskAction(task.id, () => store.cancelDownloadTask(task.id), '取消失败')
 }
 
 async function handleRetry(task: DownloadTask) {
-  try {
-    await store.retryDownloadTask(task.id)
-  } catch (e) {
-    message.error(getErrorMessage(e, '重试失败'))
-  }
+  await runTaskAction(task.id, () => store.retryDownloadTask(task.id), '重试失败')
 }
 
 async function handleRemove(task: DownloadTask) {
-  try {
-    await store.removeDownloadTask(task.id)
-  } catch (e) {
-    message.error(getErrorMessage(e, '删除失败'))
-  }
+  await runTaskAction(task.id, () => store.removeDownloadTask(task.id), '删除失败')
 }
 
 async function handleOpenFile(task: DownloadTask) {
@@ -104,14 +98,18 @@ async function handleOpenFile(task: DownloadTask) {
   if (path) {
     try {
       await OpenFile(path)
-    } catch {
-      message.error('打开文件失败')
+    } catch (e) {
+      message.error(getErrorMessage(e, '打开文件失败'))
     }
   }
 }
 
 async function openDownloadFolder() {
-  await store.openFolder()
+  try {
+    await store.openFolder()
+  } catch (e) {
+    message.error(getErrorMessage(e, '打开下载目录失败'))
+  }
 }
 </script>
 
@@ -192,6 +190,7 @@ async function openDownloadFolder() {
             :key="task.id"
             :task="task"
             :stop-operation="store.downloadStopOperations[task.id]"
+            :action-pending="Boolean(pendingActionTasks[task.id])"
             :mode="currentMode"
             @pause="handlePause"
             @resume="handleResume"

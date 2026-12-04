@@ -30,7 +30,6 @@ import AccountHubModal from '@/components/AccountHubModal.vue'
 import CloseConfirmDialog from '@/components/CloseConfirmDialog.vue'
 import {
   Environment,
-  EventsOff,
   EventsOn,
   Quit,
   WindowMinimise,
@@ -48,6 +47,9 @@ const showCloseDialog = ref(false)
 const osPlatform = ref('')
 const displayTheme = ref<'dark' | 'light'>(store.theme)
 let themeTransitioning = false
+let themeFallbackTimer: number | null = null
+let unmounted = false
+const appEventUnsubscribers: Array<() => void> = []
 
 const isMac = computed(() => osPlatform.value === 'darwin')
 const isWindows = computed(() => osPlatform.value === 'windows')
@@ -142,8 +144,20 @@ function closeWindow() {
   }
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  if (!el) return false
+  const tag = el.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  return Boolean(el.isContentEditable)
+}
+
 function handleGlobalKeydown(e: KeyboardEvent) {
-  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
+  if (e.isComposing || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
+  if (showAccountHub.value || showCloseDialog.value) return
+  if (isEditableTarget(e.target)) return
+  if (typeof document !== 'undefined' && document.querySelector('[role="dialog"], .n-modal-mask')) return
+
   if (e.key === '1') {
     e.preventDefault()
     navigateTo('Home')
@@ -164,13 +178,21 @@ async function toggleTheme() {
   const prevTheme = displayTheme.value
   const newTheme: 'dark' | 'light' = prevTheme === 'dark' ? 'light' : 'dark'
 
+  let persistSettled = false
   const persistTheme = () => {
-    void store.setAppTheme(newTheme).catch((err) => {
-      console.error('Failed to persist theme:', err)
-      displayTheme.value = prevTheme
-      document.documentElement.setAttribute('data-theme', prevTheme)
-      syncNativeBackground(prevTheme)
-    })
+    void store
+      .setAppTheme(newTheme)
+      .catch((err) => {
+        console.error('Failed to persist theme:', err)
+        if (!unmounted) {
+          displayTheme.value = prevTheme
+          document.documentElement.setAttribute('data-theme', prevTheme)
+          syncNativeBackground(prevTheme)
+        }
+      })
+      .finally(() => {
+        persistSettled = true
+      })
   }
 
   const prefersReducedMotion =
@@ -185,16 +207,33 @@ async function toggleTheme() {
     return
   }
 
+  const startViewTransition = (document as unknown as {
+    startViewTransition?: (cb: () => void | Promise<void>) => {
+      ready?: Promise<unknown>
+      finished?: Promise<unknown>
+    }
+  }).startViewTransition
+
   // Fallback for webviews without View Transitions API: timed smooth color fade
-  if (!(document as any).startViewTransition) {
+  if (typeof startViewTransition !== 'function') {
     themeTransitioning = true
     document.documentElement.classList.add('theme-fallback-fade')
     displayTheme.value = newTheme
     document.documentElement.setAttribute('data-theme', newTheme)
     persistTheme()
-    window.setTimeout(() => {
+    if (themeFallbackTimer !== null) {
+      window.clearTimeout(themeFallbackTimer)
+    }
+    themeFallbackTimer = window.setTimeout(() => {
+      themeFallbackTimer = null
       document.documentElement.classList.remove('theme-fallback-fade')
-      syncNativeBackground(displayTheme.value)
+      if (!unmounted) {
+        if (persistSettled) {
+          displayTheme.value = store.theme
+          document.documentElement.setAttribute('data-theme', store.theme)
+        }
+        syncNativeBackground(displayTheme.value)
+      }
       themeTransitioning = false
     }, 340)
     return
@@ -203,56 +242,94 @@ async function toggleTheme() {
   themeTransitioning = true
   document.documentElement.classList.add('theme-switching')
 
-  // IMPORTANT: Never await requestAnimationFrame inside startViewTransition —
-  // WebKit pauses frame rendering while the update callback is pending, which
-  // would stall/abort the transition. nextTick() flushes Vue + Naive UI DOM cleanly.
-  const transition = (document as any).startViewTransition(async () => {
+  try {
+    // IMPORTANT: Never await requestAnimationFrame inside startViewTransition —
+    // WebKit pauses frame rendering while the update callback is pending, which
+    // would stall/abort the transition. nextTick() flushes Vue + Naive UI DOM cleanly.
+    const transition = startViewTransition.call(document, async () => {
+      displayTheme.value = newTheme
+      document.documentElement.setAttribute('data-theme', newTheme)
+      await nextTick()
+    })
+
+    // Prevent unhandled rejection warnings when transitions are skipped/aborted.
+    transition?.ready?.catch(() => {})
+
+    // Persist asynchronously so Go IPC / disk write never stalls the animation.
+    persistTheme()
+
+    await transition?.finished
+  } catch {
+    // Fallback cleanly if View Transition throws or aborts mid-fade.
     displayTheme.value = newTheme
     document.documentElement.setAttribute('data-theme', newTheme)
-    await nextTick()
-  })
-
-  // Persist asynchronously so Go IPC / disk write never stalls the animation
-  persistTheme()
-
-  try {
-    await transition.finished
-  } catch {
-    // Ignore aborted transitions (e.g. window resized mid-fade)
+    if (!persistSettled) {
+      persistTheme()
+    }
   } finally {
     document.documentElement.classList.remove('theme-switching')
-    syncNativeBackground(displayTheme.value)
+    if (!unmounted) {
+      if (persistSettled) {
+        displayTheme.value = store.theme
+        document.documentElement.setAttribute('data-theme', store.theme)
+      }
+      syncNativeBackground(displayTheme.value)
+    }
     themeTransitioning = false
   }
 }
 
 onMounted(async () => {
+  // Register listeners synchronously before awaits so unmount always cleans up cleanly.
+  window.addEventListener('keydown', handleGlobalKeydown)
   try {
-    osPlatform.value = (await Environment()).platform
+    appEventUnsubscribers.push(
+      EventsOn('navigate:settings', () => {
+        void router.push({ name: 'Settings' })
+      }),
+      EventsOn('app:beforeClose', () => {
+        showCloseDialog.value = true
+      })
+    )
   } catch {
-    // Fallback for plain browser preview
-    osPlatform.value = /Mac/i.test(navigator.platform) ? 'darwin' : ''
+    // Ignore outside Wails runtime
+  }
+
+  try {
+    const env = await Environment()
+    if (!unmounted) {
+      osPlatform.value = env.platform
+    }
+  } catch {
+    if (!unmounted) {
+      // Fallback for plain browser preview
+      osPlatform.value = /Mac/i.test(navigator.platform) ? 'darwin' : ''
+    }
   }
 
   await store.initApp()
+  if (unmounted) return
   syncNativeBackground(store.theme)
   void accounts.refreshAll()
-
-  window.addEventListener('keydown', handleGlobalKeydown)
-
-  EventsOn('navigate:settings', () => {
-    void router.push({ name: 'Settings' })
-  })
-
-  EventsOn('app:beforeClose', () => {
-    showCloseDialog.value = true
-  })
 })
 
 onUnmounted(() => {
+  unmounted = true
   window.removeEventListener('keydown', handleGlobalKeydown)
-  EventsOff('navigate:settings')
-  EventsOff('app:beforeClose')
+  while (appEventUnsubscribers.length > 0) {
+    const unsubscribe = appEventUnsubscribers.pop()
+    try {
+      unsubscribe?.()
+    } catch {
+      // Ignore teardown errors
+    }
+  }
+  if (themeFallbackTimer !== null) {
+    window.clearTimeout(themeFallbackTimer)
+    themeFallbackTimer = null
+  }
+  document.documentElement.classList.remove('theme-switching', 'theme-fallback-fade')
+  themeTransitioning = false
 })
 </script>
 
@@ -300,7 +377,7 @@ onUnmounted(() => {
             </nav>
 
             <!-- Right: Context Capsules + Theme + Custom Windows Controls -->
-            <div class="flex items-center justify-end gap-2 min-w-0 no-drag">
+            <div class="justify-self-end flex items-center gap-2 min-w-0 no-drag">
               <NTooltip v-if="store.proxyRunning">
                 <template #trigger>
                   <button

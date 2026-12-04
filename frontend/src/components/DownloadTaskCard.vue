@@ -17,6 +17,7 @@ const props = defineProps<{
   task: DownloadTask
   mode?: 'downloading' | 'completed' | 'problem'
   stopOperation?: { reason: DownloadStopReason; error?: TaskError }
+  actionPending?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -83,11 +84,11 @@ const platformMeta = computed(() => {
 })
 
 function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '--'
   if (bytes === 0) return '0 B'
-  if (bytes < 0) return '--'
   const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1)
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
 }
 
@@ -103,7 +104,13 @@ const progressText = computed(() => {
     const sizeText = downloaded.value > 0 ? formatBytes(downloaded.value) : '--'
     return `${completed}/${total} 项 · ${sizeText}`
   }
-  return `${formatBytes(downloaded.value)} / ${formatBytes(totalBytes.value)}`
+  if (totalBytes.value > 0) {
+    return `${formatBytes(downloaded.value)} / ${formatBytes(totalBytes.value)}`
+  }
+  if (downloaded.value > 0) {
+    return formatBytes(downloaded.value)
+  }
+  return '准备中...'
 })
 
 const completedSizeText = computed(() => {
@@ -241,10 +248,6 @@ function getStatusText(status: string) {
               <span>{{ progress.toFixed(1) }}%</span>
             </div>
           </div>
-
-          <div v-if="stopOperation?.error" class="mt-1 text-xs text-warning">
-            {{ stopOperation.error.message }}
-          </div>
         </template>
 
         <!-- Completed / Problem info -->
@@ -271,13 +274,17 @@ function getStatusText(status: string) {
             </template>
           </div>
         </template>
+
+        <div v-if="stopOperation?.error" class="mt-1 text-xs text-warning">
+          {{ stopOperation.error.message }}
+        </div>
       </div>
 
       <!-- Stopping actions -->
       <div v-if="isStopping" class="flex items-center gap-1 flex-shrink-0">
         <NTooltip v-if="stopOperation?.reason === 'pause'">
           <template #trigger>
-            <NButton size="tiny" quaternary circle @click="emit('cancel', task)">
+            <NButton size="tiny" quaternary circle :disabled="actionPending" @click="emit('cancel', task)">
               <CloseOutline class="w-4 h-4" />
             </NButton>
           </template>
@@ -285,7 +292,7 @@ function getStatusText(status: string) {
         </NTooltip>
         <NTooltip v-if="stopOperation?.reason !== 'task_removal'">
           <template #trigger>
-            <NButton size="tiny" quaternary circle @click="emit('remove', task)">
+            <NButton size="tiny" quaternary circle :disabled="actionPending" @click="emit('remove', task)">
               <TrashOutline class="w-4 h-4" />
             </NButton>
           </template>
@@ -297,7 +304,7 @@ function getStatusText(status: string) {
       <div v-else-if="isDownloading" class="flex items-center gap-1 flex-shrink-0">
         <NTooltip v-if="task.status === 'running'">
           <template #trigger>
-            <NButton size="tiny" quaternary circle @click="emit('pause', task)">
+            <NButton size="tiny" quaternary circle :disabled="actionPending" @click="emit('pause', task)">
               <PauseOutline class="w-4 h-4" />
             </NButton>
           </template>
@@ -306,7 +313,7 @@ function getStatusText(status: string) {
 
         <NTooltip v-if="task.status === 'paused'">
           <template #trigger>
-            <NButton size="tiny" quaternary circle @click="emit('resume', task)">
+            <NButton size="tiny" quaternary circle :disabled="actionPending" @click="emit('resume', task)">
               <PlayOutline class="w-4 h-4" />
             </NButton>
           </template>
@@ -315,7 +322,7 @@ function getStatusText(status: string) {
 
         <NTooltip>
           <template #trigger>
-            <NButton size="tiny" quaternary circle @click="emit('cancel', task)">
+            <NButton size="tiny" quaternary circle :disabled="actionPending" @click="emit('cancel', task)">
               <CloseOutline class="w-4 h-4" />
             </NButton>
           </template>
@@ -339,7 +346,7 @@ function getStatusText(status: string) {
 
         <NTooltip>
           <template #trigger>
-            <NButton size="tiny" quaternary circle @click="emit('remove', task)">
+            <NButton size="tiny" quaternary circle :disabled="actionPending" @click="emit('remove', task)">
               <TrashOutline class="w-4 h-4" />
             </NButton>
           </template>
@@ -351,7 +358,7 @@ function getStatusText(status: string) {
       <div v-else class="flex items-center gap-1 flex-shrink-0">
         <NTooltip v-if="task.status === 'failed' && task.lastErrorDetail?.retryable && !isStopping">
           <template #trigger>
-            <NButton size="tiny" quaternary circle @click="emit('retry', task)">
+            <NButton size="tiny" quaternary circle :disabled="actionPending" @click="emit('retry', task)">
               <PlayOutline class="w-4 h-4" />
             </NButton>
           </template>
@@ -359,7 +366,7 @@ function getStatusText(status: string) {
         </NTooltip>
         <NTooltip>
           <template #trigger>
-            <NButton size="tiny" quaternary circle @click="emit('remove', task)">
+            <NButton size="tiny" quaternary circle :disabled="actionPending" @click="emit('remove', task)">
               <TrashOutline class="w-4 h-4" />
             </NButton>
           </template>

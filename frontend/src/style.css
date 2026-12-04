@@ -64,7 +64,9 @@ html.theme-fallback-fade *::after {
 :root {
   color-scheme: dark;
   --bg-canvas: #0a0b0e;
+  --bg-canvas-rgb: 10 11 14;
   --bg-chrome: #0e1015;
+  --bg-chrome-rgb: 14 16 21;
   --bg-surface: #13161c;
   --bg-surface-hover: #181c24;
   --bg-surface-2: #1c2029;
@@ -116,7 +118,9 @@ html.theme-fallback-fade *::after {
 :root[data-theme="light"] {
   color-scheme: light;
   --bg-canvas: #f7f8fa;
+  --bg-canvas-rgb: 247 248 250;
   --bg-chrome: #ffffff;
+  --bg-chrome-rgb: 255 255 255;
   --bg-surface: #ffffff;
   --bg-surface-hover: #f9fafc;
   --bg-surface-2: #eff1f5;

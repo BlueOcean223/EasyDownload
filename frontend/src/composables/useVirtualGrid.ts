@@ -79,7 +79,10 @@ export function useVirtualGrid<T>(
   }
 
   function cleanup() {
-    if (scrollRAF) cancelAnimationFrame(scrollRAF)
+    if (scrollRAF !== null) {
+      cancelAnimationFrame(scrollRAF)
+      scrollRAF = null
+    }
   }
 
   onBeforeUnmount(cleanup)

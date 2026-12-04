@@ -19,13 +19,12 @@ const emit = defineEmits<{
 }>()
 
 const selectedIndices = ref<number[]>([])
-const selectAll = ref(false)
 const scrollContainerRef = ref<HTMLElement | null>(null)
 
-// Grid configuration
+// Grid configuration (4 * 148 + 3 * 12 = 628px, fits cleanly inside 700px modal + scrollbar)
 const COLUMNS = 4
 const GAP = 12
-const ITEM_WIDTH = 158
+const ITEM_WIDTH = 148
 const ITEM_HEIGHT = Math.round(ITEM_WIDTH / (3 / 4))
 const CONTAINER_HEIGHT = 400
 
@@ -44,7 +43,6 @@ const { totalHeight, rowHeight, visibleItems, handleScroll, resetScroll } = useV
 watch(() => props.show, (newVal) => {
   if (newVal) {
     selectedIndices.value = []
-    selectAll.value = false
     resetScroll()
     nextTick(() => {
       if (scrollContainerRef.value) {
@@ -54,18 +52,17 @@ watch(() => props.show, (newVal) => {
   }
 })
 
-// SelectAll logic
-watch(selectAll, (newVal) => {
-  if (newVal) {
+const selectAll = computed(() =>
+  props.images.length > 0 && selectedIndices.value.length === props.images.length
+)
+
+function handleToggleSelectAll(checked: boolean) {
+  if (checked) {
     selectedIndices.value = props.images.map((_, index) => index)
-  } else if (selectedIndices.value.length === props.images.length) {
+  } else {
     selectedIndices.value = []
   }
-})
-
-watch(selectedIndices, (newVal) => {
-  selectAll.value = newVal.length === props.images.length && props.images.length > 0
-}, { deep: true })
+}
 
 const hasSelection = computed(() => selectedIndices.value.length > 0)
 const selectedSet = computed(() => new Set(selectedIndices.value))
@@ -121,7 +118,7 @@ function cancel() {
 
       <template v-else>
         <div class="mb-3 flex items-center justify-between">
-          <NCheckbox v-model:checked="selectAll">全选</NCheckbox>
+          <NCheckbox :checked="selectAll" @update:checked="handleToggleSelectAll">全选</NCheckbox>
           <div v-if="hasSelection" class="text-sm text-text-secondary">
             已选 <span class="text-primary font-medium">{{ selectedIndices.length }}</span> 张
           </div>
@@ -155,7 +152,7 @@ function cancel() {
 
                 <div
                   class="absolute inset-0 flex items-start justify-end p-2 pointer-events-none"
-                  :class="isSelected(item.index) ? 'bg-primary/20' : 'bg-black/0 group-hover:bg-black/10'"
+                  :class="isSelected(item.index) ? 'bg-[var(--accent-soft)]' : 'bg-black/0 group-hover:bg-black/10'"
                 >
                   <div
                     class="w-5 h-5 rounded flex items-center justify-center shadow-sm"

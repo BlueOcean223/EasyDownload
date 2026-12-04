@@ -35,6 +35,9 @@ watch(
   (visible) => {
     if (visible) {
       void accounts.refreshAll()
+    } else {
+      showBilibiliModal.value = false
+      showDouyinModal.value = false
     }
   }
 )

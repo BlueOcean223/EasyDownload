@@ -35,6 +35,7 @@ const store = useAppStore()
 const message = useMessage()
 
 const loading = ref(false)
+const checkingStatus = ref(false)
 const installing = ref(false)
 const cliStatus = ref<DouyinCLIStatus | null>(null)
 const qrCodeImage = ref('')
@@ -42,6 +43,11 @@ const qrStatus = ref<'idle' | 'loading' | 'ready' | 'expired' | 'success'>('idle
 const errorText = ref('')
 const logoutSuccess = ref(false)
 const pollTimer = ref<number | null>(null)
+let modalSessionId = 0
+
+function isSessionActive(sessionId: number) {
+  return sessionId === modalSessionId && props.show
+}
 
 function formatExpiry(raw?: string) {
   if (!raw) return ''
@@ -50,9 +56,11 @@ function formatExpiry(raw?: string) {
   return parsed.toLocaleString()
 }
 
-async function refreshStatus(): Promise<DouyinCLIStatus | null> {
+async function refreshStatus(sessionId: number): Promise<DouyinCLIStatus | null> {
+  checkingStatus.value = true
   try {
     const status = await GetDouyinCLIStatus()
+    if (!isSessionActive(sessionId)) return null
     cliStatus.value = status
     if (status.cliAvailable) {
       store.douyinCliAvailable = true
@@ -65,30 +73,42 @@ async function refreshStatus(): Promise<DouyinCLIStatus | null> {
     }
     return status
   } catch (e) {
+    if (!isSessionActive(sessionId)) return null
     errorText.value = getErrorMessage(e, '检查抖音 CLI 状态失败')
     return null
+  } finally {
+    if (sessionId === modalSessionId) {
+      checkingStatus.value = false
+    }
   }
 }
 
 async function handleInstallCLI() {
+  const sessionId = ++modalSessionId
   installing.value = true
   errorText.value = ''
   try {
     await store.installDouyinCLI()
+    if (!isSessionActive(sessionId)) return
     message.success('抖音 Open CLI 安装成功')
-    const status = await refreshStatus()
-    if (status?.cliAvailable && !status.commentsReady) {
-      await startQRLogin()
+    const status = await refreshStatus(sessionId)
+    if (!isSessionActive(sessionId)) return
+    if (status?.cliAvailable && !status.loggedIn) {
+      await startQRLogin(sessionId)
     }
   } catch (e) {
+    if (!isSessionActive(sessionId)) return
     errorText.value = getErrorMessage(e, '安装抖音 Open CLI 失败')
     message.error(errorText.value)
   } finally {
-    installing.value = false
+    if (sessionId === modalSessionId) {
+      installing.value = false
+    }
   }
 }
 
-async function startQRLogin() {
+async function startQRLogin(existingSessionId?: number) {
+  const sessionId = existingSessionId ?? ++modalSessionId
   stopPolling()
   loading.value = true
   qrStatus.value = 'loading'
@@ -98,10 +118,12 @@ async function startQRLogin() {
 
   try {
     const session = await BeginDouyinLogin()
+    if (!isSessionActive(sessionId)) return
     if (session.loggedIn) {
       qrStatus.value = 'success'
-      const status = await refreshStatus()
-      if (status) {
+      const status = await refreshStatus(sessionId)
+      if (!isSessionActive(sessionId)) return
+      if (status?.commentsReady) {
         emit('login', status)
       }
       return
@@ -109,40 +131,56 @@ async function startQRLogin() {
     if (session.qrImageDataUrl) {
       qrCodeImage.value = session.qrImageDataUrl
     } else if (session.verificationUrl) {
-      qrCodeImage.value = await QRCode.toDataURL(session.verificationUrl, {
+      const dataUrl = await QRCode.toDataURL(session.verificationUrl, {
         width: 220,
         margin: 2,
         color: { dark: '#000000', light: '#ffffff' }
       })
+      if (!isSessionActive(sessionId)) return
+      qrCodeImage.value = dataUrl
     } else {
       throw new Error('未收到抖音登录二维码')
     }
     qrStatus.value = 'ready'
     const intervalMs = Math.max(1500, (session.retryAfterSeconds || 2) * 1000)
-    startPolling(intervalMs)
+    startPolling(intervalMs, sessionId)
   } catch (e) {
+    if (!isSessionActive(sessionId)) return
     errorText.value = getErrorMessage(e, '生成抖音登录二维码失败')
     qrStatus.value = 'expired'
     message.error(errorText.value)
   } finally {
-    loading.value = false
+    if (sessionId === modalSessionId) {
+      loading.value = false
+    }
   }
 }
 
-function startPolling(intervalMs: number) {
+function startPolling(intervalMs: number, sessionId: number) {
   stopPolling()
   let inFlight = false
+  let consecutiveErrors = 0
   pollTimer.value = window.setInterval(async () => {
+    if (!isSessionActive(sessionId)) {
+      stopPolling()
+      return
+    }
     if (inFlight) return
     inFlight = true
     try {
       const result = await PollDouyinLogin()
+      if (!isSessionActive(sessionId)) {
+        stopPolling()
+        return
+      }
+      consecutiveErrors = 0
       if (result.loggedIn) {
         stopPolling()
         qrStatus.value = 'success'
         message.success('抖音 CLI 登录成功')
-        const status = await refreshStatus()
-        if (status) {
+        const status = await refreshStatus(sessionId)
+        if (!isSessionActive(sessionId)) return
+        if (status?.commentsReady) {
           emit('login', status)
         }
       } else if (result.status === 'expired' || result.status === 'failed') {
@@ -150,7 +188,17 @@ function startPolling(intervalMs: number) {
         qrStatus.value = 'expired'
       }
     } catch (e) {
+      if (!isSessionActive(sessionId)) {
+        stopPolling()
+        return
+      }
       console.error('Poll Douyin login error:', e)
+      consecutiveErrors++
+      if (consecutiveErrors >= 3) {
+        stopPolling()
+        qrStatus.value = 'expired'
+        errorText.value = getErrorMessage(e, '检查抖音扫码状态失败，请刷新重试')
+      }
     } finally {
       inFlight = false
     }
@@ -158,38 +206,46 @@ function startPolling(intervalMs: number) {
 }
 
 function stopPolling() {
-  if (pollTimer.value) {
+  if (pollTimer.value !== null) {
     clearInterval(pollTimer.value)
     pollTimer.value = null
   }
 }
 
 async function handleLogout() {
+  const sessionId = ++modalSessionId
   stopPolling()
   errorText.value = ''
   try {
     await DouyinLogout()
+    if (!isSessionActive(sessionId)) return
     logoutSuccess.value = true
-    await refreshStatus()
+    await refreshStatus(sessionId)
+    if (!isSessionActive(sessionId)) return
     emit('logout')
     message.success('已退出抖音 CLI 登录')
   } catch (e) {
+    if (!isSessionActive(sessionId)) return
     errorText.value = getErrorMessage(e, '退出登录失败')
     message.error(errorText.value)
   }
 }
 
 function close() {
+  modalSessionId++
   stopPolling()
   emit('update:show', false)
 }
 
 async function initializeModal() {
+  const sessionId = ++modalSessionId
+  stopPolling()
   errorText.value = ''
   logoutSuccess.value = false
-  const status = await refreshStatus()
-  if (status?.cliAvailable && !status.commentsReady) {
-    await startQRLogin()
+  const status = await refreshStatus(sessionId)
+  if (!isSessionActive(sessionId)) return
+  if (status?.cliAvailable && !status.loggedIn) {
+    await startQRLogin(sessionId)
   }
 }
 
@@ -197,6 +253,7 @@ watch(() => props.show, async (newVal) => {
   if (newVal) {
     await initializeModal()
   } else {
+    modalSessionId++
     stopPolling()
   }
 })
@@ -208,6 +265,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  modalSessionId++
   stopPolling()
 })
 </script>
@@ -226,8 +284,19 @@ onUnmounted(() => {
         {{ errorText }}
       </NAlert>
 
+      <!-- Status loading / check failed -->
+      <div v-if="!cliStatus && checkingStatus" class="text-center w-full py-8">
+        <NSpin size="large" />
+        <p class="text-sm text-text-secondary mt-3">正在检查抖音 CLI 状态...</p>
+      </div>
+
+      <div v-else-if="!cliStatus" class="text-center w-full py-4">
+        <p class="text-sm text-text-secondary mb-4">无法获取抖音 Open CLI 状态，请重试。</p>
+        <NButton type="primary" @click="initializeModal">重试检查</NButton>
+      </div>
+
       <!-- CLI Not Installed -->
-      <div v-if="cliStatus && !cliStatus.cliAvailable" class="text-center w-full py-2">
+      <div v-else-if="!cliStatus.cliAvailable" class="text-center w-full py-2">
         <LogoTiktok class="w-12 h-12 mx-auto mb-3 text-text-secondary" />
         <h3 class="text-base font-semibold mb-2">尚未检测到 douyin-open-cli</h3>
         <p class="text-sm text-text-secondary mb-4">
@@ -241,8 +310,8 @@ onUnmounted(() => {
         </NButton>
       </div>
 
-      <!-- Logged In -->
-      <div v-else-if="cliStatus && cliStatus.commentsReady" class="text-center w-full py-2">
+      <!-- Logged In & Ready -->
+      <div v-else-if="cliStatus.commentsReady" class="text-center w-full py-2">
         <div class="avatar-wrapper mb-3">
           <div class="avatar-container">
             <ProxiedImage
@@ -273,12 +342,27 @@ onUnmounted(() => {
         </p>
       </div>
 
+      <!-- Logged In but Missing Scope or Expired Credentials -->
+      <div v-else-if="cliStatus.loggedIn && !logoutSuccess && qrStatus === 'idle'" class="text-center w-full py-2">
+        <h3 class="text-base font-semibold mb-2">当前抖音登录态缺少评论区权限或已失效</h3>
+        <p v-if="cliStatus.missingScopes && cliStatus.missingScopes.length > 0" class="text-xs text-text-secondary mb-2">
+          缺少权限范围：<code class="font-mono">{{ cliStatus.missingScopes.join(', ') }}</code>
+        </p>
+        <p v-if="cliStatus.credentialStatus" class="text-xs text-text-tertiary mb-4">
+          凭证状态：{{ cliStatus.credentialStatus }}
+        </p>
+        <NSpace justify="center">
+          <NButton type="primary" @click="startQRLogin()">重新扫码授权</NButton>
+          <NButton @click="handleLogout">退出登录</NButton>
+        </NSpace>
+      </div>
+
       <!-- Logout Success -->
       <div v-else-if="logoutSuccess" class="text-center w-full py-2">
         <CheckmarkCircleOutline class="w-14 h-14 mx-auto mb-3 text-success" />
         <h3 class="text-lg font-semibold mb-2">已退出登录</h3>
         <p class="text-sm text-text-secondary mb-4">重新扫码授权后即可继续获取评论区图片</p>
-        <NButton type="primary" @click="startQRLogin">重新扫码登录</NButton>
+        <NButton type="primary" @click="startQRLogin()">重新扫码登录</NButton>
       </div>
 
       <!-- QR Code Login -->
@@ -288,30 +372,32 @@ onUnmounted(() => {
         </p>
 
         <div class="qr-container relative inline-block mb-4">
-          <div v-if="loading" class="w-[220px] h-[220px] flex items-center justify-center bg-tertiary rounded">
-            <NSpin size="large" />
-          </div>
-          <template v-else>
-            <img
-              v-if="qrCodeImage"
-              :src="qrCodeImage"
-              alt="Douyin Login QR Code"
-              class="w-[220px] h-[220px] rounded object-contain"
-              :class="{ 'opacity-30': qrStatus === 'expired' }"
-            />
-            <div
-              v-if="qrStatus === 'expired'"
-              class="absolute inset-0 flex flex-col items-center justify-center bg-black/50 rounded"
-            >
-              <p class="text-white mb-2">二维码已过期</p>
-              <NButton size="small" @click="startQRLogin">
-                <template #icon>
-                  <RefreshOutline class="w-4 h-4" />
-                </template>
-                刷新二维码
-              </NButton>
+          <div class="relative w-[220px] h-[220px]">
+            <div v-if="loading" class="w-full h-full flex items-center justify-center bg-tertiary rounded">
+              <NSpin size="large" />
             </div>
-          </template>
+            <template v-else>
+              <img
+                v-if="qrCodeImage"
+                :src="qrCodeImage"
+                alt="Douyin Login QR Code"
+                class="w-full h-full rounded object-contain"
+                :class="{ 'opacity-30': qrStatus === 'expired' }"
+              />
+              <div
+                v-if="qrStatus === 'expired'"
+                class="absolute inset-0 flex flex-col items-center justify-center bg-black/60 rounded"
+              >
+                <p class="text-white mb-2">二维码已过期</p>
+                <NButton size="small" @click="startQRLogin()">
+                  <template #icon>
+                    <RefreshOutline class="w-4 h-4" />
+                  </template>
+                  刷新二维码
+                </NButton>
+              </div>
+            </template>
+          </div>
         </div>
 
         <p class="text-sm text-text-secondary">

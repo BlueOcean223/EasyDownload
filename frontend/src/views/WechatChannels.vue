@@ -37,9 +37,17 @@ const searchQuery = ref('')
 const downloading = ref<Set<string>>(new Set())
 const selectedQualities = reactive<Record<string, string>>({})
 
-// On-demand MITM setup state (only shown when visiting WeChat Channels)
+// On-demand MITM setup state (only shown when visiting WeChat Channels).
+// Latch onboarding open once shown so completing Step 1 (CA install) keeps Step 2
+// (Start Proxy) visible instead of abruptly unmounting the onboarding card.
 const skippedOnboarding = ref(false)
 const forceShowGuide = ref(false)
+const onboardingLatched = ref(
+  !store.certInstalled &&
+    !store.proxyRunning &&
+    store.detectedVideos.length === 0 &&
+    !store.dontRemindCertWizard
+)
 const installingCert = ref(false)
 const certError = ref('')
 const togglingProxy = ref(false)
@@ -50,7 +58,7 @@ const showMitmOnboarding = computed(() => {
   if (forceShowGuide.value) return true
   if (store.proxyRunning || store.detectedVideos.length > 0) return false
   if (skippedOnboarding.value || store.dontRemindCertWizard) return false
-  return !store.certInstalled
+  return onboardingLatched.value || !store.certInstalled
 })
 
 const proxyPort = computed(() => store.settings?.proxyPort || 8899)
@@ -144,6 +152,8 @@ async function installCertificate() {
   certError.value = ''
   try {
     await store.installCertificate()
+    // Keep onboarding open so the user can proceed directly to Step 2 (Start Proxy).
+    onboardingLatched.value = true
     message.success('CA 证书安装成功')
   } catch (e) {
     const errorMsg = getErrorMessage(e, '证书安装失败')
@@ -208,6 +218,7 @@ async function toggleProxy() {
     await store.toggleProxy()
     if (store.proxyRunning) {
       forceShowGuide.value = false
+      onboardingLatched.value = false
       message.success('视频号本地代理已启动')
     } else {
       message.info('视频号本地代理已停止')
@@ -221,17 +232,18 @@ async function toggleProxy() {
 
 function skipGuideForSession() {
   forceShowGuide.value = false
+  onboardingLatched.value = false
   skippedOnboarding.value = true
 }
 
 async function dontRemindGuide() {
   try {
     await store.setDontRemindCertWizard(true)
-  } catch (e) {
-    console.error('Failed to update dontRemindCertWizard:', e)
-  } finally {
     forceShowGuide.value = false
+    onboardingLatched.value = false
     skippedOnboarding.value = true
+  } catch (e) {
+    message.error(getErrorMessage(e, '保存设置失败'))
   }
 }
 
@@ -614,6 +626,7 @@ async function clearAll() {
                     type="primary"
                     size="tiny"
                     :loading="downloading.has(video.id)"
+                    :disabled="!getSelectedQuality(video)"
                     @click.stop="downloadVideo(video)"
                   >
                     <template #icon>

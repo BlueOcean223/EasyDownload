@@ -164,6 +164,10 @@ async function installCert() {
 }
 
 async function uninstallCert() {
+  if (store.proxyRunning) {
+    message.warning('请先停止代理服务再卸载 CA 证书')
+    return
+  }
   uninstalling.value = true
   try {
     await store.uninstallCertificate()
@@ -271,13 +275,14 @@ async function selectFolder() {
 }
 
 async function saveSessData() {
-  if (!sessData.value.trim()) {
+  const trimmed = sessData.value.trim()
+  if (!trimmed) {
     message.warning('请输入 SESSDATA')
     return
   }
   savingSessData.value = true
   try {
-    await SetBilibiliSessData(sessData.value)
+    await SetBilibiliSessData(trimmed)
     sessData.value = ''
     await accounts.refreshBilibili()
     message.success('SESSDATA 已保存到安全存储')
@@ -358,10 +363,11 @@ async function saveUpstreamProxy() {
 }
 
 function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '--'
   if (bytes === 0) return '0 B'
   const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1)
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
 }
 
@@ -706,7 +712,7 @@ async function clearLogs() {
                     secondary
                     size="small"
                     :loading="uninstalling"
-                    :disabled="!store.certInstalled"
+                    :disabled="!store.certInstalled || store.proxyRunning"
                     @click="uninstallCert"
                   >
                     卸载证书
