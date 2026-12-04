@@ -22,6 +22,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **视频号按需 MITM 引导**（`WechatChannels.vue`）：将视频号移出首页，仅在首次访问视频号且未安装 CA 证书时页内展示两步式证书安装与代理启动引导，并支持一键跳过或不再提示。
   - 重构下载队列（顶部胶囊筛选 + 平台色标进度卡片）、设置页（左侧 4 分组导航布局）及全部弹窗/网格组件，并同步更新前端单元测试与中英文 README。
 
+### Fixed
+- **微信视频号 4.x 代理兼容性、注入稳定性与大视频解密修复**：
+  - 代理请求与响应硬化（`internal/proxy/server.go`）：对视频号白名单域名剥离 `If-None-Match`/`If-Modified-Since` 并将 `Accept-Encoding` 归一化为 `gzip, br`（修复微信 4.x 内核下发 `zstd` 或命中 `304` 缓存跳过注入的问题）；响应侧剥离 `Alt-Svc` 防止升级 HTTP/3 (QUIC) 绕过本地代理，对改写响应下发 `no-store` 防缓存，并接入 `AddVersionToJSImports` 为动态导入脚本附加版本参数；修复非目标 JS 注入计数永不重置与重复请求耗尽预算的问题，同时保护不支持压缩编码的 JS 响应不被误改写。
+  - JS 注入器加固（`internal/proxy/injector.go`）：将 `finderGetCommentDetail` 匹配从依赖紧邻 `async` 的脆弱正则升级为字符串/模板字面量/注释感知的花括号配对扫描器，适配微信 4.1+/4.2 打包方法重排，并将 `AddVersionToJSImports` 正则提升为包级预编译变量。
+  - Windows 系统代理立即刷新（`internal/proxy/sysproxy_windows.go`）：写入注册表后主动调用 `wininet.dll` `InternetSetOptionW`（`SETTINGS_CHANGED` + `REFRESH`）广播刷新，确保内嵌 WebView 立即感知代理切换。
+  - 视频号大文件解密常量内存重构（`internal/download/wechat/decryptor.go`）：移除整文件 `os.ReadFile` 与全量拷贝（大视频原需 2 倍文件内存），改为仅读取/原地覆写加密头部前缀并按文件总大小校验 32/64 位 MP4 box，将峰值内存降至常量级且解密失败不污染磁盘文件；同时消除 ISAAC64 异或循环内的堆分配。
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

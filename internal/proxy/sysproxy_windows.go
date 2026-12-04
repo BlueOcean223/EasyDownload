@@ -7,7 +7,18 @@ import (
 	"os/exec"
 	"syscall"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+)
+
+const (
+	internetOptionSettingsChanged = 39
+	internetOptionRefresh         = 37
+)
+
+var (
+	modWininet            = windows.NewLazySystemDLL("wininet.dll")
+	procInternetSetOption = modWininet.NewProc("InternetSetOptionW")
 )
 
 // SystemProxy manages Windows system proxy settings
@@ -135,15 +146,15 @@ func (sp *SystemProxy) GetCurrentProxy() string {
 	return server
 }
 
-// notifyProxyChange notifies Windows of proxy setting changes
+// notifyProxyChange notifies Windows WinINet (WebView/WeChat) and WinHTTP
+// immediately after registry proxy updates.
 func (sp *SystemProxy) notifyProxyChange() {
-	// Use netsh to refresh proxy settings
+	if procInternetSetOption.Find() == nil {
+		_, _, _ = procInternetSetOption.Call(0, internetOptionSettingsChanged, 0, 0)
+		_, _, _ = procInternetSetOption.Call(0, internetOptionRefresh, 0, 0)
+	}
+
 	cmd := exec.Command("cmd", "/c", "netsh", "winhttp", "import", "proxy", "source=ie")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.Run()
-
-	// Alternative: Use InternetSetOption API through a helper
-	// This is a simplified approach; in production, you might want to use
-	// the Windows API directly through syscall
+	_ = cmd.Run()
 }
-

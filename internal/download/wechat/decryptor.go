@@ -3,15 +3,23 @@ package wechat
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
 )
 
 const (
-	// DefaultEncryptedLength is the number of bytes that WeChat encrypts at the start of video files
-	// WeChat videos encrypt the first 128KB (131072 bytes)
+	// DefaultEncryptedLength is the number of bytes that WeChat encrypts at the start of video files.
+	// WeChat videos encrypt the first 128KB (131072 bytes).
 	DefaultEncryptedLength = 131072 // 128 * 1024
+
+	// mp4BoxScanLimit bounds how many leading bytes are inspected when validating MP4 box structure.
+	mp4BoxScanLimit = 4 * 1024 * 1024
+
+	// maxPrefixEncryptedLength bounds the progressive prefix decryption candidates so large videos
+	// are decrypted in constant memory without loading the whole file into RAM.
+	maxPrefixEncryptedLength = 8 * 1024 * 1024
 )
 
 // VideoDecryptor handles decryption of WeChat video files
@@ -67,9 +75,10 @@ func ParseDecodeKey(decodeKey string) (uint64, error) {
 	return key, nil
 }
 
-// DecryptFile decrypts a video file using the ISAAC64 XOR algorithm with the provided decodeKey
-// The decodeKey is expected to be a numeric string (decimal or hex with 0x prefix)
-// WeChat video decodeKey is a uint64 seed value for the ISAAC64 PRNG
+// DecryptFile decrypts a video file in-place using the ISAAC64 XOR algorithm with
+// the provided decodeKey. Only the encrypted leading prefix (typically 128 KiB, up
+// to 8 MiB) and container validation window (at most 4 MiB) are read into memory so
+// multi-gigabyte videos decrypt in constant memory without rewriting the full file.
 func (vd *VideoDecryptor) DecryptFile(filePath string, decodeKey string) error {
 	if !vd.IsEncrypted(decodeKey) {
 		return nil // No decryption needed
@@ -81,49 +90,123 @@ func (vd *VideoDecryptor) DecryptFile(filePath string, decodeKey string) error {
 		return fmt.Errorf("failed to parse decodeKey '%s': %w", decodeKey, err)
 	}
 
-	// Read the file
-	original, err := os.ReadFile(filePath)
+	file, err := os.OpenFile(filePath, os.O_RDWR, 0)
 	if err != nil {
-		return fmt.Errorf("failed to read file: %w", err)
+		return fmt.Errorf("failed to open file: %w", err)
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	}
+	fileSize := info.Size()
+	if fileSize < 12 {
+		return fmt.Errorf("decryption did not produce a valid video container")
 	}
 
-	// Progressive decryption: WeChat may encrypt more than the initial header area for some builds.
-	// Try increasing prefix sizes and only write back once the result looks like a real container.
-	candidates := []int{
+	// Progressive decryption: try the standard 128 KiB prefix first, then larger
+	// prefix sizes in case a WeChat build encrypts a wider header region.
+	candidates := []int64{
 		DefaultEncryptedLength,
 		512 * 1024,
 		2 * 1024 * 1024,
-		8 * 1024 * 1024,
-		len(original),
+		maxPrefixEncryptedLength,
 	}
-	seen := make(map[int]struct{}, len(candidates))
+
+	initialWindow := fileSize
+	if initialWindow > mp4BoxScanLimit {
+		initialWindow = mp4BoxScanLimit
+	}
+	origPrefix := make([]byte, initialWindow)
+	if err := readFullAt(file, origPrefix, 0); err != nil {
+		return fmt.Errorf("failed to read file prefix: %w", err)
+	}
+
+	var scratch []byte
+	seen := make(map[int64]struct{}, len(candidates))
 	for _, cand := range candidates {
 		if cand <= 0 {
 			continue
 		}
-		if cand > len(original) {
-			cand = len(original)
+		if cand > fileSize {
+			cand = fileSize
 		}
 		if _, ok := seen[cand]; ok {
 			continue
 		}
 		seen[cand] = struct{}{}
 
-		data := make([]byte, len(original))
-		copy(data, original)
+		// Grow origPrefix lazily only if a larger candidate (>4 MiB) is actually needed.
+		if cand > int64(len(origPrefix)) {
+			prevLen := int64(len(origPrefix))
+			extended := make([]byte, cand)
+			copy(extended, origPrefix)
+			if err := readFullAt(file, extended[prevLen:], prevLen); err != nil {
+				return fmt.Errorf("failed to read extended file prefix: %w", err)
+			}
+			origPrefix = extended
+		}
 
-		DecryptData(data, uint32(cand), encKey)
+		windowLen := int64(len(origPrefix))
+		if cap(scratch) < int(windowLen) {
+			scratch = make([]byte, windowLen)
+		} else {
+			scratch = scratch[:windowLen]
+		}
+		copy(scratch, origPrefix[:windowLen])
 
-		if isLikelyValidContainer(data) {
-			// Write the decrypted data back
-			if err := os.WriteFile(filePath, data, 0644); err != nil {
-				return fmt.Errorf("failed to write decrypted file: %w", err)
+		DecryptData(scratch, uint32(cand), encKey)
+
+		validateLen := windowLen
+		if validateLen > mp4BoxScanLimit {
+			validateLen = mp4BoxScanLimit
+		}
+		if isLikelyValidContainerWithTotalSize(scratch[:validateLen], fileSize) {
+			if err := writeFullAt(file, scratch[:cand], 0); err != nil {
+				return fmt.Errorf("failed to write decrypted header: %w", err)
+			}
+			if err := file.Sync(); err != nil {
+				return fmt.Errorf("failed to sync decrypted file: %w", err)
 			}
 			return nil
 		}
 	}
 
 	return fmt.Errorf("decryption did not produce a valid video container")
+}
+
+func readFullAt(f *os.File, buf []byte, offset int64) error {
+	var total int
+	for total < len(buf) {
+		n, err := f.ReadAt(buf[total:], offset+int64(total))
+		total += n
+		if err != nil {
+			if err == io.EOF && total == len(buf) {
+				return nil
+			}
+			return err
+		}
+		if n == 0 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return nil
+}
+
+func writeFullAt(f *os.File, buf []byte, offset int64) error {
+	var total int
+	for total < len(buf) {
+		n, err := f.WriteAt(buf[total:], offset+int64(total))
+		total += n
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }
 
 // DecryptBytes decrypts a byte slice in-place using the XOR algorithm
@@ -186,16 +269,20 @@ func IsValidVideoHeader(header []byte) bool {
 // It first validates the magic bytes header, then for MP4/MOV files, performs additional
 // box structure validation to avoid false positives from coincidental "ftyp" matches.
 func isLikelyValidContainer(data []byte) bool {
-	if len(data) < 12 {
+	return isLikelyValidContainerWithTotalSize(data, int64(len(data)))
+}
+
+func isLikelyValidContainerWithTotalSize(prefix []byte, totalSize int64) bool {
+	if len(prefix) < 12 || totalSize < 12 {
 		return false
 	}
-	if !IsValidVideoHeader(data[:12]) {
+	if !IsValidVideoHeader(prefix[:12]) {
 		return false
 	}
 	// For MP4/MOV, validate a small prefix of box structure to avoid accepting
 	// "ftyp" coincidences after wrong decryption.
-	if len(data) >= 8 && string(data[4:8]) == "ftyp" {
-		return looksLikeValidMP4Boxes(data)
+	if len(prefix) >= 8 && string(prefix[4:8]) == "ftyp" {
+		return looksLikeValidMP4BoxesWithTotalSize(prefix, totalSize)
 	}
 	return true
 }
@@ -205,19 +292,22 @@ func isLikelyValidContainer(data []byte) bool {
 // This function checks that boxes have valid ASCII types and reasonable sizes,
 // and looks for essential boxes like "moov" (metadata) or "mdat" (media data).
 func looksLikeValidMP4Boxes(data []byte) bool {
-	const maxScan = 4 * 1024 * 1024 // Only scan first 4MB for performance
-	limit := len(data)
-	if limit > maxScan {
-		limit = maxScan
+	return looksLikeValidMP4BoxesWithTotalSize(data, int64(len(data)))
+}
+
+func looksLikeValidMP4BoxesWithTotalSize(prefix []byte, totalSize int64) bool {
+	limit := int64(len(prefix))
+	if limit > mp4BoxScanLimit {
+		limit = mp4BoxScanLimit
 	}
-	off := 0
+	var off int64
 	boxes := 0
 	seenMoov := false
 	seenMdat := false
 	for off+8 <= limit && boxes < 256 {
 		// Read box header: 4-byte size + 4-byte type
-		size32 := binary.BigEndian.Uint32(data[off : off+4])
-		typ := data[off+4 : off+8]
+		size32 := binary.BigEndian.Uint32(prefix[off : off+4])
+		typ := prefix[off+4 : off+8]
 		// Box type should be printable ASCII (0x20-0x7E)
 		for _, b := range typ {
 			if b < 0x20 || b > 0x7E {
@@ -225,26 +315,26 @@ func looksLikeValidMP4Boxes(data []byte) bool {
 			}
 		}
 		boxType := string(typ)
-		headerSize := 8
+		headerSize := uint64(8)
 		var boxSize uint64
 		switch size32 {
 		case 0:
 			// size=0 means box extends to end of file
-			boxSize = uint64(len(data) - off)
+			boxSize = uint64(totalSize - off)
 		case 1:
 			// size=1 means 64-bit extended size follows the type
-			if off+16 > len(data) {
+			if off+16 > limit {
 				return false
 			}
 			headerSize = 16
-			boxSize = binary.BigEndian.Uint64(data[off+8 : off+16])
+			boxSize = binary.BigEndian.Uint64(prefix[off+8 : off+16])
 		default:
 			boxSize = uint64(size32)
 		}
-		if boxSize < uint64(headerSize) {
+		if boxSize < headerSize {
 			return false
 		}
-		if off+int(boxSize) > len(data) {
+		if boxSize > uint64(totalSize-off) {
 			return false
 		}
 		// Track essential MP4 boxes
@@ -254,7 +344,7 @@ func looksLikeValidMP4Boxes(data []byte) bool {
 		if boxType == "mdat" {
 			seenMdat = true
 		}
-		off += int(boxSize)
+		off += int64(boxSize)
 		boxes++
 		// Early exit: valid if we've seen 2+ boxes and at least one essential box
 		if boxes >= 2 && (seenMoov || seenMdat) && off >= 32 {
@@ -446,11 +536,11 @@ func DecryptData(data []byte, encLen uint32, key uint64) {
 	}
 
 	aaInst := CreateISAacInst(key)
+	var tempNumber [8]byte
 
 	for i := uint32(0); i < encLen; i += 8 {
 		randNumber := aaInst.ISAacRandom()
-		tempNumber := make([]byte, 8)
-		binary.BigEndian.PutUint64(tempNumber, randNumber)
+		binary.BigEndian.PutUint64(tempNumber[:], randNumber)
 
 		for j := 0; j < 8; j++ {
 			realIndex := i + uint32(j)

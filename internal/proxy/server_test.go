@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/elazarl/goproxy"
 	"github.com/leanovate/gopter"
 	"github.com/leanovate/gopter/gen"
 	"github.com/leanovate/gopter/prop"
@@ -119,6 +121,154 @@ func TestHTMLUnsupportedEncodingPreservesBody(t *testing.T) {
 	}
 	if enc := gotResp.Header.Get("Content-Encoding"); enc != "zstd" {
 		t.Fatalf("Content-Encoding=%q, want zstd", enc)
+	}
+}
+
+func TestPrepareWeChatAssetRequestStripsCacheAndZstd(t *testing.T) {
+	ps := NewProxyServer(nil, 0)
+	req, _ := http.NewRequest(http.MethodGet, "https://channels.weixin.qq.com/web/pages/home", nil)
+	req.Header.Set("If-None-Match", `"etag-1"`)
+	req.Header.Set("If-Modified-Since", "Mon, 01 Jan 2026 00:00:00 GMT")
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+
+	gotReq, gotResp := ps.prepareWeChatAssetRequest(req, nil)
+	if gotResp != nil {
+		t.Fatalf("expected nil short-circuit response, got %v", gotResp)
+	}
+	if gotReq.Header.Get("If-None-Match") != "" {
+		t.Fatalf("If-None-Match should be stripped")
+	}
+	if gotReq.Header.Get("If-Modified-Since") != "" {
+		t.Fatalf("If-Modified-Since should be stripped")
+	}
+	if ae := gotReq.Header.Get("Accept-Encoding"); ae != "gzip, br" {
+		t.Fatalf("Accept-Encoding = %q, want %q", ae, "gzip, br")
+	}
+}
+
+func TestHandleWeChatHTMLStripsAltSvcAndSetsNoStore(t *testing.T) {
+	ps := NewProxyServer(nil, 0)
+	ps.jsInjector.SetVersion("vtest")
+	original := []byte(`<html><head></head><body><script src="/app.js"></script></body></html>`)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":  []string{"text/html; charset=utf-8"},
+			"Alt-Svc":       []string{`h3=":443"; ma=86400`},
+			"ETag":          []string{`"abc"`},
+			"Last-Modified": []string{"Mon, 01 Jan 2026 00:00:00 GMT"},
+		},
+		Body:          io.NopCloser(bytes.NewReader(original)),
+		ContentLength: int64(len(original)),
+	}
+
+	gotResp := ps.handleWeChatHTMLResponse(resp, nil)
+	body, err := io.ReadAll(gotResp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotResp.Header.Get("Alt-Svc") != "" {
+		t.Fatalf("Alt-Svc must be stripped to prevent QUIC bypass")
+	}
+	if gotResp.Header.Get("ETag") != "" || gotResp.Header.Get("Last-Modified") != "" {
+		t.Fatalf("cache validators must be stripped on rewritten HTML")
+	}
+	if !strings.Contains(gotResp.Header.Get("Cache-Control"), "no-store") {
+		t.Fatalf("Cache-Control = %q, want no-store", gotResp.Header.Get("Cache-Control"))
+	}
+	if !strings.Contains(string(body), "/app.js?v=vtest") {
+		t.Fatalf("expected versioned JS link in rewritten HTML")
+	}
+}
+
+func TestHandleWeChatJSRewritesVersionedImportsAndDeduplicatesBudget(t *testing.T) {
+	ps := NewProxyServer(nil, 0)
+	ps.jsInjector.SetVersion("vtest")
+
+	makeCtx := func(rawURL string) *goproxy.ProxyCtx {
+		u, _ := url.Parse(rawURL)
+		return &goproxy.ProxyCtx{
+			Req: &http.Request{Method: http.MethodGet, URL: u},
+		}
+	}
+
+	// 1. Versioned JS without capture hooks should still rewrite dynamic imports.
+	verURL := "https://res.wx.qq.com/t/wx_fed/finder/web/web-finder/res/js/entry.publish.js?v=vtest"
+	verBody := []byte(`import("./chunk.js"); import x from "./dep.js";`)
+	verResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"application/javascript"},
+			"Alt-Svc":      []string{`h3=":443"`},
+		},
+		Body:          io.NopCloser(bytes.NewReader(verBody)),
+		ContentLength: int64(len(verBody)),
+	}
+	gotVer := ps.handleWeChatJSResponse(verResp, makeCtx(verURL))
+	gotVerBytes, _ := io.ReadAll(gotVer.Body)
+	if gotVer.Header.Get("Alt-Svc") != "" {
+		t.Fatalf("Alt-Svc must be stripped on JS responses")
+	}
+	if !strings.Contains(string(gotVerBytes), `import("./chunk.js?v=vtest")`) ||
+		!strings.Contains(string(gotVerBytes), `from "./dep.js?v=vtest"`) {
+		t.Fatalf("expected dynamic imports to be versioned, got: %s", gotVerBytes)
+	}
+
+	// 2. Repeated fetches of the same candidate bundle URL should not exhaust budget.
+	bundleURL := "https://res.wx.qq.com/t/wx_fed/finder/web/web-finder/res/js/feed.publish.abc.js?v=vtest"
+	bundleBody := []byte(`class F { async finderGetCommentDetail(e) { return e; } nextSync(){} }`)
+	for i := 0; i < 12; i++ {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header: http.Header{
+				"Content-Type": []string{"application/javascript"},
+			},
+			Body:          io.NopCloser(bytes.NewReader(bundleBody)),
+			ContentLength: int64(len(bundleBody)),
+		}
+		got := ps.handleWeChatJSResponse(resp, makeCtx(bundleURL))
+		b, _ := io.ReadAll(got.Body)
+		if !strings.Contains(string(b), "__easydownload_tryUpdateFromAny__") {
+			t.Fatalf("iteration %d: expected repeated bundle URL to remain injectable", i)
+		}
+	}
+
+	// 3. Session reset clears tracked distinct paths.
+	ps.resetInjectionSession()
+	ps.injectedJSMu.Lock()
+	count := len(ps.injectedJSPaths)
+	ps.injectedJSMu.Unlock()
+	if count != 0 {
+		t.Fatalf("expected injectedJSPaths to be empty after reset, got %d", count)
+	}
+}
+
+func TestJSUnsupportedEncodingPreservesBody(t *testing.T) {
+	ps := NewProxyServer(nil, 0)
+	u, _ := url.Parse("https://res.wx.qq.com/t/wx_fed/finder/web/web-finder/res/js/virtual_svg-icons-register.publish.js")
+	original := []byte("fake-zstd-payload-get media(){}")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type":     []string{"application/javascript"},
+			"Content-Encoding": []string{"zstd"},
+		},
+		Body:          io.NopCloser(bytes.NewReader(original)),
+		ContentLength: int64(len(original)),
+	}
+
+	gotResp := ps.handleWeChatJSResponse(resp, &goproxy.ProxyCtx{
+		Req: &http.Request{Method: http.MethodGet, URL: u},
+	})
+	got, err := io.ReadAll(gotResp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Fatalf("unsupported JS encoding body modified: got %q, want %q", got, original)
+	}
+	if enc := gotResp.Header.Get("Content-Encoding"); enc != "zstd" {
+		t.Fatalf("Content-Encoding = %q, want zstd", enc)
 	}
 }
 

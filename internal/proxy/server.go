@@ -47,8 +47,11 @@ type ProxyServer struct {
 	jsInjector    *JSInjector
 	wechatHandler *wechat.Handler
 
-	// Limit how many res.wx.qq.com JS files we modify per session to reduce breakage risk.
-	wechatJSInjected int32
+	// Track distinct non-target finder JS paths injected in the current proxy session
+	// so re-fetching the same bundle does not exhaust the budget, and restarting the
+	// proxy starts fresh.
+	injectedJSMu    sync.Mutex
+	injectedJSPaths map[string]struct{}
 }
 
 // NewProxyServer creates a new proxy server instance
@@ -62,6 +65,7 @@ func NewProxyServer(certManager *CertManager, port int) *ProxyServer {
 	// Initialize WeChat video capture components
 	ps.jsInjector = NewJSInjector()
 	ps.wechatHandler = wechat.NewHandler()
+	ps.injectedJSPaths = make(map[string]struct{})
 
 	// Forward the boundary model to the composition root. It is converted to
 	// detection.Video before entering the DetectionStore.
@@ -193,6 +197,9 @@ func (ps *ProxyServer) Start() error {
 	goproxy.MitmConnect = &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: goproxy.TLSConfigFromCA(&goproxyCa)}
 	goproxy.HTTPMitmConnect = &goproxy.ConnectAction{Action: goproxy.ConnectHTTPMitm, TLSConfig: goproxy.TLSConfigFromCA(&goproxyCa)}
 	goproxy.RejectConnect = &goproxy.ConnectAction{Action: goproxy.ConnectReject, TLSConfig: goproxy.TLSConfigFromCA(&goproxyCa)}
+
+	// Reset per-session JS injection tracking and refresh cache-busting version.
+	ps.resetInjectionSession()
 
 	// Set up request/response handlers
 	ps.setupHandlers()
@@ -412,6 +419,12 @@ func (ps *ProxyServer) setupWeChatHandlers() {
 			return resp
 		})
 
+	// Strip conditional cache validators and unsupported encodings (such as zstd in
+	// WeChat 4.x embedded Chromium/XWeb) on MITM allowlisted HTML/JS domains so
+	// responses are always inspectable and do not short-circuit with 304.
+	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`(channels\.weixin\.qq\.com|res\.wx\.qq\.com)`))).
+		DoFunc(ps.prepareWeChatAssetRequest)
+
 	// Handle requests to /res-downloader/wechat endpoint (from injected JS)
 	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`wxapp\.tc\.qq\.com`))).
 		DoFunc(ps.handleWeChatAPIRequest)
@@ -552,16 +565,100 @@ func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.Prox
 	return r, goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusOK, "OK")
 }
 
+// resetInjectionSession resets per-session JS injection tracking and refreshes
+// the cache-busting version parameter on each proxy Start.
+func (ps *ProxyServer) resetInjectionSession() {
+	ps.injectedJSMu.Lock()
+	ps.injectedJSPaths = make(map[string]struct{})
+	ps.injectedJSMu.Unlock()
+	if ps.jsInjector != nil {
+		ps.jsInjector.SetVersion(time.Now().Format("20060102150405"))
+	}
+}
+
+// prepareWeChatAssetRequest strips conditional cache headers and unsupported
+// content encodings (e.g. zstd) for MITM'd WeChat page/script requests so fresh,
+// decodable responses arrive for injection.
+func (ps *ProxyServer) prepareWeChatAssetRequest(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
+	if r == nil {
+		return r, nil
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		r.Header.Del("If-None-Match")
+		r.Header.Del("If-Modified-Since")
+		if ae := r.Header.Get("Accept-Encoding"); ae != "" {
+			r.Header.Set("Accept-Encoding", filterSupportedAcceptEncoding(ae))
+		}
+	}
+	return r, nil
+}
+
+// filterSupportedAcceptEncoding keeps only encodings that decodeBodyBytes can
+// decode (gzip, br) so upstream servers do not send zstd/deflate for MITM'd HTML/JS.
+func filterSupportedAcceptEncoding(header string) string {
+	parts := strings.Split(header, ",")
+	kept := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	for _, raw := range parts {
+		token := strings.ToLower(strings.TrimSpace(strings.SplitN(raw, ";", 2)[0]))
+		if token != "gzip" && token != "br" {
+			continue
+		}
+		if _, ok := seen[token]; ok {
+			continue
+		}
+		seen[token] = struct{}{}
+		kept = append(kept, token)
+	}
+	if len(kept) == 0 {
+		return "gzip, br"
+	}
+	return strings.Join(kept, ", ")
+}
+
+func (ps *ProxyServer) allowNonTargetJSInjection(basePath string) bool {
+	const maxDistinctWeChatJSInjections = 8
+	ps.injectedJSMu.Lock()
+	defer ps.injectedJSMu.Unlock()
+	if ps.injectedJSPaths == nil {
+		ps.injectedJSPaths = make(map[string]struct{})
+	}
+	if _, already := ps.injectedJSPaths[basePath]; already {
+		return true
+	}
+	return len(ps.injectedJSPaths) < maxDistinctWeChatJSInjections
+}
+
+func (ps *ProxyServer) recordNonTargetJSInjection(basePath string) {
+	ps.injectedJSMu.Lock()
+	defer ps.injectedJSMu.Unlock()
+	if ps.injectedJSPaths == nil {
+		ps.injectedJSPaths = make(map[string]struct{})
+	}
+	ps.injectedJSPaths[basePath] = struct{}{}
+}
+
+func setNoStoreHeaders(h http.Header) {
+	h.Del("ETag")
+	h.Del("Last-Modified")
+	h.Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	h.Set("Pragma", "no-cache")
+}
+
 // handleWeChatJSResponse handles JS responses from res.wx.qq.com for injection
 // It processes two types of JS files:
-// 1. Target files (virtual_svg-icons-register): Apply both injection AND version rewriting
+// 1. Target / candidate finder bundles: Apply both injection AND import version rewriting
 // 2. Other versioned JS files: Apply only version rewriting to their internal imports
 func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
-	if resp == nil || ctx.Req == nil {
+	if resp == nil || ctx == nil || ctx.Req == nil {
 		return resp
 	}
 
+	// Prevent HTTP/3 (QUIC) upgrades that would bypass the local TCP MITM proxy.
+	resp.Header.Del("Alt-Svc")
+
 	requestPath := ctx.Req.URL.String()
+	basePath := strings.Split(requestPath, "?")[0]
 	if ps.debug.Load() {
 		logger.Info("[proxy-debug] RESP res.wx.qq.com %s status=%d enc=%q ct=%q", requestPath, resp.StatusCode, resp.Header.Get("Content-Encoding"), resp.Header.Get("Content-Type"))
 	}
@@ -591,59 +688,79 @@ func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.
 		}
 		return resp
 	}
+	if !decoded && encoding != "" && encoding != "identity" {
+		// Unsupported encoding (e.g. zstd); preserve original bytes unmodified.
+		if ps.debug.Load() {
+			logger.Info("[proxy-debug] SKIP js (cannot decode enc=%q): %s", encoding, requestPath)
+		}
+		return resp
+	}
 
 	jsContent := string(decodedBody)
 
-	// Decide whether to inject:
+	// Decide whether to inject capture hooks and/or rewrite dynamic import versions:
 	// - Always inject into virtual_svg-icons-register (known-safe)
-	// - Additionally, inject into a SMALL number of finder bundles that actually contain our target patterns.
+	// - Additionally, inject into distinct finder bundles containing target patterns
+	// - For versioned finder JS files, propagate ?v= to internal imports to bypass stale cache
 	isTargetFile := ps.jsInjector.IsTargetJSFile(requestPath)
 	isFinderBundle := strings.Contains(requestPath, "/t/wx_fed/finder/web/web-finder/res/js/") &&
-		strings.HasSuffix(strings.Split(requestPath, "?")[0], ".js") &&
+		strings.HasSuffix(basePath, ".js") &&
 		strings.Contains(requestPath, "publish")
+	isVersionedJS := ps.jsInjector.ShouldProcessJSForVersioning(requestPath)
 	hasCandidate := strings.Contains(jsContent, "finderGetCommentDetail") || strings.Contains(jsContent, "get media")
 
-	if !isTargetFile && !(isFinderBundle && hasCandidate) {
+	wantInject := isTargetFile || (isFinderBundle && hasCandidate)
+	if !wantInject && !isVersionedJS {
 		if ps.debug.Load() {
 			logger.Info("[proxy-debug] SKIP js (pass-through): %s", requestPath)
 		}
 		return resp
 	}
 
-	// Enforce injection budget for non-target bundles to avoid reintroducing playback issues.
-	const maxWeChatJSInjections = int32(4)
-	if !isTargetFile && atomic.LoadInt32(&ps.wechatJSInjected) >= maxWeChatJSInjections {
-		if ps.debug.Load() {
-			logger.Info("[proxy-debug] SKIP js (budget reached %d): %s", maxWeChatJSInjections, requestPath)
+	modifiedJS := jsContent
+	injected := false
+	if wantInject {
+		if isTargetFile || ps.allowNonTargetJSInjection(basePath) {
+			candidateJS := ps.jsInjector.InjectAll(modifiedJS)
+			if candidateJS != modifiedJS {
+				modifiedJS = candidateJS
+				injected = true
+				if !isTargetFile {
+					ps.recordNonTargetJSInjection(basePath)
+				}
+			}
+		} else if ps.debug.Load() {
+			logger.Info("[proxy-debug] SKIP js inject (distinct bundle budget reached): %s", requestPath)
 		}
-		return resp
 	}
 
-	modifiedJS := ps.jsInjector.InjectAll(jsContent)
+	if isTargetFile || isVersionedJS || injected {
+		modifiedJS = ps.jsInjector.AddVersionToJSImports(modifiedJS)
+	}
+
 	if modifiedJS == jsContent {
-		// No changes (regex didn't match); keep original bytes/headers
 		if ps.debug.Load() {
-			logger.Info("[proxy-debug] SKIP js (no injection match): %s", requestPath)
+			logger.Info("[proxy-debug] SKIP js (no changes): %s", requestPath)
 		}
 		return resp
 	}
 
-	if !isTargetFile {
-		atomic.AddInt32(&ps.wechatJSInjected, 1)
+	if injected {
+		logger.Info("Injected capture code into WeChat JS file: %s", ctx.Req.URL.Path)
 	}
-	logger.Info("Injected capture code into WeChat JS file: %s", ctx.Req.URL.Path)
 
 	// Create new response with modified body
 	modifiedBody := []byte(modifiedJS)
 	resp.Body = io.NopCloser(bytes.NewReader(modifiedBody))
 	resp.ContentLength = int64(len(modifiedBody))
 	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(modifiedBody)))
+	setNoStoreHeaders(resp.Header)
 	// We are serving plain JS bytes now; remove encoding to avoid mismatches.
 	if decoded || strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" {
 		resp.Header.Del("Content-Encoding")
 	}
 	if ps.debug.Load() {
-		logger.Info("[proxy-debug] REWRITE js done: %s decoded=%v in=%d out=%d", requestPath, decoded, len(jsContent), len(modifiedBody))
+		logger.Info("[proxy-debug] REWRITE js done: %s injected=%v decoded=%v in=%d out=%d", requestPath, injected, decoded, len(jsContent), len(modifiedBody))
 	}
 
 	return resp
@@ -689,6 +806,9 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 	if resp == nil {
 		return resp
 	}
+
+	// Prevent HTTP/3 (QUIC) upgrades that would bypass the local TCP MITM proxy.
+	resp.Header.Del("Alt-Svc")
 
 	contentType := resp.Header.Get("Content-Type")
 	if ps.debug.Load() && ctx != nil && ctx.Req != nil {
@@ -738,6 +858,7 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 	resp.Body = io.NopCloser(bytes.NewReader(modifiedBody))
 	resp.ContentLength = int64(len(modifiedBody))
 	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(modifiedBody)))
+	setNoStoreHeaders(resp.Header)
 	// Remove encoding only if we decoded it
 	if decoded {
 		resp.Header.Del("Content-Encoding")

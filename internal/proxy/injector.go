@@ -2450,8 +2450,8 @@ const downloadButtonScript = `
   async function injectDownloadButton() {
     // (no console log)
     
-    // Check if on home page
-    if (window.location.pathname.includes('/pages/home')) {
+    // Check if on home page (classic WebView or LiteApp path)
+    if (window.location.pathname.includes('/pages/home') || window.location.pathname.includes('/lite/home')) {
       var success = await insertDownloadBtnHomePage();
       if (success) return;
     }
@@ -2503,10 +2503,10 @@ var (
 	// - get media() {   (some builds may include parentheses even if non-standard)
 	mediaGetterRegex = regexp.MustCompile(`get\s+media\s*(?:\(\s*\))?\s*\{`)
 
-	// Matches: async finderGetCommentDetail(param){ ... }async
-	// NOTE: Modeled after wx_channels_download: do not rely on `return ...` shape.
-	// Use dotall + non-greedy to avoid spanning too much content.
-	commentDetailRegex = regexp.MustCompile(`(?s)async\s+finderGetCommentDetail\s*\((\w+)\)\s*\{(.*?)\}\s*async`)
+	// Matches: async finderGetCommentDetail(params) {
+	// Body end is located with a string/comment-aware brace matcher so it stays
+	// resilient when WeChat 4.1+/4.2 changes adjacent methods or bundle layout.
+	commentDetailHeaderRegex = regexp.MustCompile(`async\s+finderGetCommentDetail\s*\(([^)]*)\)\s*\{`)
 
 	// Matches JS file links in HTML - src attribute ending with .js
 	jsSrcLinkRegex = regexp.MustCompile(`(src\s*=\s*["'][^"']+)\.js(["'])`)
@@ -2515,7 +2515,13 @@ var (
 
 	// Safer JS import rewriting patterns (modeled after wx_channels_download):
 	// Only rewrite common import/module patterns rather than replacing every `.js"` substring.
-	jsDepRegex = regexp.MustCompile(`"js/([^"']+)\.js"`)
+	jsDepRegex              = regexp.MustCompile(`"js/([^"']+)\.js"`)
+	jsFromDoubleQuoteRegex  = regexp.MustCompile(`from\s*"([^"]+)\.js"`)
+	jsFromSingleQuoteRegex  = regexp.MustCompile(`from\s*'([^']+)\.js'`)
+	jsDynImportDoubleRegex  = regexp.MustCompile(`import\(\s*"([^"]+)\.js"\s*\)`)
+	jsDynImportSingleRegex  = regexp.MustCompile(`import\(\s*'([^']+)\.js'\s*\)`)
+	jsBareImportDoubleRegex = regexp.MustCompile(`\bimport\s*"([^"]+)\.js"`)
+	jsBareImportSingleRegex = regexp.MustCompile(`\bimport\s*'([^']+)\.js'`)
 )
 
 // GetDownloadButtonScript returns the JavaScript code for download button injection
@@ -2572,22 +2578,161 @@ func (ji *JSInjector) InjectMediaCapture(jsContent string) string {
 	return mediaGetterRegex.ReplaceAllString(jsContent, injectionCode)
 }
 
+// findMatchingBrace locates the closing '}' that balances the opening '{' at openIdx
+// while skipping JS string literals, template literals (with nested ${...} expressions),
+// and single/multi-line comments.
+func findMatchingBrace(src string, openIdx int) int {
+	if openIdx < 0 || openIdx >= len(src) || src[openIdx] != '{' {
+		return -1
+	}
+
+	const (
+		stateCode = iota
+		stateSingleQuote
+		stateDoubleQuote
+		stateTemplate
+		stateLineComment
+		stateBlockComment
+	)
+
+	state := stateCode
+	depth := 1
+	// Track brace depths belonging to active template literal ${...} interpolations.
+	var templateExprDepths []int
+
+	for i := openIdx + 1; i < len(src); i++ {
+		ch := src[i]
+		switch state {
+		case stateCode:
+			switch ch {
+			case '\'':
+				state = stateSingleQuote
+			case '"':
+				state = stateDoubleQuote
+			case '`':
+				state = stateTemplate
+			case '/':
+				if i+1 < len(src) {
+					if src[i+1] == '/' {
+						state = stateLineComment
+						i++
+					} else if src[i+1] == '*' {
+						state = stateBlockComment
+						i++
+					}
+				}
+			case '{':
+				depth++
+			case '}':
+				if len(templateExprDepths) > 0 && templateExprDepths[len(templateExprDepths)-1] == depth {
+					templateExprDepths = templateExprDepths[:len(templateExprDepths)-1]
+					depth--
+					state = stateTemplate
+				} else {
+					depth--
+					if depth == 0 {
+						return i
+					}
+				}
+			}
+		case stateSingleQuote:
+			if ch == '\\' {
+				i++
+			} else if ch == '\'' {
+				state = stateCode
+			}
+		case stateDoubleQuote:
+			if ch == '\\' {
+				i++
+			} else if ch == '"' {
+				state = stateCode
+			}
+		case stateTemplate:
+			if ch == '\\' {
+				i++
+			} else if ch == '`' {
+				state = stateCode
+			} else if ch == '$' && i+1 < len(src) && src[i+1] == '{' {
+				depth++
+				templateExprDepths = append(templateExprDepths, depth)
+				state = stateCode
+				i++
+			}
+		case stateLineComment:
+			if ch == '\n' {
+				state = stateCode
+			}
+		case stateBlockComment:
+			if ch == '*' && i+1 < len(src) && src[i+1] == '/' {
+				state = stateCode
+				i++
+			}
+		}
+	}
+	return -1
+}
+
+type commentDetailMatch struct {
+	start     int
+	end       int
+	params    string
+	bodyStart int
+	bodyEnd   int
+}
+
+func findCommentDetailMethod(src string, from int) (commentDetailMatch, bool) {
+	if from < 0 || from >= len(src) {
+		return commentDetailMatch{}, false
+	}
+	searchStart := from
+	for searchStart < len(src) {
+		loc := commentDetailHeaderRegex.FindStringSubmatchIndex(src[searchStart:])
+		if loc == nil {
+			return commentDetailMatch{}, false
+		}
+		matchStart := searchStart + loc[0]
+		openBrace := searchStart + loc[1] - 1
+		closeBrace := findMatchingBrace(src, openBrace)
+		if closeBrace == -1 {
+			searchStart = openBrace + 1
+			continue
+		}
+		return commentDetailMatch{
+			start:     matchStart,
+			end:       closeBrace + 1,
+			params:    src[searchStart+loc[2] : searchStart+loc[3]],
+			bodyStart: openBrace + 1,
+			bodyEnd:   closeBrace,
+		}, true
+	}
+	return commentDetailMatch{}, false
+}
+
 // InjectCommentCapture injects capture code into the finderGetCommentDetail method
 // This captures video info from comment detail responses when user switches videos
 // The injected code uses the updateCurrentVideo function to track only the current video
 // It also captures contact information from res.data.object.contact for author info
 func (ji *JSInjector) InjectCommentCapture(jsContent string) string {
-	if !commentDetailRegex.MatchString(jsContent) {
+	first, ok := findCommentDetailMethod(jsContent, 0)
+	if !ok {
 		return jsContent
 	}
 
-	// Injection code that wraps the original function body in an async arrow IIFE:
-	// - Preserves lexical `this`
-	// - Preserves return value (whatever original body returns)
-	// - Adds best-effort extraction of objectDesc/contact
-	injectionCode := `async finderGetCommentDetail($1) {
+	var out strings.Builder
+	out.Grow(len(jsContent) + 1024)
+
+	cursor := 0
+	match := first
+	for {
+		out.WriteString(jsContent[cursor:match.start])
+		body := jsContent[match.bodyStart:match.bodyEnd]
+		out.WriteString("async finderGetCommentDetail(")
+		out.WriteString(match.params)
+		out.WriteString(`) {
 								var res = await (async () => {
-									$2
+									`)
+		out.WriteString(body)
+		out.WriteString(`
 								})();
 								try {
 									if(window.__easydownload_tryUpdateFromAny__){
@@ -2599,27 +2744,35 @@ func (ji *JSInjector) InjectCommentCapture(jsContent string) string {
 											if (window.__easydownload_updateVideo__) {
 												window.__easydownload_updateVideo__(_od, _contact, { source: 'comment' });
 											} else {
-										var _payload = {
+												var _payload = {
 													media: _od.media,
 													description: _od.description,
-											contact: _contact
-										};
-										fetch("/res-downloader/wechat?type=2", {
-										  method: "POST",
-										  headers: { "Content-Type": "application/json" },
-										  body: JSON.stringify(_payload),
-										});
-									}
-								}
+													contact: _contact
+												};
+												fetch("/res-downloader/wechat?type=2", {
+												  method: "POST",
+												  headers: { "Content-Type": "application/json" },
+												  body: JSON.stringify(_payload),
+												});
+											}
+										}
 									}
 									if(window.__easydownload_trace__){
 										window.__easydownload_trace__('comment:called', { hasRes: !!res });
 									}
 								} catch (e) {}
 								return res;
-							} async`
+							}`)
 
-	return commentDetailRegex.ReplaceAllString(jsContent, injectionCode)
+		cursor = match.end
+		next, hasNext := findCommentDetailMethod(jsContent, cursor)
+		if !hasNext {
+			break
+		}
+		match = next
+	}
+	out.WriteString(jsContent[cursor:])
+	return out.String()
 }
 
 // AddVersionToJSLinks adds version query parameter to ALL JS links in HTML
@@ -2647,18 +2800,16 @@ func (ji *JSInjector) AddVersionToJSImports(jsContent string) string {
 	result = jsDepRegex.ReplaceAllString(result, `"js/$1.js`+v+`"`)
 
 	// from "xxx.js" -> from "xxx.js?v=..."
-	// (preserve quote style by using two passes)
-	result = regexp.MustCompile(`from\s*"([^"]+)\.js"`).ReplaceAllString(result, `from "$1.js`+v+`"`)
-	result = regexp.MustCompile(`from\s*'([^']+)\.js'`).ReplaceAllString(result, `from '$1.js`+v+`'`)
+	result = jsFromDoubleQuoteRegex.ReplaceAllString(result, `from "$1.js`+v+`"`)
+	result = jsFromSingleQuoteRegex.ReplaceAllString(result, `from '$1.js`+v+`'`)
 
 	// import("xxx.js") / import('xxx.js') -> import("xxx.js?v=...")
-	result = regexp.MustCompile(`import\(\s*"([^"]+)\.js"\s*\)`).ReplaceAllString(result, `import("$1.js`+v+`")`)
-	result = regexp.MustCompile(`import\(\s*'([^']+)\.js'\s*\)`).ReplaceAllString(result, `import('$1.js`+v+`')`)
+	result = jsDynImportDoubleRegex.ReplaceAllString(result, `import("$1.js`+v+`")`)
+	result = jsDynImportSingleRegex.ReplaceAllString(result, `import('$1.js`+v+`')`)
 
 	// Bare import "xxx.js" / import 'xxx.js' -> append version
-	// Keep it conservative: only match import statements.
-	result = regexp.MustCompile(`\bimport\s*"([^"]+)\.js"`).ReplaceAllString(result, `import "$1.js`+v+`"`)
-	result = regexp.MustCompile(`\bimport\s*'([^']+)\.js'`).ReplaceAllString(result, `import '$1.js`+v+`'`)
+	result = jsBareImportDoubleRegex.ReplaceAllString(result, `import "$1.js`+v+`"`)
+	result = jsBareImportSingleRegex.ReplaceAllString(result, `import '$1.js`+v+`'`)
 
 	return result
 }
@@ -2701,5 +2852,6 @@ func HasMediaGetter(jsContent string) bool {
 
 // HasCommentDetail checks if the JS content contains the finderGetCommentDetail method
 func HasCommentDetail(jsContent string) bool {
-	return commentDetailRegex.MatchString(jsContent)
+	_, ok := findCommentDetailMethod(jsContent, 0)
+	return ok
 }

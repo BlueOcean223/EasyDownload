@@ -281,6 +281,8 @@ func TestHasCommentDetail(t *testing.T) {
 	}{
 		{`async finderGetCommentDetail(e) { return await fetch(); } async`, true},
 		{`async finderGetCommentDetail(param){ return data; }async`, true},
+		{`async finderGetCommentDetail(e){ return data; } getTitle(){ return 1; }`, true},
+		{`class Api { async finderGetCommentDetail(e, t) { if (e) { return t; } } }`, true},
 		{`finderGetCommentDetail(e) { return data; }`, false},
 		{`async finderGetCommentDetail`, false},
 		{``, false},
@@ -291,5 +293,50 @@ func TestHasCommentDetail(t *testing.T) {
 		if result != tc.expected {
 			t.Errorf("HasCommentDetail(%q) = %v, expected %v", tc.content, result, tc.expected)
 		}
+	}
+}
+
+func TestInjectCommentCapture_WeChat41Resilient(t *testing.T) {
+	injector := NewJSInjector()
+
+	cases := []struct {
+		name         string
+		input        string
+		wantContains []string
+	}{
+		{
+			name: "followed by sync method with brace inside string and comments",
+			input: `class Svc { async finderGetCommentDetail(e) { const a = "}"; /* } */ // }
+return await req(e); } getTitle() { return "ok"; } }`,
+			wantContains: []string{
+				"async finderGetCommentDetail(e)",
+				`const a = "}";`,
+				"return res;",
+				`getTitle() { return "ok"; }`,
+			},
+		},
+		{
+			name:  "last method in class with template literal interpolation",
+			input: "class Api{async finderGetCommentDetail(e,t){const m=`id:${e?.id}`;return {m,t};}}",
+			wantContains: []string{
+				"async finderGetCommentDetail(e,t)",
+				"const m=`id:${e?.id}`;return {m,t};",
+				"return res;",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := injector.InjectCommentCapture(tc.input)
+			if got == tc.input {
+				t.Fatalf("expected injection to modify input")
+			}
+			for _, sub := range tc.wantContains {
+				if !strings.Contains(got, sub) {
+					t.Fatalf("injected output missing %q:\n%s", sub, got)
+				}
+			}
+		})
 	}
 }
