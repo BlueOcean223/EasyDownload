@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"embed"
+	goruntime "runtime"
 
 	_ "EasyDownload/internal/platformfix"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/mac"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -28,10 +30,14 @@ func main() {
 		MinWidth:      900,
 		MinHeight:     600,
 		DisableResize: false,
+		// Windows uses a frameless window with custom integrated caption controls;
+		// macOS keeps native window chrome with TitleBarHiddenInset so traffic lights
+		// sit cleanly inside the unified top navigation bar.
+		Frameless: goruntime.GOOS == "windows",
 		AssetServer: &assetserver.Options{
 			Assets: frontendAssets,
 		},
-		BackgroundColour: &options.RGBA{R: 18, G: 18, B: 18, A: 1},
+		BackgroundColour: &options.RGBA{R: 10, G: 11, B: 14, A: 1},
 		OnStartup:        app.startup,
 		OnShutdown:       app.shutdown,
 		OnBeforeClose: func(ctx context.Context) (prevent bool) {
@@ -59,10 +65,18 @@ func main() {
 		Bind: []any{
 			app,
 		},
-		Windows: &windows.Options{
+		Mac: &mac.Options{
+			TitleBar:             mac.TitleBarHiddenInset(),
+			Appearance:           mac.DefaultAppearance,
 			WebviewIsTransparent: false,
 			WindowIsTranslucent:  false,
-			DisableWindowIcon:    false,
+		},
+		Windows: &windows.Options{
+			WebviewIsTransparent:              false,
+			WindowIsTranslucent:               false,
+			DisableWindowIcon:                 false,
+			DisableFramelessWindowDecorations: false,
+			Theme:                             windows.SystemDefault,
 		},
 	})
 

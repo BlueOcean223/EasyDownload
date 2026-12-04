@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { NAlert, NButton, NSpin, NTooltip, useMessage } from 'naive-ui'
+import { useRouter } from 'vue-router'
+import { NAlert, NButton, NModal, NSpin, NTooltip, useMessage } from 'naive-ui'
 import {
+  AppsOutline,
   ChatbubblesOutline,
   ClipboardOutline,
   CloseOutline,
@@ -14,6 +16,7 @@ import {
   GetDouyinVideoInfo,
   GetXHSNoteInfo,
 } from '../../wailsjs/go/main/App'
+import { ClipboardGetText } from '../../wailsjs/runtime/runtime'
 import {
   detectLinkPlatform,
   type SupportedLinkPlatform,
@@ -27,6 +30,7 @@ import DouyinLogin from '@/components/DouyinLogin.vue'
 
 defineOptions({ name: 'Home' })
 
+const router = useRouter()
 const accounts = useAccountsStore()
 const message = useMessage()
 
@@ -42,6 +46,7 @@ const xhsItem = ref<XHSItem | null>(null)
 const douyinResultRef = ref<InstanceType<typeof DouyinResult> | null>(null)
 const douyinScanning = ref(false)
 
+const showSupportedModal = ref(false)
 const showBiliLogin = ref(false)
 const showDouyinLogin = ref(false)
 
@@ -110,36 +115,41 @@ function resetAll() {
 }
 
 async function pasteFromClipboard() {
+  let text = ''
   try {
-    if (!navigator.clipboard?.readText) {
-      message.warning('当前环境不支持直接读取剪贴板，请使用快捷键粘贴')
-      return
-    }
-    const text = (await navigator.clipboard.readText()).trim()
-    if (!text) {
-      message.info('剪贴板为空')
-      return
-    }
-    inputText.value = text
-    const info = detectLinkPlatform(text)
-    if (info.platform) {
-      await parseInput()
-    }
+    text = (await ClipboardGetText()).trim()
   } catch {
-    message.warning('无法读取剪贴板，请直接在输入框中粘贴 (⌘V / Ctrl+V)')
+    try {
+      if (navigator.clipboard?.readText) {
+        text = (await navigator.clipboard.readText()).trim()
+      }
+    } catch {
+      message.warning('无法读取剪贴板，请直接在输入框中粘贴 (⌘V / Ctrl+V)')
+      return
+    }
+  }
+
+  if (!text) {
+    message.info('剪贴板为空')
+    return
+  }
+  inputText.value = text
+  const info = detectLinkPlatform(text)
+  if (info.platform) {
+    await parseInput()
   }
 }
 
 async function parseInput() {
   const raw = inputText.value.trim()
   if (!raw) {
-    message.warning('请先粘贴 B站、抖音或小红书链接')
+    message.warning('请先粘贴链接或分享口令')
     return
   }
 
   const info = detectLinkPlatform(raw)
   if (!info.platform) {
-    errorText.value = '暂未识别到支持的平台链接，请粘贴 B站、抖音或小红书的链接、分享口令或 ID。'
+    errorText.value = '暂未识别到支持的平台链接，可点击「支持的平台」查看当前支持的链接格式。'
     message.warning('未识别到支持的平台链接')
     return
   }
@@ -203,6 +213,11 @@ async function triggerDouyinCommentScan() {
   await douyinResultRef.value?.scanCommentImages(raw)
 }
 
+function goToWechat() {
+  showSupportedModal.value = false
+  void router.push({ name: 'Wechat' })
+}
+
 function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Enter') {
     e.preventDefault()
@@ -219,7 +234,7 @@ function handleKeydown(e: KeyboardEvent) {
     <!-- Compact Sticky Omnibar when content is active -->
     <div
       v-if="hasWorkspaceContent"
-      class="flex-shrink-0 px-6 py-4 bg-chrome/60 border-b border-border"
+      class="flex-shrink-0 px-6 py-4 bg-canvas border-b border-border"
     >
       <div class="max-w-[920px] mx-auto space-y-2.5">
         <div class="omnibox flex items-center gap-2 pl-3 pr-2 py-1.5" :class="omniboxAccentClass">
@@ -232,7 +247,7 @@ function handleKeydown(e: KeyboardEvent) {
             v-model="inputText"
             type="text"
             class="omnibox-input flex-1 min-w-0 bg-transparent border-0 outline-none text-sm text-text-primary placeholder:text-text-tertiary py-1.5"
-            placeholder="粘贴 B站、抖音或小红书链接 / 分享口令 / ID，回车解析..."
+            placeholder="粘贴链接、分享口令或 ID..."
             @keydown="handleKeydown"
           />
 
@@ -261,7 +276,7 @@ function handleKeydown(e: KeyboardEvent) {
                 粘贴
               </button>
             </template>
-            从剪贴板粘贴并自动解析
+            从剪贴板粘贴并解析
           </NTooltip>
 
           <NButton
@@ -288,33 +303,29 @@ function handleKeydown(e: KeyboardEvent) {
         </div>
 
         <NAlert v-if="errorText" type="error" :show-icon="true" :bordered="false">
-          {{ errorText }}
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <span>{{ errorText }}</span>
+            <NButton size="tiny" quaternary @click="showSupportedModal = true">
+              查看支持的平台
+            </NButton>
+          </div>
         </NAlert>
       </div>
     </div>
 
     <!-- Scrollable Main Body -->
     <div class="flex-1 min-h-0 overflow-y-auto px-6 py-6">
-      <!-- Empty Hero State -->
+      <!-- Minimalist Empty Hero State -->
       <div
         v-if="!hasWorkspaceContent"
-        class="h-full min-h-[460px] max-w-[760px] mx-auto flex flex-col justify-center pb-10"
+        class="h-full min-h-[420px] max-w-[660px] mx-auto flex flex-col justify-center pb-14"
       >
-        <div class="text-center mb-7">
-          <div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-[var(--accent-soft)] text-accent mb-4">
-            <SparklesOutline class="w-3.5 h-3.5" />
-            聚合链接解析 · 自动识别平台
-          </div>
-          <h1 class="text-[26px] font-bold tracking-tight text-text-primary mb-2">
-            粘贴任意分享链接，一站式解析下载
-          </h1>
-          <p class="text-sm text-text-secondary">
-            自动识别 B站、抖音（含评论区无水印原图）与小红书，无需手动切换页面。
-          </p>
-        </div>
+        <h1 class="text-center text-[22px] font-semibold tracking-tight text-text-primary mb-6">
+          粘贴链接，开始解析
+        </h1>
 
         <!-- Spotlight Omnibox -->
-        <div class="omnibox omnibox-hero flex items-center gap-2 pl-3.5 pr-2 py-2 mb-3" :class="omniboxAccentClass">
+        <div class="omnibox omnibox-hero flex items-center gap-2 pl-3.5 pr-2 py-2" :class="omniboxAccentClass">
           <span class="ed-pill flex-shrink-0" :class="platformPillClass">
             <SparklesOutline v-if="!detected.platform" class="w-3.5 h-3.5" />
             {{ detected.label }}
@@ -324,7 +335,7 @@ function handleKeydown(e: KeyboardEvent) {
             v-model="inputText"
             type="text"
             class="omnibox-input flex-1 min-w-0 bg-transparent border-0 outline-none text-[14px] text-text-primary placeholder:text-text-tertiary py-1.5"
-            placeholder="粘贴链接、分享口令、BV号、抖音作品ID 或 小红书笔记ID..."
+            placeholder="粘贴链接、分享口令或 ID..."
             @keydown="handleKeydown"
           />
 
@@ -370,64 +381,16 @@ function handleKeydown(e: KeyboardEvent) {
           </NButton>
         </div>
 
-        <div class="text-center text-xs text-text-tertiary mb-9">
-          {{ detected.hint }} · 按 <kbd class="kbd-chip">Enter</kbd> 快速解析
-        </div>
-
-        <!-- Platform Capability Cards -->
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-          <div class="ed-card p-4 flex flex-col justify-between gap-3">
-            <div>
-              <div class="flex items-center justify-between gap-2 mb-2.5">
-                <span class="ed-pill ed-pill-bilibili font-semibold">B站</span>
-                <button
-                  type="button"
-                  class="text-[11px] font-medium bg-transparent border-0 p-0 cursor-pointer transition-colors"
-                  :class="accounts.bilibiliLoggedIn ? 'text-success' : 'text-text-tertiary hover:text-text-primary'"
-                  @click="showBiliLogin = true"
-                >
-                  {{ accounts.bilibiliUser?.isVip ? '大会员已连' : accounts.bilibiliLoggedIn ? '已登录' : '登录解锁高清 →' }}
-                </button>
-              </div>
-              <div class="text-[13px] font-semibold text-text-primary mb-1">视频 · 番剧 · 合集 · 工坊</div>
-              <p class="text-xs text-text-secondary leading-relaxed">
-                支持 BV/av、b23 短链、多 P 选集、课堂课程与工坊订单打包。
-              </p>
-            </div>
-          </div>
-
-          <div class="ed-card p-4 flex flex-col justify-between gap-3">
-            <div>
-              <div class="flex items-center justify-between gap-2 mb-2.5">
-                <span class="ed-pill ed-pill-douyin font-semibold">抖音</span>
-                <button
-                  type="button"
-                  class="text-[11px] font-medium bg-transparent border-0 p-0 cursor-pointer transition-colors"
-                  :class="accounts.douyinReady ? 'text-success' : 'text-text-tertiary hover:text-text-primary'"
-                  @click="showDouyinLogin = true"
-                >
-                  {{ accounts.douyinReady ? '评论图就绪' : '授权评论图 →' }}
-                </button>
-              </div>
-              <div class="text-[13px] font-semibold text-text-primary mb-1">无水印视频 · 图集 · 评论原图</div>
-              <p class="text-xs text-text-secondary leading-relaxed">
-                复用官方 douyin-open-cli 抓取评论区与楼中楼原图，自动去重跳过表情包。
-              </p>
-            </div>
-          </div>
-
-          <div class="ed-card p-4 flex flex-col justify-between gap-3">
-            <div>
-              <div class="flex items-center justify-between gap-2 mb-2.5">
-                <span class="ed-pill ed-pill-xhs font-semibold">小红书</span>
-                <span class="text-[11px] font-medium text-text-tertiary">免登录直连</span>
-              </div>
-              <div class="text-[13px] font-semibold text-text-primary mb-1">高清图文笔记 · 原画视频</div>
-              <p class="text-xs text-text-secondary leading-relaxed">
-                自动提取分享口令与 xhslink 短链，支持单选原图或整篇 ZIP 保存。
-              </p>
-            </div>
-          </div>
+        <!-- Quiet Trigger for Supported Platforms Modal -->
+        <div class="flex justify-center mt-4">
+          <button
+            type="button"
+            class="supported-btn inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs text-text-secondary cursor-pointer transition-colors"
+            @click="showSupportedModal = true"
+          >
+            <AppsOutline class="w-3.5 h-3.5" />
+            <span>支持的平台</span>
+          </button>
         </div>
       </div>
 
@@ -464,6 +427,89 @@ function handleKeydown(e: KeyboardEvent) {
         />
       </div>
     </div>
+
+    <!-- Supported Platforms Modal -->
+    <NModal
+      v-model:show="showSupportedModal"
+      preset="card"
+      style="width: 520px"
+      title="当前支持的解析平台"
+      :mask-closable="true"
+    >
+      <div class="space-y-3">
+        <!-- Bilibili -->
+        <div class="ed-inset p-4">
+          <div class="flex items-center justify-between gap-2 mb-1.5">
+            <div class="flex items-center gap-2">
+              <span class="ed-pill ed-pill-bilibili font-semibold">B站</span>
+              <span class="text-xs font-medium text-text-primary">视频 · 番剧 · 合集 · 课堂 · 工坊</span>
+            </div>
+            <button
+              type="button"
+              class="text-xs font-medium bg-transparent border-0 p-0 cursor-pointer"
+              :class="accounts.bilibiliLoggedIn ? 'text-success' : 'text-accent hover:underline'"
+              @click="showSupportedModal = false; showBiliLogin = true"
+            >
+              {{ accounts.bilibiliUser?.isVip ? '大会员已连' : accounts.bilibiliLoggedIn ? '已登录' : '登录解锁高清' }}
+            </button>
+          </div>
+          <p class="text-xs text-text-secondary leading-relaxed">
+            支持 <code class="font-mono">BV/av</code>、<code class="font-mono">b23.tv</code> 短链、番剧（<code class="font-mono">ep/ss/md</code>）、空间合集/系列/播单、课堂课程与工坊订单打包。
+          </p>
+        </div>
+
+        <!-- Douyin -->
+        <div class="ed-inset p-4">
+          <div class="flex items-center justify-between gap-2 mb-1.5">
+            <div class="flex items-center gap-2">
+              <span class="ed-pill ed-pill-douyin font-semibold">抖音</span>
+              <span class="text-xs font-medium text-text-primary">无水印视频 · 图集 · 评论区原图</span>
+            </div>
+            <button
+              type="button"
+              class="text-xs font-medium bg-transparent border-0 p-0 cursor-pointer"
+              :class="accounts.douyinReady ? 'text-success' : 'text-accent hover:underline'"
+              @click="showSupportedModal = false; showDouyinLogin = true"
+            >
+              {{ accounts.douyinReady ? 'CLI 评论图就绪' : '授权评论图' }}
+            </button>
+          </div>
+          <p class="text-xs text-text-secondary leading-relaxed">
+            支持分享口令、<code class="font-mono">v.douyin.com</code> 短链、直链与作品 ID；评论区与楼中楼无水印原图自动跳过表情包并按 SHA-256 去重。
+          </p>
+        </div>
+
+        <!-- Xiaohongshu -->
+        <div class="ed-inset p-4">
+          <div class="flex items-center justify-between gap-2 mb-1.5">
+            <div class="flex items-center gap-2">
+              <span class="ed-pill ed-pill-xhs font-semibold">小红书</span>
+              <span class="text-xs font-medium text-text-primary">高清图文笔记 · 原画视频</span>
+            </div>
+            <span class="text-xs text-text-tertiary">免登录直连</span>
+          </div>
+          <p class="text-xs text-text-secondary leading-relaxed">
+            支持分享口令、<code class="font-mono">xhslink.com/.cn</code> 短链与 24 位笔记 ID，支持单选图片或整篇 ZIP 保存。
+          </p>
+        </div>
+
+        <!-- WeChat Channels pointer -->
+        <div class="ed-inset p-4 flex items-center justify-between gap-3">
+          <div>
+            <div class="flex items-center gap-2 mb-1">
+              <span class="ed-pill ed-pill-wechat font-semibold">微信视频号</span>
+              <span class="text-xs font-medium text-text-primary">本地嗅探解密</span>
+            </div>
+            <p class="text-xs text-text-secondary">
+              视频号需通过微信 PC 端按需本地嗅探，点击右侧可前往视频号页面。
+            </p>
+          </div>
+          <NButton size="small" @click="goToWechat">
+            前往视频号
+          </NButton>
+        </div>
+      </div>
+    </NModal>
 
     <BilibiliLogin
       v-model:show="showBiliLogin"
@@ -512,14 +558,14 @@ function handleKeydown(e: KeyboardEvent) {
   box-shadow: 0 0 0 3px var(--plat-xhs-soft);
 }
 
-.kbd-chip {
-  display: inline-block;
-  padding: 1px 5px;
-  font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  background: var(--bg-surface-2);
-  border: 1px solid var(--border-default);
-  border-radius: 5px;
-  color: var(--text-secondary);
+.supported-btn {
+  background: transparent;
+  border: 1px solid transparent;
+}
+
+.supported-btn:hover {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
 }
 </style>

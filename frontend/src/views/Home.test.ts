@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => {
   const listeners = new Map<string, Array<(...args: any[]) => void>>()
   return {
     listeners,
+    routerPush: vi.fn(),
     message: {
       info: vi.fn(),
       warning: vi.fn(),
@@ -34,6 +35,7 @@ const mocks = vi.hoisted(() => {
       DownloadXHSNote: vi.fn(),
     },
     runtime: {
+      ClipboardGetText: vi.fn().mockResolvedValue(''),
       EventsOn: vi.fn((eventName: string, callback: (...args: any[]) => void) => {
         const list = listeners.get(eventName) ?? []
         list.push(callback)
@@ -43,6 +45,12 @@ const mocks = vi.hoisted(() => {
     },
   }
 })
+
+vi.mock('vue-router', () => ({
+  useRouter: () => ({
+    push: mocks.routerPush,
+  }),
+}))
 
 vi.mock('../../wailsjs/go/main/App', () => mocks.app)
 vi.mock('../../wailsjs/runtime/runtime', () => mocks.runtime)
@@ -372,5 +380,16 @@ describe('Home.vue unified link downloader', () => {
     await flushPromises()
 
     expect(mocks.app.DownloadXHSNote).toHaveBeenCalledWith(note, [], '', '')
+  })
+
+  it('opens the supported platforms modal from the quiet trigger button', async () => {
+    const wrapper = mountHome()
+    const triggerBtn = wrapper.findAll('button').find((b) => b.text().includes('支持的平台'))
+    expect(triggerBtn).toBeDefined()
+    await triggerBtn!.trigger('click')
+    await flushPromises()
+
+    expect(document.body.textContent).toContain('当前支持的解析平台')
+    expect(document.body.textContent).toContain('微信视频号')
   })
 })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NConfigProvider,
@@ -13,11 +13,14 @@ import {
   zhCN,
 } from 'naive-ui'
 import {
+  CloseOutline,
   CloudDownloadOutline,
   LinkOutline,
   MoonOutline,
   RadioOutline,
+  RemoveOutline,
   SettingsOutline,
+  SquareOutline,
   SunnyOutline,
 } from '@vicons/ionicons5'
 import { useAppStore } from '@/stores/app'
@@ -25,7 +28,15 @@ import { useAccountsStore } from '@/stores/accounts'
 import { darkThemeOverrides, lightThemeOverrides } from '@/theme/naive'
 import AccountHubModal from '@/components/AccountHubModal.vue'
 import CloseConfirmDialog from '@/components/CloseConfirmDialog.vue'
-import { EventsOff, EventsOn } from '../wailsjs/runtime/runtime'
+import {
+  Environment,
+  EventsOff,
+  EventsOn,
+  Quit,
+  WindowMinimise,
+  WindowSetBackgroundColour,
+  WindowToggleMaximise,
+} from '../wailsjs/runtime/runtime'
 
 const router = useRouter()
 const route = useRoute()
@@ -34,11 +45,17 @@ const accounts = useAccountsStore()
 
 const showAccountHub = ref(false)
 const showCloseDialog = ref(false)
+const osPlatform = ref('')
+const displayTheme = ref<'dark' | 'light'>(store.theme)
+let themeTransitioning = false
+
+const isMac = computed(() => osPlatform.value === 'darwin')
+const isWindows = computed(() => osPlatform.value === 'windows')
 
 const activeKey = computed(() => (route.name as string) || 'Home')
-const currentTheme = computed(() => (store.theme === 'light' ? lightTheme : darkTheme))
+const currentTheme = computed(() => (displayTheme.value === 'light' ? lightTheme : darkTheme))
 const currentThemeOverrides = computed(() =>
-  store.theme === 'light' ? lightThemeOverrides : darkThemeOverrides
+  displayTheme.value === 'light' ? lightThemeOverrides : darkThemeOverrides
 )
 
 const navItems = computed(() => [
@@ -61,9 +78,67 @@ const accountSummaryLabel = computed(() => {
   return '平台账号'
 })
 
+function syncNativeBackground(theme: 'dark' | 'light') {
+  try {
+    if (theme === 'light') {
+      WindowSetBackgroundColour(247, 248, 250, 255)
+    } else {
+      WindowSetBackgroundColour(10, 11, 14, 255)
+    }
+  } catch {
+    // Ignore outside Wails desktop runtime (e.g. unit tests / plain Vite preview)
+  }
+}
+
+watch(
+  () => store.theme,
+  (theme) => {
+    if (!themeTransitioning) {
+      displayTheme.value = theme
+      syncNativeBackground(theme)
+    }
+  },
+  { immediate: true }
+)
+
 function navigateTo(name: string) {
   if (activeKey.value !== name) {
     void router.push({ name })
+  }
+}
+
+function handleTitlebarDoubleClick(e: MouseEvent) {
+  // Only toggle maximize when double-clicking empty draggable titlebar space
+  const target = e.target as HTMLElement | null
+  if (target?.closest('.no-drag')) return
+  try {
+    WindowToggleMaximise()
+  } catch {
+    // Ignore outside Wails runtime
+  }
+}
+
+function minimizeWindow() {
+  try {
+    WindowMinimise()
+  } catch {
+    // Ignore outside Wails runtime
+  }
+}
+
+function toggleMaximizeWindow() {
+  try {
+    WindowToggleMaximise()
+  } catch {
+    // Ignore outside Wails runtime
+  }
+}
+
+function closeWindow() {
+  try {
+    Quit()
+  } catch {
+    // Ignore outside Wails runtime
   }
 }
 
@@ -84,46 +159,83 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   }
 }
 
-async function toggleTheme(event?: MouseEvent) {
-  const isDark = store.theme === 'dark'
-  const newTheme = isDark ? 'light' : 'dark'
+async function toggleTheme() {
+  if (themeTransitioning) return
+  const prevTheme = displayTheme.value
+  const newTheme: 'dark' | 'light' = prevTheme === 'dark' ? 'light' : 'dark'
 
-  if (!(document as any).startViewTransition) {
-    await store.setAppTheme(newTheme)
+  const persistTheme = () => {
+    void store.setAppTheme(newTheme).catch((err) => {
+      console.error('Failed to persist theme:', err)
+      displayTheme.value = prevTheme
+      document.documentElement.setAttribute('data-theme', prevTheme)
+      syncNativeBackground(prevTheme)
+    })
+  }
+
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+
+  if (prefersReducedMotion) {
+    displayTheme.value = newTheme
+    document.documentElement.setAttribute('data-theme', newTheme)
+    syncNativeBackground(newTheme)
+    persistTheme()
     return
   }
 
-  const x = event ? event.clientX : window.innerWidth - 28
-  const y = event ? event.clientY : 28
+  // Fallback for webviews without View Transitions API: timed smooth color fade
+  if (!(document as any).startViewTransition) {
+    themeTransitioning = true
+    document.documentElement.classList.add('theme-fallback-fade')
+    displayTheme.value = newTheme
+    document.documentElement.setAttribute('data-theme', newTheme)
+    persistTheme()
+    window.setTimeout(() => {
+      document.documentElement.classList.remove('theme-fallback-fade')
+      syncNativeBackground(displayTheme.value)
+      themeTransitioning = false
+    }, 340)
+    return
+  }
 
+  themeTransitioning = true
+  document.documentElement.classList.add('theme-switching')
+
+  // IMPORTANT: Never await requestAnimationFrame inside startViewTransition —
+  // WebKit pauses frame rendering while the update callback is pending, which
+  // would stall/abort the transition. nextTick() flushes Vue + Naive UI DOM cleanly.
   const transition = (document as any).startViewTransition(async () => {
-    await store.setAppTheme(newTheme)
+    displayTheme.value = newTheme
+    document.documentElement.setAttribute('data-theme', newTheme)
+    await nextTick()
   })
 
-  transition.ready.then(() => {
-    const endRadius = Math.hypot(
-      Math.max(x, window.innerWidth - x),
-      Math.max(y, window.innerHeight - y)
-    )
+  // Persist asynchronously so Go IPC / disk write never stalls the animation
+  persistTheme()
 
-    document.documentElement.animate(
-      {
-        clipPath: [
-          `circle(0px at ${x}px ${y}px)`,
-          `circle(${endRadius}px at ${x}px ${y}px)`,
-        ],
-      },
-      {
-        duration: 420,
-        easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
-        pseudoElement: '::view-transition-new(root)',
-      }
-    )
-  })
+  try {
+    await transition.finished
+  } catch {
+    // Ignore aborted transitions (e.g. window resized mid-fade)
+  } finally {
+    document.documentElement.classList.remove('theme-switching')
+    syncNativeBackground(displayTheme.value)
+    themeTransitioning = false
+  }
 }
 
 onMounted(async () => {
+  try {
+    osPlatform.value = (await Environment()).platform
+  } catch {
+    // Fallback for plain browser preview
+    osPlatform.value = /Mac/i.test(navigator.platform) ? 'darwin' : ''
+  }
+
   await store.initApp()
+  syncNativeBackground(store.theme)
   void accounts.refreshAll()
 
   window.addEventListener('keydown', handleGlobalKeydown)
@@ -154,23 +266,16 @@ onUnmounted(() => {
     <NMessageProvider placement="top">
       <NDialogProvider>
         <div class="app-shell h-screen flex flex-col bg-canvas text-text-primary">
-          <!-- Scheme A: Precision Native Top Segmented Header -->
-          <header class="top-header h-14 flex-shrink-0 px-5 flex items-center justify-between gap-4 bg-chrome border-b border-border select-none">
-            <!-- Left: Brand Identity -->
-            <button
-              type="button"
-              class="brand-trigger flex items-center gap-2.5 bg-transparent border-0 p-0 cursor-pointer text-text-primary no-drag"
-              @click="navigateTo('Home')"
-            >
-              <span class="brand-mark w-7 h-7 rounded-[8px] flex items-center justify-center text-xs font-extrabold tracking-tight bg-brand text-brand-fg">
-                ED
-              </span>
-              <span class="text-[15px] font-semibold tracking-tight hidden sm:inline">
-                EasyDownload
-              </span>
-            </button>
+          <!-- Unified Native-Integrated Titlebar & Navigation (Single 52px Bar) -->
+          <header
+            class="top-header h-[52px] flex-shrink-0 grid grid-cols-[1fr_auto_1fr] items-center gap-3 pr-4 bg-canvas border-b border-border select-none"
+            :class="isMac ? 'pl-[84px]' : 'pl-4'"
+            @dblclick="handleTitlebarDoubleClick"
+          >
+            <!-- Left: Empty draggable spacer (traffic lights sit here on macOS) -->
+            <div class="min-w-0" />
 
-            <!-- Center: Segmented 4-Route Switcher -->
+            <!-- Center: Mathematically Centered 4-Route Segmented Switcher -->
             <nav
               class="nav-segmented flex items-center gap-0.5 p-[3px] rounded-[11px] bg-inset border border-border no-drag"
               aria-label="主导航"
@@ -179,32 +284,32 @@ onUnmounted(() => {
                 v-for="item in navItems"
                 :key="item.key"
                 type="button"
-                class="nav-seg-btn flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] text-[13px] font-medium border-0 cursor-pointer transition-all duration-150"
+                class="nav-seg-btn flex items-center gap-1.5 px-3 py-1 rounded-[8px] text-[13px] font-medium border-0 cursor-pointer transition-all duration-150"
                 :class="activeKey === item.key ? 'is-active' : 'is-idle'"
                 @click="navigateTo(item.key)"
               >
-                <component :is="item.icon" class="w-4 h-4 flex-shrink-0" />
+                <component :is="item.icon" class="w-3.5 h-3.5 flex-shrink-0" />
                 <span>{{ item.label }}</span>
                 <span
                   v-if="item.badge && item.badge > 0"
-                  class="ml-0.5 min-w-[18px] h-[18px] px-1.5 rounded-full text-[11px] font-semibold inline-flex items-center justify-center tabular-nums bg-[var(--accent-soft)] text-accent"
+                  class="ml-0.5 min-w-[17px] h-[17px] px-1 rounded-full text-[11px] font-semibold inline-flex items-center justify-center tabular-nums bg-[var(--accent-soft)] text-accent"
                 >
                   {{ item.badge }}
                 </span>
               </button>
             </nav>
 
-            <!-- Right: Context Capsules (Proxy only when active + Account Hub + Theme) -->
-            <div class="flex items-center gap-2 no-drag">
+            <!-- Right: Context Capsules + Theme + Custom Windows Controls -->
+            <div class="flex items-center justify-end gap-2 min-w-0 no-drag">
               <NTooltip v-if="store.proxyRunning">
                 <template #trigger>
                   <button
                     type="button"
-                    class="proxy-active-pill flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-colors"
+                    class="proxy-active-pill flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-colors"
                     @click="navigateTo('Wechat')"
                   >
                     <span class="ed-pulse-dot" />
-                    <span class="hidden md:inline">代理运行中</span>
+                    <span class="hidden lg:inline">代理中</span>
                   </button>
                 </template>
                 视频号本地代理正在监听中，点击前往视频号页管理或停止
@@ -214,24 +319,22 @@ onUnmounted(() => {
                 <template #trigger>
                   <button
                     type="button"
-                    class="account-capsule flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-colors"
+                    class="account-capsule flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-colors"
                     @click="showAccountHub = true"
                   >
-                    <span class="flex items-center">
+                    <span class="flex items-center gap-1">
                       <span
-                        class="mini-badge"
+                        class="status-pip"
                         :class="accounts.bilibiliLoggedIn ? 'is-bili' : 'is-off'"
-                      >
-                        B
-                      </span>
+                        title="B站"
+                      />
                       <span
-                        class="mini-badge -ml-1.5"
+                        class="status-pip"
                         :class="accounts.douyinReady ? 'is-douyin' : 'is-off'"
-                      >
-                        抖
-                      </span>
+                        title="抖音 CLI"
+                      />
                     </span>
-                    <span class="max-w-[92px] truncate hidden sm:inline">{{ accountSummaryLabel }}</span>
+                    <span class="max-w-[96px] truncate hidden sm:inline">{{ accountSummaryLabel }}</span>
                   </button>
                 </template>
                 管理 B站账号 与 抖音 CLI 授权状态
@@ -241,16 +344,47 @@ onUnmounted(() => {
                 <template #trigger>
                   <button
                     type="button"
-                    class="theme-icon-btn w-8 h-8 rounded-[9px] flex items-center justify-center cursor-pointer transition-colors"
-                    :aria-label="store.theme === 'dark' ? '切换浅色模式' : '切换深色模式'"
+                    class="theme-icon-btn w-7 h-7 rounded-[8px] flex items-center justify-center cursor-pointer transition-colors"
+                    :aria-label="displayTheme === 'dark' ? '切换浅色模式' : '切换深色模式'"
                     @click="toggleTheme"
                   >
-                    <SunnyOutline v-if="store.theme === 'dark'" class="w-4 h-4" />
+                    <SunnyOutline v-if="displayTheme === 'dark'" class="w-4 h-4" />
                     <MoonOutline v-else class="w-4 h-4" />
                   </button>
                 </template>
-                {{ store.theme === 'dark' ? '切换浅色主题' : '切换深色主题' }}
+                {{ displayTheme === 'dark' ? '切换浅色主题' : '切换深色主题' }}
               </NTooltip>
+
+              <!-- Frameless Windows Caption Buttons -->
+              <div
+                v-if="isWindows"
+                class="flex items-center gap-0.5 pl-2 ml-1 border-l border-border"
+              >
+                <button
+                  type="button"
+                  class="win-ctrl-btn"
+                  aria-label="最小化"
+                  @click="minimizeWindow"
+                >
+                  <RemoveOutline class="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  class="win-ctrl-btn"
+                  aria-label="最大化或还原"
+                  @click="toggleMaximizeWindow"
+                >
+                  <SquareOutline class="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  class="win-ctrl-btn win-ctrl-close"
+                  aria-label="关闭窗口"
+                  @click="closeWindow"
+                >
+                  <CloseOutline class="w-4 h-4" />
+                </button>
+              </div>
             </div>
           </header>
 
@@ -318,7 +452,7 @@ onUnmounted(() => {
 }
 
 .account-capsule {
-  background: var(--bg-surface-2);
+  background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   color: var(--text-primary);
 }
@@ -328,31 +462,27 @@ onUnmounted(() => {
   background: var(--bg-surface-hover);
 }
 
-.mini-badge {
-  width: 20px;
-  height: 20px;
+.status-pip {
+  width: 7px;
+  height: 7px;
   border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 10px;
-  font-weight: 700;
-  color: #ffffff;
-  border: 1.5px solid var(--bg-chrome);
+  display: inline-block;
+  flex-shrink: 0;
 }
 
-.mini-badge.is-bili {
+.status-pip.is-bili {
   background: var(--plat-bilibili);
+  box-shadow: 0 0 6px var(--plat-bilibili-soft);
 }
 
-.mini-badge.is-douyin {
+.status-pip.is-douyin {
   background: var(--plat-douyin);
-  color: #061817;
+  box-shadow: 0 0 6px var(--plat-douyin-soft);
 }
 
-.mini-badge.is-off {
+.status-pip.is-off {
   background: var(--text-tertiary);
-  opacity: 0.7;
+  opacity: 0.45;
 }
 
 .theme-icon-btn {
@@ -365,5 +495,29 @@ onUnmounted(() => {
   background: var(--bg-surface-2);
   border-color: var(--border-subtle);
   color: var(--text-primary);
+}
+
+.win-ctrl-btn {
+  width: 30px;
+  height: 28px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.win-ctrl-btn:hover {
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+}
+
+.win-ctrl-close:hover {
+  background: var(--danger);
+  color: #ffffff;
 }
 </style>
