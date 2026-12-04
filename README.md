@@ -17,17 +17,26 @@
 
 ## 预览截图
 
-![主界面截图](assets/images/image1.png)
+### 极简首页（深浅双主题）
 
-### 视频嗅探
-![视频嗅探页面](assets/images/image2.png)
+| 深色主题 | 浅色主题 |
+| :---: | :---: |
+| ![深色主题主界面](assets/images/home-dark.png) | ![浅色主题主界面](assets/images/home-light.png) |
 
-### B站下载
-![B站下载页面](assets/images/image3.png)
-![下载进度](assets/images/image4.png)
+### 支持平台一览
+![支持的解析平台](assets/images/supported-platforms.png)
 
-### 抖音下载
-![抖音下载页面](assets/images/image5.png)
+### B站解析与下载
+![B站解析工作区](assets/images/bilibili-parse.png)
+
+### 抖音解析与评论区无水印原图
+![抖音解析与评论区原图扫描](assets/images/douyin-parse.png)
+
+### 统一下载队列
+![下载队列页面](assets/images/downloads.png)
+
+### 微信视频号按需嗅探
+![视频号按需嗅探引导](assets/images/wechat-channels.png)
 
 
 ## 技术栈

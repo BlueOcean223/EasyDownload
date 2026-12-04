@@ -17,17 +17,26 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 
 ## Screenshots
 
-![Main Interface](assets/images/image1.png)
+### Unified Home (Dark & Light Themes)
 
-### Video Sniffer
-![Video Sniffer Page](assets/images/image2.png)
+| Dark Theme | Light Theme |
+| :---: | :---: |
+| ![Dark Theme Home](assets/images/home-dark.png) | ![Light Theme Home](assets/images/home-light.png) |
 
-### Bilibili Download
-![Bilibili Download Page](assets/images/image3.png)
-![Download Progress](assets/images/image4.png)
+### Supported Platforms Overview
+![Supported Platforms Modal](assets/images/supported-platforms.png)
 
-### Douyin Download
-![Douyin Download Page](assets/images/image5.png)
+### Bilibili Workspace
+![Bilibili Parse Workspace](assets/images/bilibili-parse.png)
+
+### Douyin Video & Comment Image Extraction
+![Douyin Parse and Comment Images](assets/images/douyin-parse.png)
+
+### Unified Download Queue
+![Download Queue](assets/images/downloads.png)
+
+### On-Demand WeChat Channels Sniffer
+![WeChat Channels Onboarding](assets/images/wechat-channels.png)
 
 
 ## Tech Stack
