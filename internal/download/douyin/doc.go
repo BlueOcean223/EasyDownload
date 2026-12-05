@@ -14,7 +14,7 @@
 //   - Single videos: downloaded as .mp4 files with selected quality
 //   - Image albums (图集): downloaded as .zip archives containing all images
 //   - Mixed albums: supports albums with both images and embedded videos
-//   - Comment images (评论区无水印原图): scanned via official douyin-open-cli (top-level + reply threads, stickers excluded), downloaded via shared Fetch with optional SHA-256 content deduplication into a .zip archive
+//   - Comment images (评论区无水印原图, temporarily short-circuited in UI/App): scanned via official douyin-open-cli (top-level + reply threads, stickers excluded), downloaded via shared Fetch with optional SHA-256 content deduplication into a .zip archive; currently paused because upstream douyin-open-cli v1.0.12 removed comment/video-get/user-profile commands (code retained pending observation)
 //
 // Album Download Features:
 //   - Concurrent image downloads (configurable concurrency)

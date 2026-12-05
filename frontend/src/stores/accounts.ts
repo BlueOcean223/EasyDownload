@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import type { BilibiliUserInfo, DouyinCLIStatus } from '@/types'
+import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
 import {
   GetBilibiliUserInfo,
   GetDouyinCLIStatus,
@@ -14,7 +15,8 @@ export const useAccountsStore = defineStore('accounts', () => {
   const initialized = ref(false)
 
   const bilibiliLoggedIn = computed(() => Boolean(bilibiliUser.value?.isLogin))
-  const douyinReady = computed(() => Boolean(douyinStatus.value?.commentsReady))
+  // 临时短路（有待观察）：抖音官方 douyin-open-cli 暂时移除了评论与用户资料命令，前端暂停展示该状态。
+  const douyinReady = computed(() => DOUYIN_CLI_COMMENTS_ENABLED && Boolean(douyinStatus.value?.commentsReady))
   const connectedCount = computed(() => (bilibiliLoggedIn.value ? 1 : 0) + (douyinReady.value ? 1 : 0))
 
   let bilibiliRefreshSeq = 0
@@ -40,6 +42,12 @@ export const useAccountsStore = defineStore('accounts', () => {
   }
 
   async function refreshDouyin() {
+    // 临时短路（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料命令，
+    // 启动和打开弹窗时不再触发外部 CLI 状态探测；实现暂予保留。
+    if (!DOUYIN_CLI_COMMENTS_ENABLED) {
+      douyinStatus.value = null
+      return null
+    }
     const seq = ++douyinRefreshSeq
     try {
       const status = await GetDouyinCLIStatus()

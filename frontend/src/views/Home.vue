@@ -21,6 +21,7 @@ import {
   detectLinkPlatform,
   type SupportedLinkPlatform,
 } from '@/utils/platformDetector'
+import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
 import { getErrorMessage } from '@/utils/errors'
 import BilibiliResult from '@/components/platform/BilibiliResult.vue'
 import DouyinResult from '@/components/platform/DouyinResult.vue'
@@ -58,8 +59,9 @@ const badgePlatform = computed<SupportedLinkPlatform | null>(
   () => detected.value.platform ?? activePlatform.value
 )
 
+// 临时短路（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论相关命令，暂不显示「扫评论图」入口。
 const showDouyinCommentAction = computed(
-  () => detected.value.platform === 'douyin' || activePlatform.value === 'douyin'
+  () => DOUYIN_CLI_COMMENTS_ENABLED && (detected.value.platform === 'douyin' || activePlatform.value === 'douyin')
 )
 
 const hasWorkspaceContent = computed(
@@ -69,7 +71,7 @@ const hasWorkspaceContent = computed(
     Boolean(bilibiliItem.value) ||
     Boolean(douyinItem.value) ||
     Boolean(xhsItem.value) ||
-    activePlatform.value === 'douyin'
+    (DOUYIN_CLI_COMMENTS_ENABLED && activePlatform.value === 'douyin')
 )
 
 const omniboxAccentClass = computed(() => {
@@ -191,6 +193,8 @@ async function parseInput() {
 }
 
 async function triggerDouyinCommentScan() {
+  // 临时短路（有待观察）：douyin-open-cli 暂时移除了评论命令，代码保留待观察。
+  if (!DOUYIN_CLI_COMMENTS_ENABLED) return
   const raw = inputText.value.trim()
   if (!raw) {
     message.warning('请输入抖音分享链接或文本')
@@ -424,7 +428,7 @@ function handleKeydown(e: KeyboardEvent) {
         />
 
         <DouyinResult
-          v-else-if="activePlatform === 'douyin'"
+          v-else-if="activePlatform === 'douyin' && (douyinItem || DOUYIN_CLI_COMMENTS_ENABLED)"
           ref="douyinResultRef"
           :douyin-item="douyinItem"
           :source-url="parsedUrl"
@@ -473,9 +477,13 @@ function handleKeydown(e: KeyboardEvent) {
           <div class="flex items-center justify-between gap-2 mb-1.5">
             <div class="flex items-center gap-2">
               <span class="ed-pill ed-pill-douyin font-semibold">抖音</span>
-              <span class="text-xs font-medium text-text-primary">无水印视频 · 图集 · 评论区原图</span>
+              <span class="text-xs font-medium text-text-primary">
+                {{ DOUYIN_CLI_COMMENTS_ENABLED ? '无水印视频 · 图集 · 评论区原图' : '无水印视频 · 图集' }}
+              </span>
             </div>
+            <!-- 临时短路（有待观察）：douyin-open-cli 暂时移除了评论命令，隐藏评论图授权入口 -->
             <button
+              v-if="DOUYIN_CLI_COMMENTS_ENABLED"
               type="button"
               class="text-xs font-medium bg-transparent border-0 p-0 cursor-pointer"
               :class="accounts.douyinReady ? 'text-success' : 'text-accent hover:underline'"
@@ -483,9 +491,15 @@ function handleKeydown(e: KeyboardEvent) {
             >
               {{ accounts.douyinReady ? 'CLI 评论图就绪' : '授权评论图' }}
             </button>
+            <span v-else class="text-xs text-text-tertiary">免登录直连</span>
           </div>
           <p class="text-xs text-text-secondary leading-relaxed">
-            支持分享口令、<code class="font-mono">v.douyin.com</code> 短链、直链与作品 ID；评论区与楼中楼无水印原图自动跳过表情包并按 SHA-256 去重。
+            <template v-if="DOUYIN_CLI_COMMENTS_ENABLED">
+              支持分享口令、<code class="font-mono">v.douyin.com</code> 短链、直链与作品 ID；评论区与楼中楼无水印原图自动跳过表情包并按 SHA-256 去重。
+            </template>
+            <template v-else>
+              支持分享口令、<code class="font-mono">v.douyin.com</code> 短链、直链与作品 ID，支持视频清晰度选择与图集局部下载。
+            </template>
           </p>
         </div>
 
@@ -527,7 +541,9 @@ function handleKeydown(e: KeyboardEvent) {
       @logout="accounts.clearBilibili()"
     />
 
+    <!-- 临时短路（有待观察）：douyin-open-cli 暂时移除了评论与用户资料命令，保留组件暂不挂载 -->
     <DouyinLogin
+      v-if="DOUYIN_CLI_COMMENTS_ENABLED"
       v-model:show="showDouyinLogin"
       @login="(status) => { accounts.setDouyinStatus(status); showDouyinLogin = false }"
       @logout="accounts.clearDouyinAuth()"

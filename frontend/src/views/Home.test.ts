@@ -4,7 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import HomeView from './Home.vue'
-import type { BilibiliVideo, DouyinCLIStatus, DouyinCommentScanResult, XHSItem } from '@/types'
+import type { BilibiliVideo, DouyinCLIStatus, DouyinCommentScanResult, DouyinItem, XHSItem } from '@/types'
 
 const mocks = vi.hoisted(() => {
   const listeners = new Map<string, Array<(...args: any[]) => void>>()
@@ -260,7 +260,51 @@ describe('Home.vue unified link downloader', () => {
     expect(mocks.app.DownloadBilibiliPart).toHaveBeenCalledWith('https://www.bilibili.com/cheese/play/ep200', 1, 127)
   })
 
-  it('auto-detects Douyin link and opens DouyinLogin when CLI is unauthorized before comment scan', async () => {
+  it('hides Douyin CLI comment image UI while keeping regular Douyin video parsing working', async () => {
+    const douyinVideo: DouyinItem = {
+      Type: 'video',
+      ID: '7706837708078108415',
+      Title: '谁与我生死与共',
+      Cover: 'https://p11-sign.douyinpic.com/cover.jpeg',
+      Author: '妹妹.',
+      AuthorID: 'author_1',
+      Duration: 15,
+      Streams: [
+        {
+          QualityKey: '1080p',
+          QualityName: '1080P 高清',
+          Width: 1080,
+          Height: 1920,
+          Bitrate: 0,
+          Size: 1024 * 1024,
+          URL: 'https://v26-web.douyinvod.com/video.mp4',
+        },
+      ],
+      Images: [],
+    }
+    mocks.app.GetDouyinVideoInfo.mockResolvedValue(douyinVideo)
+
+    const wrapper = mountHome()
+    await wrapper.find('input').setValue('https://v.douyin.com/AF0wad5ffVs/')
+    // 临时短路（有待观察）：抖音官方 douyin-open-cli 移除了评论命令，前端不显示「扫评论图」入口
+    expect(wrapper.findAll('button').find((b) => b.text().includes('扫评论图'))).toBeUndefined()
+
+    const parseBtn = wrapper.findAll('button').find((b) => b.text().trim() === '解析')
+    expect(parseBtn).toBeDefined()
+    await parseBtn!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('谁与我生死与共')
+    expect(wrapper.text()).not.toContain('评论区无水印原图')
+    expect(wrapper.text()).not.toContain('授权抖音（评论图）')
+    expect(wrapper.text()).not.toContain('安装抖音 CLI')
+    expect(mocks.app.GetDouyinCLIStatus).not.toHaveBeenCalled()
+    expect(mocks.app.ScanDouyinCommentImages).not.toHaveBeenCalled()
+  })
+
+  // 临时短路（有待观察）：抖音官方 douyin-open-cli（v1.0.12）移除了评论与用户资料命令，
+  // 评论区原图前端入口已隐藏，保留以下用例待官方恢复后重新启用。
+  it.skip('auto-detects Douyin link and opens DouyinLogin when CLI is unauthorized before comment scan', async () => {
     const notReady: DouyinCLIStatus = {
       cliAvailable: true,
       loggedIn: false,
@@ -282,7 +326,8 @@ describe('Home.vue unified link downloader', () => {
     expect(visibleLoginStub).toBeDefined()
   })
 
-  it('auto-detects Douyin bare aweme_id, scans comment images, and queues deduplicated ZIP download', async () => {
+  // 临时短路（有待观察）：同上，保留用例待 douyin-open-cli 恢复评论命令后启用。
+  it.skip('auto-detects Douyin bare aweme_id, scans comment images, and queues deduplicated ZIP download', async () => {
     const ready: DouyinCLIStatus = {
       cliAvailable: true,
       cliPath: '/usr/local/bin/douyin-open-cli',
@@ -391,6 +436,8 @@ describe('Home.vue unified link downloader', () => {
 
     expect(document.body.textContent).toContain('当前支持的解析平台')
     expect(document.body.textContent).toContain('微信视频号')
+    expect(document.body.textContent).not.toContain('评论区原图')
+    expect(document.body.textContent).not.toContain('授权评论图')
   })
 
   it('keeps Bilibili PartSelector open after lazy GetBilibiliVideoInfoWithAllParts updates videoInfo', async () => {

@@ -8,7 +8,7 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 
 - **Unified Link Downloader (Home)**: Single entry point that automatically detects Bilibili, Douyin, and Xiaohongshu links, share texts, and bare IDs and renders the matching platform workspace
 - **Bilibili Download**: Supports BV/av IDs, b23 short links, ordinary/festival video URLs, bangumi/PGC (`ep`/`ss`/`md`), space collections/series/medialists, Cheese courses, and Gongfang digital orders with quality and multi-item selection
-- **Douyin Download**: Supports Douyin video download, slideshow preview & partial download, and watermark-free comment/reply image extraction via `douyin-open-cli` (with SHA-256 deduplication, stickers excluded)
+- **Douyin Download**: Supports Douyin video download and slideshow preview & partial download (comment image extraction via `douyin-open-cli` is temporarily hidden because upstream removed the comment commands; code retained pending observation)
 - **Xiaohongshu Download**: Supports downloading videos and image notes from Xiaohongshu
 - **On-Demand WeChat Channels Sniffer**: WeChat Channels is separated from the home screen; the local CA certificate and MITM proxy onboarding appears only on first visit to the WeChat Channels page, with a subtle top-bar indicator while the proxy is active
 - **Precision Native UI**: Centered top segmented navigation, high-contrast dark & light themes, and a unified platform Account Hub
@@ -54,7 +54,7 @@ EasyDownload opens directly to the unified **Link Download** home screen:
 1. Paste any Bilibili, Douyin, or Xiaohongshu link, share text, or bare ID (`BV...`, `b23.tv`, `v.douyin.com`, Douyin `aweme_id`, `xhslink.com`, or 24-hex Xiaohongshu note ID). The platform badge detects the source automatically.
 2. Press Enter or click **Parse** to open the platform-specific workspace:
    - **Bilibili**: Download videos, multi-P parts, bangumi, collections/playlists, Cheese courses, or Gongfang orders (ZIP or individual files); sign in from the top-right **Account Hub** to unlock 1080P/4K streams.
-   - **Douyin**: Preview and download videos/slideshows, or click **Scan Comment Images** to extract watermark-free original images from comments and replies via `douyin-open-cli` (with author-only filtering, partial selection, and SHA-256 deduplicated ZIP export).
+   - **Douyin**: Preview and download videos and slideshows directly without sign-in, with quality selection and partial album export.
    - **Xiaohongshu**: Parse and download video or image notes directly without sign-in.
 
 ### WeChat Channels Sniffer (On-Demand MITM)

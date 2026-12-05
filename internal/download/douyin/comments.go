@@ -1,3 +1,6 @@
+// 临时短路说明（有待观察）：抖音官方 douyin-open-cli 在 v1.0.12 版本中移除了
+// comment list、comment reply-list、video get 等评论与作品详情命令，
+// 桌面端前端与 App 入口已暂时隐藏/短路，本文件评论扫描实现暂予保留以便后续观察官方是否恢复。
 package douyin
 
 import (

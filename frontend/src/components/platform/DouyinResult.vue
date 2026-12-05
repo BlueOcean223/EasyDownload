@@ -48,6 +48,7 @@ import ImagePreviewModal from '@/components/ImagePreviewModal.vue'
 import ImageSelector from '@/components/ImageSelector.vue'
 import LazyImageGrid from '@/components/LazyImageGrid.vue'
 import ProxiedImage from '@/components/ProxiedImage.vue'
+import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
 import { getErrorMessage } from '@/utils/errors'
 
 const props = defineProps<{
@@ -216,6 +217,9 @@ const commentScanStatusText = computed(() => {
 })
 
 onMounted(() => {
+  // 临时短路（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料命令，
+  // 暂停订阅评论扫描进度事件与探测 CLI 状态；保留全部实现代码待观察。
+  if (!DOUYIN_CLI_COMMENTS_ENABLED) return
   unsubscribeCommentProgress = EventsOn(
     'douyin:comments:progress',
     (progress: DouyinCommentScanProgress) => {
@@ -300,6 +304,8 @@ async function downloadPartialAlbum(indices: number[]) {
 }
 
 async function scanCommentImages(overrideUrl?: string) {
+  // 临时短路（有待观察）：douyin-open-cli 暂时移除了评论命令，代码保留待观察。
+  if (!DOUYIN_CLI_COMMENTS_ENABLED) return
   const targetUrl = (overrideUrl ?? props.sourceUrl).trim()
   if (!targetUrl) {
     message.warning('请输入抖音分享链接或文本')
@@ -469,8 +475,9 @@ defineExpose({
               <span v-if="douyinItem.ID" class="ed-pill font-mono">{{ douyinItem.ID }}</span>
             </div>
 
+            <!-- 临时短路（有待观察）：douyin-open-cli 暂时移除了评论相关命令，隐藏授权按钮 -->
             <button
-              v-if="!accounts.douyinReady"
+              v-if="DOUYIN_CLI_COMMENTS_ENABLED && !accounts.douyinReady"
               type="button"
               class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-[var(--plat-douyin-soft)] text-[var(--plat-douyin)] border-0 cursor-pointer hover:opacity-90 transition-opacity"
               @click="showLoginModal = true"
@@ -564,7 +571,8 @@ defineExpose({
     </div>
 
     <!-- Comment Watermark-Free Images Panel -->
-    <div class="ed-card p-5">
+    <!-- 临时短路（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了 comment list / comment reply-list / video get 等命令，暂不在前端展示此面板 -->
+    <div v-if="DOUYIN_CLI_COMMENTS_ENABLED" class="ed-card p-5">
       <div class="flex items-center justify-between gap-3 flex-wrap mb-3.5">
         <div class="flex items-center gap-2 flex-wrap">
           <ChatbubblesOutline class="w-4 h-4 text-[var(--plat-douyin)]" />
@@ -755,23 +763,25 @@ defineExpose({
       :start-index="previewStartIndex"
     />
 
-    <ImageSelector
-      v-model:show="showCommentSelector"
-      :images="commentSelectorImages"
-      :title="`选择评论区原图 - ${commentResult?.title || douyinItem?.Title || ''}`"
-      @select="downloadCommentImages"
-    />
+    <template v-if="DOUYIN_CLI_COMMENTS_ENABLED">
+      <ImageSelector
+        v-model:show="showCommentSelector"
+        :images="commentSelectorImages"
+        :title="`选择评论区原图 - ${commentResult?.title || douyinItem?.Title || ''}`"
+        @select="downloadCommentImages"
+      />
 
-    <ImagePreviewModal
-      v-model:show="showCommentPreview"
-      :images="commentPreviewImages"
-      :start-index="commentPreviewIndex"
-    />
+      <ImagePreviewModal
+        v-model:show="showCommentPreview"
+        :images="commentPreviewImages"
+        :start-index="commentPreviewIndex"
+      />
 
-    <DouyinLogin
-      v-model:show="showLoginModal"
-      @login="handleCLILogin"
-      @logout="handleCLILogout"
-    />
+      <DouyinLogin
+        v-model:show="showLoginModal"
+        @login="handleCLILogin"
+        @logout="handleCLILogout"
+      />
+    </template>
   </div>
 </template>

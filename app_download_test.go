@@ -14,6 +14,7 @@ import (
 	"EasyDownload/internal/detection"
 	"EasyDownload/internal/download"
 	"EasyDownload/internal/download/bilibili"
+	"EasyDownload/internal/download/douyin"
 	"EasyDownload/internal/download/fetch"
 	downloadtask "EasyDownload/internal/download/task"
 	"EasyDownload/internal/download/wechat"
@@ -347,4 +348,33 @@ func TestDownloadBilibiliGongfangUsesZipAndPartExtension(t *testing.T) {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	require.True(t, manager.Shutdown(shutdownCtx).Completed)
+}
+
+func TestAppDouyinCLIFeatureTemporarilyShortCircuited(t *testing.T) {
+	app := &App{}
+
+	status, err := app.GetDouyinCLIStatus()
+	require.NoError(t, err)
+	require.NotNil(t, status)
+	require.False(t, status.CLIAvailable)
+	require.False(t, status.LoggedIn)
+	require.False(t, status.CommentsReady)
+
+	_, err = app.InstallDouyinCLI()
+	require.ErrorIs(t, err, errDouyinCLIFeatureTemporarilyDisabled)
+
+	_, err = app.BeginDouyinLogin()
+	require.ErrorIs(t, err, errDouyinCLIFeatureTemporarilyDisabled)
+
+	_, err = app.PollDouyinLogin()
+	require.ErrorIs(t, err, errDouyinCLIFeatureTemporarilyDisabled)
+
+	err = app.DouyinLogout()
+	require.ErrorIs(t, err, errDouyinCLIFeatureTemporarilyDisabled)
+
+	_, err = app.ScanDouyinCommentImages("7706837708078108415", douyin.CommentScanOptions{})
+	require.ErrorIs(t, err, errDouyinCLIFeatureTemporarilyDisabled)
+
+	_, err = app.DownloadDouyinCommentImages("scan_1", nil, true)
+	require.ErrorIs(t, err, errDouyinCLIFeatureTemporarilyDisabled)
 }

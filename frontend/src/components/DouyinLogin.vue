@@ -1,4 +1,7 @@
 <script setup lang="ts">
+// 临时短路说明（有待观察）：抖音官方 douyin-open-cli 在 v1.0.12 版本中移除了
+// comment list / comment reply-list / video get / user profile 等核心命令，
+// 当前所有前端入口已通过 DOUYIN_CLI_COMMENTS_ENABLED 开关隐藏，本登录弹窗组件暂予保留待观察。
 import { ref, onMounted, onUnmounted, watch } from 'vue'
 import { NModal, NButton, NSpin, NTag, NSpace, NAlert, useMessage } from 'naive-ui'
 import {

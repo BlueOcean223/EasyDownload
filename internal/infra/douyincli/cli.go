@@ -1,3 +1,8 @@
+// Package douyincli wraps the official douyin-open-cli binary.
+//
+// 临时短路说明（有待观察）：抖音官方 douyin-open-cli 在 v1.0.12 版本中移除了
+// comment list、comment reply-list、video get、user profile 等核心命令并将默认授权范围收紧至 3 项，
+// 桌面端前端与 App 入口已暂时隐藏/短路该功能，本包实现暂予保留以便后续观察官方是否恢复。
 package douyincli
 
 import (

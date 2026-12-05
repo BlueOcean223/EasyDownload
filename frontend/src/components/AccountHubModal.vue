@@ -8,6 +8,7 @@ import {
   PersonCircleOutline,
 } from '@vicons/ionicons5'
 import { useAccountsStore } from '@/stores/accounts'
+import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
 import type { BilibiliUserInfo, DouyinCLIStatus } from '@/types'
 import BilibiliIcon from '@/components/BilibiliIcon.vue'
 import BilibiliLogin from '@/components/BilibiliLogin.vue'
@@ -75,7 +76,11 @@ function handleDouyinLogout() {
   >
     <div class="space-y-3">
       <p class="text-xs text-text-secondary">
-        按需授权平台账号，凭据均交由系统凭据库或官方 CLI 安全托管。
+        {{
+          DOUYIN_CLI_COMMENTS_ENABLED
+            ? '按需授权平台账号，凭据均交由系统凭据库或官方 CLI 安全托管。'
+            : '按需授权平台账号，凭据交由系统凭据库安全托管。'
+        }}
       </p>
 
       <!-- Bilibili Account Card -->
@@ -129,7 +134,8 @@ function handleDouyinLogout() {
       </div>
 
       <!-- Douyin CLI Account Card -->
-      <div class="ed-inset p-4 flex flex-col gap-3">
+      <!-- 临时短路（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，暂不在前端显示此卡片 -->
+      <div v-if="DOUYIN_CLI_COMMENTS_ENABLED" class="ed-inset p-4 flex flex-col gap-3">
         <div class="flex items-center justify-between gap-3">
           <div class="flex items-center gap-3 min-w-0">
             <div class="w-10 h-10 rounded-full overflow-hidden flex-shrink-0 flex items-center justify-center bg-[var(--plat-douyin-soft)] text-[var(--plat-douyin)]">
@@ -191,9 +197,15 @@ function handleDouyinLogout() {
         </div>
       </div>
 
-      <!-- Xiaohongshu note -->
+      <!-- Xiaohongshu / Douyin note -->
       <div class="flex items-center justify-between px-1 pt-1 text-xs text-text-tertiary">
-        <span>小红书解析默认免登录直连，无需额外配置账号。</span>
+        <span>
+          {{
+            DOUYIN_CLI_COMMENTS_ENABLED
+              ? '小红书解析默认免登录直连，无需额外配置账号。'
+              : '抖音视频/图集与小红书解析默认免登录直连，无需额外配置账号。'
+          }}
+        </span>
       </div>
     </div>
 
@@ -203,7 +215,9 @@ function handleDouyinLogout() {
       @logout="handleBilibiliLogout"
     />
 
+    <!-- 临时短路（有待观察）：douyin-open-cli 暂时移除了评论与用户资料命令，保留组件暂不挂载 -->
     <DouyinLogin
+      v-if="DOUYIN_CLI_COMMENTS_ENABLED"
       v-model:show="showDouyinModal"
       @login="handleDouyinLogin"
       @logout="handleDouyinLogout"

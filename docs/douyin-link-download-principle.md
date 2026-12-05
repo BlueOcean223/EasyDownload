@@ -367,9 +367,11 @@ App 层不会自己直接落盘，也不会创建不可持久化的下载闭包�
 - 下载入口设计成“重新解析”，而不是盲信前端结果
 - v2 恢复在解码抖音 `PlatformData` 前校验版本，未知版本 fail-closed
 
-## 10. 评论区无水印原图抓取与下载（基于 `douyin-open-cli`）
+## 10. 评论区无水印原图抓取与下载（基于 `douyin-open-cli`，当前已临时短路待观察）
 
-除了上述匿名分享页/详情接口的视频与图集链路外，抖音评论区与楼中楼回复的无水印原图通过官方外部 CLI 工具 `douyin-open-cli` 提供支持（与 FFmpeg 同属外部可执行工具管理，不逆向私有设备 SDK 或 OAuth 签名）：
+> **当前状态（临时停用，有待观察）**：抖音官方 `douyin-open-cli` 在 `v1.0.12` 更新中移除了 `comment list`、`comment reply-list`、`video get`、`user profile` 等核心命令并将默认授权范围由 23 项收紧至 3 项。桌面端现已通过 `DOUYIN_CLI_COMMENTS_ENABLED = false` 与 `app.go` 中的 `douyinCLIFeatureEnabled = false` 暂时隐藏前端入口并短路后端调用；下述底层代码与下载适配器暂予保留，待观察官方后续是否恢复相关能力。
+
+除了上述匿名分享页/详情接口的视频与图集链路外，抖音评论区与楼中楼回复的无水印原图原通过官方外部 CLI 工具 `douyin-open-cli` 提供支持（与 FFmpeg 同属外部可执行工具管理，不逆向私有设备 SDK 或 OAuth 签名）：
 
 - **CLI 发现、安装与授权**：`internal/infra/douyincli/` 负责自动探测本机 `douyin-open-cli`（`PATH`、`~/.local/bin/douyin-open-cli`、Windows `%LOCALAPPDATA%\douyin-open-cli\bin\douyin-open-cli.exe`）、调用官方安装脚本一键安装，以及封装 `auth status` / `auth login --begin`（返回二维码 PNG data URL）/ `auth login --complete` / `auth logout`。登录凭据完全由 `douyin-open-cli` 托管在系统安全存储中，不进入 EasyDownload 配置或日志。
 - **评论扫描与筛选**：`internal/download/douyin/comments.go` 复用 `Parser` 提取 `aweme_id`，分页拉取一级评论并按模式（`top` 仅一级 / `smart` 智能楼中楼 / `all` 全量楼中楼）以 5 并发扫描楼中楼回复，严格只读取 `image_list[].origin_url`（优先 `.jpeg/.jpg/.png/.webp` 并保留备用 CDN URL）和 `crop_url` 缩略图，**不采集 `sticker` 表情包，也不使用带水印的 `download_url`**。支持按作者 `open_uid` 筛选「仅看作者」，实时推送 `douyin:comments:progress` 进度并支持随时取消。

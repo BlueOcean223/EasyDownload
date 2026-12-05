@@ -1,3 +1,5 @@
+import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
+
 export type SupportedLinkPlatform = 'bilibili' | 'douyin' | 'xiaohongshu'
 
 export interface PlatformDetection {
@@ -38,7 +40,9 @@ export function detectLinkPlatform(rawInput: string): PlatformDetection {
     return {
       platform: null,
       label: '自动识别',
-      hint: '支持 B站、抖音（含评论区原图）、小红书链接与分享口令',
+      hint: DOUYIN_CLI_COMMENTS_ENABLED
+        ? '支持 B站、抖音（含评论区原图）、小红书链接与分享口令'
+        : '支持 B站、抖音、小红书链接与分享口令',
     }
   }
 
@@ -97,7 +101,9 @@ export function describePlatform(platform: SupportedLinkPlatform): PlatformDetec
       return {
         platform: 'douyin',
         label: '抖音',
-        hint: '支持分享口令、短链、视频/图集与评论区无水印原图',
+        hint: DOUYIN_CLI_COMMENTS_ENABLED
+          ? '支持分享口令、短链、视频/图集与评论区无水印原图'
+          : '支持分享口令、短链与视频/图集下载',
       }
     case 'xiaohongshu':
       return {

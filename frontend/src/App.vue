@@ -25,6 +25,7 @@ import {
 } from '@vicons/ionicons5'
 import { useAppStore } from '@/stores/app'
 import { useAccountsStore } from '@/stores/accounts'
+import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
 import { darkThemeOverrides, lightThemeOverrides } from '@/theme/naive'
 import AccountHubModal from '@/components/AccountHubModal.vue'
 import CloseConfirmDialog from '@/components/CloseConfirmDialog.vue'
@@ -74,9 +75,10 @@ const navItems = computed(() => [
 ])
 
 const accountSummaryLabel = computed(() => {
-  if (accounts.bilibiliLoggedIn && accounts.douyinReady) return 'B站 · 抖音'
+  // 临时短路（有待观察）：douyin-open-cli 暂时移除了核心命令，顶栏账号摘要暂不显示抖音状态。
+  if (DOUYIN_CLI_COMMENTS_ENABLED && accounts.bilibiliLoggedIn && accounts.douyinReady) return 'B站 · 抖音'
   if (accounts.bilibiliLoggedIn) return accounts.bilibiliUser?.username || 'B站已连'
-  if (accounts.douyinReady) return accounts.douyinStatus?.nickname || '抖音已连'
+  if (DOUYIN_CLI_COMMENTS_ENABLED && accounts.douyinReady) return accounts.douyinStatus?.nickname || '抖音已连'
   return '平台账号'
 })
 
@@ -405,7 +407,9 @@ onUnmounted(() => {
                         :class="accounts.bilibiliLoggedIn ? 'is-bili' : 'is-off'"
                         title="B站"
                       />
+                      <!-- 临时短路（有待观察）：抖音官方 douyin-open-cli 暂时移除了评论等命令，隐藏抖音状态点 -->
                       <span
+                        v-if="DOUYIN_CLI_COMMENTS_ENABLED"
                         class="status-pip"
                         :class="accounts.douyinReady ? 'is-douyin' : 'is-off'"
                         title="抖音 CLI"
@@ -414,7 +418,7 @@ onUnmounted(() => {
                     <span class="max-w-[96px] truncate hidden sm:inline">{{ accountSummaryLabel }}</span>
                   </button>
                 </template>
-                管理 B站账号 与 抖音 CLI 授权状态
+                {{ DOUYIN_CLI_COMMENTS_ENABLED ? '管理 B站账号 与 抖音 CLI 授权状态' : '管理 B站账号登录状态' }}
               </NTooltip>
 
               <NTooltip>

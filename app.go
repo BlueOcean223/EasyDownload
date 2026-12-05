@@ -34,6 +34,16 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
+// 临时短路开关（有待观察）：
+// 抖音官方 douyin-open-cli 在 v1.0.12 版本中移除了 comment list、comment reply-list、
+// video get、user profile 等核心命令并将默认授权范围由 23 项收紧至 3 项，
+// 导致依赖官方 CLI 的抖音评论区原图抓取与账号授权能力当前不可用。
+// 后端实现、下载适配器与 Wails 导出签名暂予保留，此处先短路外部 CLI 探测与调用入口，有待后续观察官方是否恢复。
+var (
+	douyinCLIFeatureEnabled                = false
+	errDouyinCLIFeatureTemporarilyDisabled = errors.New("抖音官方 douyin-open-cli 暂时移除了评论区与用户资料等命令，该功能已临时停用，有待观察")
+)
+
 // App struct
 type App struct {
 	ctx                context.Context
@@ -228,7 +238,7 @@ func (a *App) startup(ctx context.Context) {
 		// Ensure frontend is notified if it wasn't the embedded extraction that triggered it
 		runtime.EventsEmit(a.ctx, "ffmpeg:ready", true)
 	}
-	if a.douyinCLIManager != nil {
+	if douyinCLIFeatureEnabled && a.douyinCLIManager != nil {
 		if douyinCLIPath := a.douyinCLIManager.GetPath(); douyinCLIPath != "" {
 			logger.Debug("Douyin CLI detected at: %s", douyinCLIPath)
 			a.updateRuntimeMetadataBestEffort(config.RuntimeMetadataPatch{DouyinCLIPath: &douyinCLIPath})
@@ -1283,7 +1293,11 @@ func (a *App) ensureDouyinComments() *douyin.CommentScanner {
 }
 
 // GetDouyinCLIStatus returns whether douyin-open-cli is installed and authorized.
+// 临时短路说明（有待观察）：douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，当前直接返回空状态。
 func (a *App) GetDouyinCLIStatus() (*douyincli.AuthStatus, error) {
+	if !douyinCLIFeatureEnabled {
+		return &douyincli.AuthStatus{}, nil
+	}
 	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
@@ -1301,7 +1315,11 @@ func (a *App) GetDouyinCLIStatus() (*douyincli.AuthStatus, error) {
 }
 
 // InstallDouyinCLI locates or installs the official douyin-open-cli binary.
+// 临时短路说明（有待观察）：douyin-open-cli 暂时移除了评论与用户资料等命令，暂停安装入口。
 func (a *App) InstallDouyinCLI() (string, error) {
+	if !douyinCLIFeatureEnabled {
+		return "", errDouyinCLIFeatureTemporarilyDisabled
+	}
 	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
@@ -1319,7 +1337,11 @@ func (a *App) InstallDouyinCLI() (string, error) {
 }
 
 // BeginDouyinLogin starts a QR code login session via douyin-open-cli.
+// 临时短路说明（有待观察）：douyin-open-cli 暂时移除了评论与用户资料等命令，暂停扫码授权入口。
 func (a *App) BeginDouyinLogin() (*douyincli.QRLoginSession, error) {
+	if !douyinCLIFeatureEnabled {
+		return nil, errDouyinCLIFeatureTemporarilyDisabled
+	}
 	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
@@ -1329,7 +1351,11 @@ func (a *App) BeginDouyinLogin() (*douyincli.QRLoginSession, error) {
 }
 
 // PollDouyinLogin checks the pending QR code login state once.
+// 临时短路说明（有待观察）：douyin-open-cli 暂时移除了评论与用户资料等命令，暂停轮询入口。
 func (a *App) PollDouyinLogin() (*douyincli.LoginPollResult, error) {
+	if !douyinCLIFeatureEnabled {
+		return nil, errDouyinCLIFeatureTemporarilyDisabled
+	}
 	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
@@ -1339,7 +1365,11 @@ func (a *App) PollDouyinLogin() (*douyincli.LoginPollResult, error) {
 }
 
 // DouyinLogout clears the local douyin-open-cli authorization state.
+// 临时短路说明（有待观察）：douyin-open-cli 暂时移除了评论与用户资料等命令，暂停退出入口。
 func (a *App) DouyinLogout() error {
+	if !douyinCLIFeatureEnabled {
+		return errDouyinCLIFeatureTemporarilyDisabled
+	}
 	mgr := a.ensureDouyinCLIManager()
 	ctx := a.ctx
 	if ctx == nil {
@@ -1350,7 +1380,11 @@ func (a *App) DouyinLogout() error {
 
 // ScanDouyinCommentImages scans comments and reply threads via douyin-open-cli for watermark-free images.
 // Stickers are intentionally excluded. Progress updates are emitted on "douyin:comments:progress".
+// 临时短路说明（有待观察）：douyin-open-cli（v1.0.12）暂时移除了 comment list / comment reply-list / video get 等命令，暂停扫描入口。
 func (a *App) ScanDouyinCommentImages(shareText string, opts douyin.CommentScanOptions) (*douyin.CommentScanResult, error) {
+	if !douyinCLIFeatureEnabled {
+		return nil, errDouyinCLIFeatureTemporarilyDisabled
+	}
 	scanner := a.ensureDouyinComments()
 	ctx := a.ctx
 	if ctx == nil {
@@ -1374,7 +1408,11 @@ func (a *App) CancelDouyinCommentScan() {
 }
 
 // DownloadDouyinCommentImages queues a ZIP download task for scanned comment images (all or selected 0-based indices).
+// 临时短路说明（有待观察）：douyin-open-cli 暂时移除了评论命令，暂停评论图入队入口。
 func (a *App) DownloadDouyinCommentImages(scanID string, selectedIndices []int, dedupe bool) (string, error) {
+	if !douyinCLIFeatureEnabled {
+		return "", errDouyinCLIFeatureTemporarilyDisabled
+	}
 	a.douyinInitMu.Lock()
 	scanner := a.douyinComments
 	a.douyinInitMu.Unlock()
@@ -1629,7 +1667,7 @@ func (a *App) GetAppInfo() AppRuntimeInfo {
 	if a.ffmpegManager != nil {
 		info.FFmpegPath = a.ffmpegManager.GetPath()
 	}
-	if a.douyinCLIManager != nil {
+	if douyinCLIFeatureEnabled && a.douyinCLIManager != nil {
 		info.DouyinCLIPath = a.douyinCLIManager.GetPath()
 		info.DouyinCLIAvailable = info.DouyinCLIPath != ""
 	}

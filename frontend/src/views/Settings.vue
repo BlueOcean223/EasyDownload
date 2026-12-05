@@ -36,6 +36,7 @@ import {
 } from '../../wailsjs/go/main/App'
 import { Environment } from '../../wailsjs/runtime/runtime'
 import type { BilibiliUserInfo, DouyinCLIStatus } from '@/types'
+import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
 import { getErrorMessage, isPermissionError } from '@/utils/errors'
 import BilibiliLogin from '@/components/BilibiliLogin.vue'
 import DouyinLogin from '@/components/DouyinLogin.vue'
@@ -557,7 +558,8 @@ async function clearLogs() {
                 </NAlert>
               </div>
 
-              <div class="p-5 flex items-center justify-between gap-4 flex-wrap">
+              <!-- 临时短路（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，暂不在设置页显示此项 -->
+              <div v-if="DOUYIN_CLI_COMMENTS_ENABLED" class="p-5 flex items-center justify-between gap-4 flex-wrap">
                 <div class="min-w-0">
                   <div class="flex items-center gap-2">
                     <span class="text-sm font-semibold">抖音 Open CLI</span>
@@ -869,7 +871,9 @@ async function clearLogs() {
       @logout="handleBilibiliLogout"
     />
 
+    <!-- 临时短路（有待观察）：douyin-open-cli 暂时移除了评论与用户资料命令，保留组件暂不挂载 -->
     <DouyinLogin
+      v-if="DOUYIN_CLI_COMMENTS_ENABLED"
       v-model:show="showDouyinLogin"
       @login="handleDouyinLogin"
       @logout="handleDouyinLogout"
