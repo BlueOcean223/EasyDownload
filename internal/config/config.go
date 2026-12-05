@@ -75,7 +75,7 @@ func DefaultConfig() *Config {
 		FFmpegPath:           "",
 		CertInstalled:        false,
 		DontRemindCertWizard: false,
-		Version:              "2.0.0",
+		Version:              "2.0.1",
 	}
 }
 

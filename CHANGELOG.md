@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-05
+
+### Changed
+- **暂时停用抖音 `douyin-open-cli` 授权与评论区无水印原图入口（代码保留待观察）**：
+  - 由于抖音官方 `douyin-open-cli` 在 `v1.0.12` 版本中移除了 `comment list`、`comment reply-list`、`video get`、`user profile` 等核心命令并将默认授权范围大幅收紧，桌面端现通过前端总开关（`DOUYIN_CLI_COMMENTS_ENABLED = false`）暂时隐藏首页「扫评论图」、抖音解析页评论图面板、顶栏抖音状态点、平台账号中心抖音 CLI 卡片、支持平台弹窗入口及设置页「抖音 Open CLI」配置项。
+  - Go 后端（`app.go`）通过 `douyinCLIFeatureEnabled = false` 短路启动期外部 CLI 探测及对应 Wails RPC 调用，完整保留底层实现、Wails 导出绑定与注释说明，待后续观察官方是否恢复相关能力。
+  - 抖音无水印视频与图集作品解析下载保持免登录直连正常使用；同步更新中英文 README、抖音原理文档及前后端回归测试。
+- **发布工作流优化**：GitHub Release 自动提取对应版本的 `CHANGELOG.md` 更新说明作为发布正文。
+
 ## [2.0.0] - 2026-12-04
 
 ### Added
@@ -81,7 +90,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - 统一可靠下载架构：持久化 v2 任务队列、共享 Fetch 断点续传与镜像回退、原子无覆盖最终发布、事务型设置补丁与本地回环安全边界。
 - 自动化 GitHub Actions 构建与发布工作流（macOS Universal 与 Windows x64）。
 
-[Unreleased]: https://github.com/BlueOcean223/EasyDownload/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/BlueOcean223/EasyDownload/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/BlueOcean223/EasyDownload/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/BlueOcean223/EasyDownload/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/BlueOcean223/EasyDownload/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/BlueOcean223/EasyDownload/releases/tag/v1.0.0
