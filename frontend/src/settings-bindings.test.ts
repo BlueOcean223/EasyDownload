@@ -97,7 +97,9 @@ describe('settings Wails boundary', () => {
       upstreamProxy: required('string'),
       useUpstreamProxy: required('boolean'),
       proxyDebug: required('boolean'),
-      dontRemindCertWizard: required('boolean')
+      dontRemindCertWizard: required('boolean'),
+      autoCheckUpdate: required('boolean'),
+      ignoredUpdateVersion: required('string')
     })
     expect(generatedClassFields(models, 'SettingsPatch')).toEqual({
       proxyPort: optional('number'),
@@ -114,7 +116,9 @@ describe('settings Wails boundary', () => {
       upstreamProxy: optional('string'),
       useUpstreamProxy: optional('boolean'),
       proxyDebug: optional('boolean'),
-      dontRemindCertWizard: optional('boolean')
+      dontRemindCertWizard: optional('boolean'),
+      autoCheckUpdate: optional('boolean'),
+      ignoredUpdateVersion: optional('string')
     })
     expect(generatedClassFields(models, 'SettingsWarning')).toEqual({
       code: required('string'),
@@ -171,5 +175,54 @@ describe('settings Wails boundary', () => {
     ].sort())
     expect(declarations).toContain('PauseDownload(arg1:string,arg2:number,arg3:number):Promise<downloader.StopReceipt>')
     expect(declarations).toContain('StartDetectedDownload(arg1:string,arg2:string):Promise<downloader.PublicDownloadTask>')
+  })
+
+  it('locks generated updater contracts and keeps updater store free of unsafe assertions', () => {
+    const models = read(resolve(frontendRoot, 'wailsjs/go/models.ts'))
+    const declarations = read(resolve(frontendRoot, 'wailsjs/go/main/App.d.ts'))
+    const updaterStore = read(resolve(frontendRoot, 'src/stores/updater.ts'))
+    const required = (type: string) => ({ optional: false, type })
+    const optional = (type: string) => ({ optional: true, type })
+
+    expect(updaterStore).not.toMatch(/\bas\s+any\b/)
+    expect(updaterStore).not.toMatch(/\bas\s+unknown\s+as\b/)
+
+    expect(generatedClassFields(models, 'DownloadProgress')).toEqual({
+      bytesLoaded: required('number'),
+      bytesTotal: required('number'),
+      percent: required('number'),
+      speed: required('number')
+    })
+    expect(generatedClassFields(models, 'UpdateInfo')).toEqual({
+      version: required('string'),
+      tag: required('string'),
+      currentVersion: required('string'),
+      publishedAt: optional('string'),
+      releaseUrl: optional('string'),
+      releaseNotes: optional('string'),
+      assetName: optional('string'),
+      assetSize: optional('number'),
+      canAutoInstall: required('boolean'),
+      installMode: required('string'),
+      signatureVerified: required('boolean'),
+      manualReason: optional('string')
+    })
+    expect(generatedClassFields(models, 'State')).toEqual({
+      status: required('string'),
+      currentVersion: required('string'),
+      update: optional('UpdateInfo'),
+      progress: optional('DownloadProgress'),
+      downloadedPath: optional('string'),
+      error: optional('string'),
+      checkedAt: optional('string'),
+      revision: required('number')
+    })
+
+    expect(declarations).toContain('GetUpdateState():Promise<updater.State>')
+    expect(declarations).toContain('CheckForUpdates():Promise<updater.State>')
+    expect(declarations).toContain('DownloadUpdate():Promise<updater.State>')
+    expect(declarations).toContain('CancelUpdateDownload():Promise<updater.State>')
+    expect(declarations).toContain('ApplyUpdate():Promise<void>')
+    expect(declarations).toContain('OpenDownloadedUpdate():Promise<void>')
   })
 })

@@ -14,6 +14,7 @@
 - **极简原生界面**：顶部居中分段导航、高对比深浅双主题与统一平台账号中心
 - **可靠下载**：内置下载队列、断点续传、状态持久化和失败/取消分组
 - **本地安全边界**：内部 API 和代理默认只监听 `127.0.0.1`，并对浏览器访问加 token 校验
+- **原生安装包与自动更新**：提供 Windows NSIS 用户级安装程序（免 UAC）、macOS 拖拽式 DMG 及应用内自动更新（Ed25519 清单验签 + SHA-256 校验，受限环境自动降级为打开安装包）
 
 ## 预览截图
 
@@ -94,13 +95,30 @@ go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
 wails dev
 ```
 
-### 构建
+### 构建与安装包
 
 ```bash
 wails build
 ```
 
-构建产物位于 `build/bin/` 目录。
+构建产物位于 `build/bin/` 目录：
+
+- **Windows NSIS 安装包**：运行 `wails build -platform windows/amd64 -nsis`（默认用户级安装，免 UAC 且支持应用内静默更新）
+- **macOS DMG 安装包**：先执行 `wails build -platform darwin/universal`，再运行：
+
+```bash
+bash scripts/build-macos-dmg.sh build/bin/EasyDownload.app EasyDownload-macos-universal.dmg
+```
+
+### 配置自动更新 Ed25519 签名密钥（维护者）
+
+发布流水线通过 `cmd/update-tool` 生成并签名 `latest.json` / `latest.json.sig`，并在构建正式二进制时自动派生并嵌入对应公钥：
+
+```bash
+go run ./cmd/update-tool keygen
+```
+
+将生成的 `UPDATE_SIGNING_KEY` 填入 GitHub 仓库的 **Settings → Secrets and variables → Actions → New repository secret** 即可启用完整的应用内自动更新验签。
 
 ### Settings / Wails 绑定约定
 

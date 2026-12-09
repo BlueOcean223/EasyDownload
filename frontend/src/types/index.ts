@@ -270,6 +270,8 @@ export interface SettingsSnapshot {
   useUpstreamProxy: boolean
   proxyDebug: boolean
   dontRemindCertWizard: boolean
+  autoCheckUpdate: boolean
+  ignoredUpdateVersion: string
 }
 
 export interface SettingsPatch {
@@ -288,6 +290,8 @@ export interface SettingsPatch {
   useUpstreamProxy?: boolean
   proxyDebug?: boolean
   dontRemindCertWizard?: boolean
+  autoCheckUpdate?: boolean
+  ignoredUpdateVersion?: string
 }
 
 export interface SettingsWarning {
@@ -320,6 +324,56 @@ export interface AppStatus {
   proxyRunning: boolean
   certInstalled: boolean
   ffmpegAvailable: boolean
+}
+
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'downloading'
+  | 'verifying'
+  | 'ready'
+  | 'applying'
+  | 'error'
+
+export type UpdateInstallMode =
+  | 'windows_nsis'
+  | 'windows_portable'
+  | 'macos_bundle'
+  | 'manual'
+
+export interface UpdateInfo {
+  version: string
+  tag: string
+  currentVersion: string
+  publishedAt?: string
+  releaseUrl?: string
+  releaseNotes?: string
+  assetName?: string
+  assetSize?: number
+  canAutoInstall: boolean
+  installMode: UpdateInstallMode
+  signatureVerified: boolean
+  manualReason?: string
+}
+
+export interface UpdateDownloadProgress {
+  bytesLoaded: number
+  bytesTotal: number
+  percent: number
+  speed: number
+}
+
+export interface UpdateState {
+  status: UpdateStatus
+  currentVersion: string
+  update?: UpdateInfo
+  progress?: UpdateDownloadProgress
+  downloadedPath?: string
+  error?: string
+  checkedAt?: string
+  revision: number
 }
 
 // Douyin stream (field names match Go exported struct)

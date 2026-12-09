@@ -2,6 +2,7 @@ package config
 
 import (
 	"EasyDownload/internal/infra/logger"
+	"EasyDownload/internal/version"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -48,6 +49,10 @@ type Config struct {
 	// Welcome wizard behavior
 	DontRemindCertWizard bool `json:"dontRemindCertWizard"` // Whether to suppress the certificate welcome wizard prompt
 
+	// Update settings
+	AutoCheckUpdate      bool   `json:"autoCheckUpdate"`      // Automatically check for updates on startup
+	IgnoredUpdateVersion string `json:"ignoredUpdateVersion"` // Version skipped by the user
+
 	// Version info
 	Version string `json:"version"`
 }
@@ -75,7 +80,9 @@ func DefaultConfig() *Config {
 		FFmpegPath:           "",
 		CertInstalled:        false,
 		DontRemindCertWizard: false,
-		Version:              "2.0.1",
+		AutoCheckUpdate:      true,
+		IgnoredUpdateVersion: "",
+		Version:              version.AppVersion(),
 	}
 }
 
@@ -121,8 +128,9 @@ func (cm *ConfigManager) Load() error {
 		return fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	// Try to parse the config
-	var loadedConfig Config
+	// Try to parse the config on top of defaults so omitted boolean fields
+	// (such as newly added default-true settings) retain their defaults.
+	loadedConfig := *DefaultConfig()
 	if err := json.Unmarshal(data, &loadedConfig); err != nil {
 		// Config file is corrupted, backup and use defaults
 		logger.Error("Config file corrupted, backing up and using defaults")
@@ -406,7 +414,7 @@ func (cm *ConfigManager) Import(importPath string) error {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	var importedConfig Config
+	importedConfig := *DefaultConfig()
 	if err := json.Unmarshal(data, &importedConfig); err != nil {
 		return fmt.Errorf("failed to parse import file: %w", err)
 	}

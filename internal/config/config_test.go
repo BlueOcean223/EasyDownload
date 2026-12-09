@@ -109,6 +109,31 @@ func TestTypedRuntimeMetadataWriterPreservesUserSettings(t *testing.T) {
 	}
 }
 
+func TestLoadLegacyConfigPreservesAutoCheckUpdateDefaultAndRespectsExplicitFalse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"theme":"light"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cm := NewConfigManager(path)
+	if err := cm.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if !cm.Get().AutoCheckUpdate {
+		t.Fatal("omitted autoCheckUpdate in legacy config should default to true")
+	}
+
+	if err := os.WriteFile(path, []byte(`{"theme":"dark","autoCheckUpdate":false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cm2 := NewConfigManager(path)
+	if err := cm2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if cm2.Get().AutoCheckUpdate {
+		t.Fatal("explicit autoCheckUpdate=false must be preserved on load")
+	}
+}
+
 func TestAtomicFilePersisterFailureStagesPreserveOldFile(t *testing.T) {
 	for _, stage := range []atomicWriteStage{
 		atomicWriteStageWrite,

@@ -30,12 +30,14 @@ jobs:
             runner: macos-latest
             platform: darwin/universal
             artifact: EasyDownload-macos-universal
-            package: EasyDownload-macos-universal.zip
+            zip_package: EasyDownload-macos-universal.zip
+            installer_package: EasyDownload-macos-universal.dmg
           - name: Windows x64
             runner: windows-latest
             platform: windows/amd64
             artifact: EasyDownload-windows-amd64
-            package: EasyDownload-windows-amd64.zip
+            zip_package: EasyDownload-windows-amd64.zip
+            installer_package: EasyDownload-windows-amd64-setup.exe
 
     steps:
       - name: Check out source
@@ -54,6 +56,28 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Prepare build metadata
+        id: meta
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            BUILD_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            BUILD_VERSION="$(node -p 'require("./wails.json").info.productVersion' | tr -d '\r\n')"
+          fi
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ | tr -d '\r\n')"
+          UPDATE_PUBLIC_KEY=""
+          if [ -n "${UPDATE_SIGNING_KEY:-}" ]; then
+            UPDATE_PUBLIC_KEY="$(go run ./cmd/update-tool pubkey | tr -d '\r\n')"
+          fi
+
+          echo "version=${BUILD_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "commit=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          echo "update_public_key=${UPDATE_PUBLIC_KEY}" >> "$GITHUB_OUTPUT"
+
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci
@@ -62,28 +86,70 @@ jobs:
         working-directory: frontend
         run: npm run build
 
-      - name: Build Wails application
-        run: >-
-          go run github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
-          build
-          -platform "${{ matrix.platform }}"
-          -clean
-          -s
-
-      - name: Package macOS application
+      - name: Build macOS Wails application
         if: runner.os == 'macOS'
-        run: ditto -c -k --sequesterRsrc --keepParent build/bin/EasyDownload.app "${{ matrix.package }}"
+        shell: bash
+        run: |
+          LDFLAGS="-X EasyDownload/internal/version.Version=${{ steps.meta.outputs.version }} -X EasyDownload/internal/version.Commit=${{ steps.meta.outputs.commit }} -X EasyDownload/internal/version.BuildTime=${{ steps.meta.outputs.build_time }}"
+          if [ -n "${{ steps.meta.outputs.update_public_key }}" ]; then
+            LDFLAGS="${LDFLAGS} -X EasyDownload/internal/version.UpdatePublicKey=${{ steps.meta.outputs.update_public_key }}"
+          fi
+          go run github.com/wailsapp/wails/v2/cmd/wails@v2.11.0 \
+            build \
+            -platform "${{ matrix.platform }}" \
+            -clean \
+            -s \
+            -ldflags "${LDFLAGS}"
 
-      - name: Package Windows application
+      - name: Build Windows Wails application and NSIS installer
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path build/bin/EasyDownload.exe -DestinationPath "${{ matrix.package }}" -CompressionLevel Optimal
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") {
+              $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+            } else {
+              choco install nsis -y
+              $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+            }
+          }
+          $ldflags = "-X EasyDownload/internal/version.Version=${{ steps.meta.outputs.version }} -X EasyDownload/internal/version.Commit=${{ steps.meta.outputs.commit }} -X EasyDownload/internal/version.BuildTime=${{ steps.meta.outputs.build_time }}"
+          if ("${{ steps.meta.outputs.update_public_key }}" -ne "") {
+            $ldflags = "$ldflags -X EasyDownload/internal/version.UpdatePublicKey=${{ steps.meta.outputs.update_public_key }}"
+          }
+          go run github.com/wailsapp/wails/v2/cmd/wails@v2.11.0 `
+            build `
+            -platform "${{ matrix.platform }}" `
+            -nsis `
+            -clean `
+            -s `
+            -ldflags "$ldflags"
 
-      - name: Upload build artifact
+      - name: Package macOS ZIP and DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent build/bin/EasyDownload.app "${{ matrix.zip_package }}"
+          SKIP_FINDER_LAYOUT=1 bash scripts/build-macos-dmg.sh build/bin/EasyDownload.app "${{ matrix.installer_package }}" EasyDownload
+
+      - name: Package Windows portable ZIP and NSIS setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build/bin/EasyDownload.exe -DestinationPath "${{ matrix.zip_package }}" -CompressionLevel Optimal
+          $nsisOut = "build/bin/EasyDownload-amd64-installer.exe"
+          if (-not (Test-Path $nsisOut)) {
+            throw "Expected NSIS installer not found at $nsisOut"
+          }
+          Copy-Item -Path $nsisOut -Destination "${{ matrix.installer_package }}" -Force
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.package }}
+          path: |
+            ${{ matrix.zip_package }}
+            ${{ matrix.installer_package }}
           if-no-files-found: error
 
   release:
@@ -97,6 +163,12 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -142,20 +214,49 @@ jobs:
               pathlib.Path("release-notes.md").write_text(out, encoding="utf-8")
           PY
 
+      - name: Generate and sign update manifest
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          NOTES_ARG=()
+          if [ -s release-notes.md ]; then
+            NOTES_ARG=(--notes-file release-notes.md)
+          fi
+
+          go run ./cmd/update-tool manifest \
+            --tag "$TAG_NAME" \
+            --repo "$GH_REPO" \
+            --assets-dir release-assets \
+            "${NOTES_ARG[@]}"
+
+          if [ -n "${UPDATE_SIGNING_KEY:-}" ]; then
+            go run ./cmd/update-tool sign \
+              --in release-assets/latest.json \
+              --out release-assets/latest.json.sig
+            go run ./cmd/update-tool verify \
+              --in release-assets/latest.json \
+              --sig release-assets/latest.json.sig
+          else
+            echo "::warning::UPDATE_SIGNING_KEY secret is not configured; publishing latest.json without Ed25519 signature."
+          fi
+
       - name: Publish release
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          ASSETS=(release-assets/*)
           if [ -s release-notes.md ]; then
             gh release create "$TAG_NAME" \
-              release-assets/*.zip \
+              "${ASSETS[@]}" \
               --title "EasyDownload $TAG_NAME" \
               --notes-file release-notes.md
           else
             gh release create "$TAG_NAME" \
-              release-assets/*.zip \
+              "${ASSETS[@]}" \
               --title "EasyDownload $TAG_NAME" \
               --generate-notes
           fi

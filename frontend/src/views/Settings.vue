@@ -13,16 +13,20 @@ import {
   useMessage,
 } from 'naive-ui'
 import {
+  ArrowUpCircleOutline,
   DesktopOutline,
   DocumentTextOutline,
   FolderOpenOutline,
   InformationCircleOutline,
   KeyOutline,
+  OpenOutline,
+  RefreshOutline,
   SaveOutline,
   ShieldCheckmarkOutline,
 } from '@vicons/ionicons5'
 import { useAppStore } from '@/stores/app'
 import { useAccountsStore } from '@/stores/accounts'
+import { useUpdaterStore } from '@/stores/updater'
 import {
   BilibiliLogout,
   CanRestartAsAdmin,
@@ -45,6 +49,7 @@ type SettingsSection = 'general' | 'accounts' | 'proxy' | 'system'
 
 const store = useAppStore()
 const accounts = useAccountsStore()
+const updater = useUpdaterStore()
 const message = useMessage()
 const dialog = useDialog()
 
@@ -321,6 +326,29 @@ async function toggleShowNotification(value: boolean) {
     await store.setShowNotification(value)
   } catch (e) {
     message.error(getErrorMessage(e, '设置失败'))
+  }
+}
+
+async function toggleAutoCheckUpdate(value: boolean) {
+  try {
+    await store.setAutoCheckUpdate(value)
+  } catch (e) {
+    message.error(getErrorMessage(e, '设置失败'))
+  }
+}
+
+async function handleCheckForUpdates() {
+  try {
+    const result = await updater.checkForUpdates()
+    if (result.status === 'up_to_date') {
+      message.success(`当前已是最新版本（v${result.currentVersion || store.appInfo?.version || '2.0.1'}）`)
+      return
+    }
+    if (result.update) {
+      updater.showModal = true
+    }
+  } catch (e) {
+    message.error(getErrorMessage(e, '检查更新失败'))
   }
 }
 
@@ -830,15 +858,87 @@ async function clearLogs() {
               </div>
             </div>
 
-            <div class="ed-card p-5 space-y-2.5">
-              <div class="text-sm font-semibold mb-1">关于 EasyDownload</div>
-              <div class="flex items-center justify-between text-xs">
-                <span class="text-text-secondary">应用版本</span>
-                <span class="font-mono tabular-nums">{{ store.appInfo?.version || '2.0.1' }}</span>
+            <div class="ed-card divide-y divide-border">
+              <div class="p-5 flex items-center justify-between gap-4 flex-wrap">
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-semibold">关于 EasyDownload</span>
+                    <NTag
+                      v-if="updater.state.status === 'ready'"
+                      type="success"
+                      size="tiny"
+                      :bordered="false"
+                    >
+                      v{{ updater.state.update?.version }} 已就绪
+                    </NTag>
+                    <NTag
+                      v-else-if="updater.hasUpdate"
+                      type="info"
+                      size="tiny"
+                      :bordered="false"
+                    >
+                      发现新版本 v{{ updater.state.update?.version }}
+                    </NTag>
+                    <NTag
+                      v-else-if="updater.state.status === 'up_to_date'"
+                      type="success"
+                      size="tiny"
+                      :bordered="false"
+                    >
+                      已是最新
+                    </NTag>
+                  </div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    当前版本 <span class="font-mono tabular-nums">v{{ store.appInfo?.version || '2.0.1' }}</span> · Wails v2 · Go · Vue 3
+                  </div>
+                </div>
+                <NSpace size="small">
+                  <NButton
+                    v-if="updater.hasUpdate"
+                    type="primary"
+                    size="small"
+                    @click="updater.showModal = true"
+                  >
+                    <template #icon>
+                      <ArrowUpCircleOutline class="w-4 h-4" />
+                    </template>
+                    {{ updater.isReady ? (updater.state.update?.canAutoInstall ? '重启并更新' : '打开安装包') : '查看更新' }}
+                  </NButton>
+                  <NButton
+                    size="small"
+                    :loading="updater.isChecking"
+                    :disabled="updater.isDownloading || updater.isApplying"
+                    @click="handleCheckForUpdates"
+                  >
+                    <template #icon>
+                      <RefreshOutline class="w-4 h-4" />
+                    </template>
+                    检查更新
+                  </NButton>
+                  <NButton
+                    size="small"
+                    quaternary
+                    @click="updater.openReleasePage()"
+                  >
+                    <template #icon>
+                      <OpenOutline class="w-4 h-4" />
+                    </template>
+                    发布页
+                  </NButton>
+                </NSpace>
               </div>
-              <div class="flex items-center justify-between text-xs">
-                <span class="text-text-secondary">技术架构</span>
-                <span>Wails v2 · Go · Vue 3</span>
+
+              <div class="p-5 flex items-center justify-between gap-4">
+                <div>
+                  <div class="text-sm font-semibold">启动时自动检查更新</div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    从 GitHub Releases 静默检查新版本（自动复用应用上游代理与系统代理）
+                  </div>
+                </div>
+                <NSwitch
+                  :value="store.autoCheckUpdate"
+                  @update:value="toggleAutoCheckUpdate"
+                />
               </div>
             </div>
           </template>

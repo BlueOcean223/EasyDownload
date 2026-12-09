@@ -67,7 +67,9 @@ const baseSettings: SettingsSnapshot = {
   proxyDebug: false,
   closeAction: '',
   dontAskOnClose: false,
-  dontRemindCertWizard: false
+  dontRemindCertWizard: false,
+  autoCheckUpdate: true,
+  ignoredUpdateVersion: ''
 }
 
 const baseRuntimeInfo: AppRuntimeInfo = {

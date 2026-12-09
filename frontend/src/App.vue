@@ -13,6 +13,7 @@ import {
   zhCN,
 } from 'naive-ui'
 import {
+  ArrowUpCircleOutline,
   CloseOutline,
   CloudDownloadOutline,
   LinkOutline,
@@ -25,10 +26,12 @@ import {
 } from '@vicons/ionicons5'
 import { useAppStore } from '@/stores/app'
 import { useAccountsStore } from '@/stores/accounts'
+import { useUpdaterStore } from '@/stores/updater'
 import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
 import { darkThemeOverrides, lightThemeOverrides } from '@/theme/naive'
 import AccountHubModal from '@/components/AccountHubModal.vue'
 import CloseConfirmDialog from '@/components/CloseConfirmDialog.vue'
+import UpdateModal from '@/components/UpdateModal.vue'
 import {
   Environment,
   EventsOn,
@@ -42,6 +45,7 @@ const router = useRouter()
 const route = useRoute()
 const store = useAppStore()
 const accounts = useAccountsStore()
+const updater = useUpdaterStore()
 
 const showAccountHub = ref(false)
 const showCloseDialog = ref(false)
@@ -49,6 +53,7 @@ const osPlatform = ref('')
 const displayTheme = ref<'dark' | 'light'>(store.theme)
 let themeTransitioning = false
 let themeFallbackTimer: number | null = null
+let startupUpdateTimer: number | null = null
 let unmounted = false
 const appEventUnsubscribers: Array<() => void> = []
 
@@ -80,6 +85,19 @@ const accountSummaryLabel = computed(() => {
   if (accounts.bilibiliLoggedIn) return accounts.bilibiliUser?.username || 'B站已连'
   if (DOUYIN_CLI_COMMENTS_ENABLED && accounts.douyinReady) return accounts.douyinStatus?.nickname || '抖音已连'
   return '平台账号'
+})
+
+const updatePillLabel = computed(() => {
+  const status = updater.state.status
+  if (status === 'downloading') {
+    const pct = Math.round(updater.state.progress?.percent ?? 0)
+    return `更新 ${pct}%`
+  }
+  if (status === 'verifying') return '校验更新'
+  if (status === 'ready') return updater.state.update?.canAutoInstall ? '重启更新' : '打开更新'
+  if (status === 'applying') return '重启中'
+  const ver = updater.state.update?.version
+  return ver ? `v${ver}` : '新版本'
 })
 
 function syncNativeBackground(theme: 'dark' | 'light') {
@@ -156,7 +174,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 function handleGlobalKeydown(e: KeyboardEvent) {
   if (e.isComposing || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
-  if (showAccountHub.value || showCloseDialog.value) return
+  if (showAccountHub.value || showCloseDialog.value || updater.showModal) return
   if (isEditableTarget(e.target)) return
   if (typeof document !== 'undefined' && document.querySelector('[role="dialog"], .n-modal-mask')) return
 
@@ -313,11 +331,28 @@ onMounted(async () => {
   if (unmounted) return
   syncNativeBackground(store.theme)
   void accounts.refreshAll()
+  await updater.init()
+  if (unmounted) return
+  if (store.autoCheckUpdate) {
+    startupUpdateTimer = window.setTimeout(() => {
+      startupUpdateTimer = null
+      if (!unmounted && store.autoCheckUpdate) {
+        void updater.checkForUpdates().catch(() => {
+          // Silent background check failures stay non-intrusive on startup
+        })
+      }
+    }, 3000)
+  }
 })
 
 onUnmounted(() => {
   unmounted = true
   window.removeEventListener('keydown', handleGlobalKeydown)
+  updater.dispose()
+  if (startupUpdateTimer !== null) {
+    window.clearTimeout(startupUpdateTimer)
+    startupUpdateTimer = null
+  }
   while (appEventUnsubscribers.length > 0) {
     const unsubscribe = appEventUnsubscribers.pop()
     try {
@@ -380,6 +415,20 @@ onUnmounted(() => {
 
             <!-- Right: Context Capsules + Theme + Custom Windows Controls -->
             <div class="justify-self-end flex items-center gap-2 min-w-0 no-drag">
+              <NTooltip v-if="updater.showHeaderIndicator">
+                <template #trigger>
+                  <button
+                    type="button"
+                    class="update-available-pill flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-colors"
+                    @click="updater.showModal = true"
+                  >
+                    <ArrowUpCircleOutline class="w-3.5 h-3.5 flex-shrink-0" />
+                    <span class="hidden md:inline font-mono tabular-nums">{{ updatePillLabel }}</span>
+                  </button>
+                </template>
+                发现新版本 v{{ updater.state.update?.version }}，点击查看更新详情
+              </NTooltip>
+
               <NTooltip v-if="store.proxyRunning">
                 <template #trigger>
                   <button
@@ -492,6 +541,9 @@ onUnmounted(() => {
 
           <!-- Close Confirmation Dialog -->
           <CloseConfirmDialog v-model:show="showCloseDialog" />
+
+          <!-- Auto-Update Dialog -->
+          <UpdateModal v-model:show="updater.showModal" />
         </div>
       </NDialogProvider>
     </NMessageProvider>
@@ -529,6 +581,16 @@ onUnmounted(() => {
 }
 
 .proxy-active-pill:hover {
+  filter: brightness(1.08);
+}
+
+.update-available-pill {
+  background: var(--accent-soft);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  color: var(--accent);
+}
+
+.update-available-pill:hover {
   filter: brightness(1.08);
 }
 

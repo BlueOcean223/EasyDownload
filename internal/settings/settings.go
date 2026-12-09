@@ -41,6 +41,8 @@ type SettingsSnapshot struct {
 	UseUpstreamProxy     bool   `json:"useUpstreamProxy"`
 	ProxyDebug           bool   `json:"proxyDebug"`
 	DontRemindCertWizard bool   `json:"dontRemindCertWizard"`
+	AutoCheckUpdate      bool   `json:"autoCheckUpdate"`
+	IgnoredUpdateVersion string `json:"ignoredUpdateVersion"`
 }
 
 // Snapshot is kept as a source-compatible Go alias while callers migrate to
@@ -64,6 +66,8 @@ type SettingsPatch struct {
 	UseUpstreamProxy     *bool   `json:"useUpstreamProxy,omitempty"`
 	ProxyDebug           *bool   `json:"proxyDebug,omitempty"`
 	DontRemindCertWizard *bool   `json:"dontRemindCertWizard,omitempty"`
+	AutoCheckUpdate      *bool   `json:"autoCheckUpdate,omitempty"`
+	IgnoredUpdateVersion *string `json:"ignoredUpdateVersion,omitempty"`
 }
 
 // Patch is a source-compatible Go alias for SettingsPatch.
@@ -460,6 +464,7 @@ func FromConfig(cfg *config.Config) SettingsSnapshot {
 		DontAskOnClose: cfg.DontAskOnClose, Theme: cfg.Theme, Language: cfg.Language,
 		UpstreamProxy: cfg.UpstreamProxy, UseUpstreamProxy: cfg.UseUpstreamProxy,
 		ProxyDebug: cfg.ProxyDebug, DontRemindCertWizard: cfg.DontRemindCertWizard,
+		AutoCheckUpdate: cfg.AutoCheckUpdate, IgnoredUpdateVersion: cfg.IgnoredUpdateVersion,
 	}
 }
 
@@ -509,6 +514,12 @@ func ApplyPatch(cfg *config.Config, patch SettingsPatch) {
 	if patch.DontRemindCertWizard != nil {
 		cfg.DontRemindCertWizard = *patch.DontRemindCertWizard
 	}
+	if patch.AutoCheckUpdate != nil {
+		cfg.AutoCheckUpdate = *patch.AutoCheckUpdate
+	}
+	if patch.IgnoredUpdateVersion != nil {
+		cfg.IgnoredUpdateVersion = strings.TrimSpace(*patch.IgnoredUpdateVersion)
+	}
 }
 
 func applySnapshot(cfg *config.Config, snapshot SettingsSnapshot) {
@@ -527,6 +538,8 @@ func applySnapshot(cfg *config.Config, snapshot SettingsSnapshot) {
 	cfg.UseUpstreamProxy = snapshot.UseUpstreamProxy
 	cfg.ProxyDebug = snapshot.ProxyDebug
 	cfg.DontRemindCertWizard = snapshot.DontRemindCertWizard
+	cfg.AutoCheckUpdate = snapshot.AutoCheckUpdate
+	cfg.IgnoredUpdateVersion = snapshot.IgnoredUpdateVersion
 }
 
 func Validate(snapshot SettingsSnapshot) error {
@@ -557,6 +570,9 @@ func Validate(snapshot SettingsSnapshot) error {
 	}
 	if snapshot.CloseAction != "" && snapshot.CloseAction != "exit" && snapshot.CloseAction != "minimize" {
 		return fmt.Errorf("closeAction must be '', 'exit', or 'minimize'")
+	}
+	if len(snapshot.IgnoredUpdateVersion) > 64 || strings.ContainsAny(snapshot.IgnoredUpdateVersion, "\r\n\x00") {
+		return fmt.Errorf("ignoredUpdateVersion is invalid")
 	}
 	upstreamProxy := strings.TrimSpace(snapshot.UpstreamProxy)
 	if snapshot.UseUpstreamProxy && upstreamProxy == "" {
@@ -627,5 +643,7 @@ func Diff(a, b SettingsSnapshot) Changed {
 	add("useUpstreamProxy", a.UseUpstreamProxy != b.UseUpstreamProxy)
 	add("proxyDebug", a.ProxyDebug != b.ProxyDebug)
 	add("dontRemindCertWizard", a.DontRemindCertWizard != b.DontRemindCertWizard)
+	add("autoCheckUpdate", a.AutoCheckUpdate != b.AutoCheckUpdate)
+	add("ignoredUpdateVersion", a.IgnoredUpdateVersion != b.IgnoredUpdateVersion)
 	return changed
 }

@@ -37,6 +37,8 @@ var defaultFieldEffectRegistry = FieldEffectRegistry{
 	"useUpstreamProxy":     FieldEffectCritical,
 	"proxyDebug":           FieldEffectCritical,
 	"dontRemindCertWizard": FieldEffectPure,
+	"autoCheckUpdate":      FieldEffectPure,
+	"ignoredUpdateVersion": FieldEffectPure,
 }
 
 func DefaultFieldEffectRegistry() FieldEffectRegistry {

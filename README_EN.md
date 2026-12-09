@@ -14,6 +14,7 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 - **Precision Native UI**: Centered top segmented navigation, high-contrast dark & light themes, and a unified platform Account Hub
 - **Reliable Downloads**: Built-in queueing, resume support, state persistence, and failed/canceled grouping
 - **Local Security Boundary**: Internal API and proxy bind to `127.0.0.1` by default, with token checks for browser-facing routes
+- **Installers & In-App Auto-Update**: Ships Windows per-user NSIS installer (no UAC), macOS drag-to-Applications DMG, and signed in-app auto-updates (Ed25519 manifest signature + SHA-256 verification, with automatic fallback to opening the installer in restricted environments)
 
 ## Screenshots
 
@@ -94,13 +95,30 @@ go install github.com/wailsapp/wails/v2/cmd/wails@v2.11.0
 wails dev
 ```
 
-### Build
+### Build & Installers
 
 ```bash
 wails build
 ```
 
-Build output is located in the `build/bin/` directory.
+Build output is located in the `build/bin/` directory:
+
+- **Windows NSIS Installer**: Run `wails build -platform windows/amd64 -nsis` (per-user installation by default, supporting UAC-free silent in-app updates)
+- **macOS DMG Installer**: Run `wails build -platform darwin/universal`, then:
+
+```bash
+bash scripts/build-macos-dmg.sh build/bin/EasyDownload.app EasyDownload-macos-universal.dmg
+```
+
+### Auto-Update Signing Key Setup (Maintainers)
+
+The GitHub Actions release workflow uses `cmd/update-tool` to generate and sign `latest.json` / `latest.json.sig` with Ed25519 and embeds the derived public key into release builds:
+
+```bash
+go run ./cmd/update-tool keygen
+```
+
+Save the generated `UPDATE_SIGNING_KEY` in GitHub **Settings → Secrets and variables → Actions → New repository secret** to enable verified one-click auto-updates.
 
 ### Settings / Wails binding contract
 

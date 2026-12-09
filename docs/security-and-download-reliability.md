@@ -152,7 +152,23 @@ SESSDATA 只用于 Bilibili API/auth 请求和权限判断，不发送给媒体 
 
 运行中的 proxyPort 变更返回 `scope=proxy`，停止态可 live apply；apiPort 使用 `scope=app`。`app.go` 不保存用户设置镜像，Settings 模块不依赖 Wails。
 
-## 8. 验收命令
+## 8. 安装器与自动更新安全边界
+
+EasyDownload 通过 GitHub Releases 发布 Windows 用户级 NSIS 安装程序（`EasyDownload-windows-amd64-setup.exe`）、Windows 便携压缩包（`EasyDownload-windows-amd64.zip`）、macOS 拖拽式 DMG（`EasyDownload-macos-universal.dmg`）与 macOS 更新压缩包（`EasyDownload-macos-universal.zip`），同时附带 `latest.json`、`latest.json.sig` 与 `SHA256SUMS.txt`。
+
+- **单一版本源**：运行时版本统一由 `internal/version.Version`（CI 通过 `-ldflags` 注入）提供，`GetAppInfo().Version` 不再受历史 `config.json` 滞后版本影响。
+- **Ed25519 签名与 fail-closed 校验**：
+  - 发布流水线通过 `cmd/update-tool` 生成 `latest.json` 并用仓库 Secret `UPDATE_SIGNING_KEY` 签发 `latest.json.sig`，同时将派生公钥注入正式发布二进制。
+  - 客户端默认请求 `https://github.com/BlueOcean223/EasyDownload/releases/latest/download/latest.json`（避开未鉴权 `api.github.com` 限流），复用应用配置的 `upstreamProxy`（HTTP/HTTPS/SOCKS5/SOCKS5h）或系统环境代理。
+  - 所有清单与更新包 URL（含重定向每一跳）均强制 HTTPS 且限定官方 GitHub 域名白名单（`github.com`、`api.github.com`、`objects.githubusercontent.com`、`objects-origin.githubusercontent.com`、`release-assets.githubusercontent.com`、`github-releases.githubusercontent.com`）。
+  - 启用内置公钥的发布版本采用严格 fail-closed：缺少或未通过 Ed25519 验签时直接中止；未配置公钥的开发构建仅允许展示版本提示并引导至发布页，拒绝自动下载/执行。
+  - 下载过程单遍计算 SHA-256 并限制最大体积，应用更新前再次校验磁盘文件大小与 SHA-256；便携 ZIP 解包拒绝 Zip Slip 路径穿越与符号链接。
+- **平台原子替换与受限降级**：
+  - Windows NSIS 用户级安装默认落盘 `%LOCALAPPDATA%\Programs\EasyDownload`，静默升级传参 `/S /RELAUNCH /D=<installDir>`（`/D=` 置于末尾且不加引号）并在覆盖前等待旧进程释放句柄；卸载保留用户配置、证书和下载目录。
+  - Windows 便携版与 macOS `.app` 由已校验的新版二进制以无界面 `--apply-update` 模式等待旧 PID 退出后执行同卷备份 + 原子切换 + 失败回滚，随后拉起新版本并执行固定路径范围的 `--cleanup-update` 清理（不接受任意外部删除路径）。
+  - macOS 从只读 DMG、`/AppTranslocation/` 隔离目录或不可写路径运行，以及开发构建环境，自动降级为打开已校验 DMG/安装程序或跳转发布页；重启更新始终经由 `RequestQuit()` 完整还原系统代理与落盘下载状态。
+
+## 9. 验收命令
 
 ```bash
 go test ./...

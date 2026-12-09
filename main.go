@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"embed"
+	"os"
 	goruntime "runtime"
 
 	_ "EasyDownload/internal/platformfix"
+	"EasyDownload/internal/updater"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -19,6 +21,10 @@ import (
 var frontendAssets embed.FS
 
 func main() {
+	if handled, exitCode := updater.HandleHelperCLI(os.Args); handled {
+		os.Exit(exitCode)
+	}
+
 	// Create an instance of the app structure
 	app := NewApp()
 

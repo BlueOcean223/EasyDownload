@@ -29,7 +29,9 @@ import (
 	"EasyDownload/internal/proxy"
 	"EasyDownload/internal/settings"
 	"EasyDownload/internal/tray"
+	"EasyDownload/internal/updater"
 	"EasyDownload/internal/utils"
+	"EasyDownload/internal/version"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -66,6 +68,7 @@ type App struct {
 	configManager      *config.ConfigManager
 	detectionStore     detection.Store
 	settingsModule     *settings.Module
+	updateManager      *updater.Manager
 	settingsRuntimeMu  sync.Mutex
 	douyinInitMu       sync.Mutex
 
@@ -114,6 +117,25 @@ func (a *App) startup(ctx context.Context) {
 	}
 	a.settingsModule = settings.NewModule(a.configManager, appSettingsEffectPlanner{app: a})
 	cfg := a.currentConfig()
+
+	appVer := version.AppVersion()
+	if cfg.Version != appVer {
+		a.updateRuntimeMetadataBestEffort(config.RuntimeMetadataPatch{Version: &appVer})
+	}
+
+	a.updateManager = updater.NewManager(updater.Options{
+		CurrentVersion: appVer,
+		AppDataDir:     utils.GetAppDataDir(),
+		ProxyProvider: func() (bool, string) {
+			s := a.currentSettings()
+			return s.UseUpstreamProxy, s.UpstreamProxy
+		},
+	})
+	a.updateManager.SetOnStateChange(func(state updater.State) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "update:state", state)
+		}
+	})
 
 	if cfg.ProxyDebug {
 		logger.GetGlobalLogger().SetLevel(logger.LevelDebug)
@@ -334,6 +356,11 @@ func (a *App) initTray() {
 // shutdown is called when the app is closing
 func (a *App) shutdown(ctx context.Context) {
 	a.shuttingDown.Store(true)
+
+	// Cancel any active update download so HTTP streams close cleanly.
+	if a.updateManager != nil {
+		a.updateManager.CancelDownload()
+	}
 
 	// Cancel any active Douyin comment scan first so subprocesses exit promptly.
 	a.douyinInitMu.Lock()
@@ -1663,7 +1690,7 @@ type AppRuntimeInfo struct {
 // through GetSettings and UpdateSettings.
 func (a *App) GetAppInfo() AppRuntimeInfo {
 	cfg := a.currentConfig()
-	info := AppRuntimeInfo{Version: cfg.Version, APIPort: cfg.APIPort}
+	info := AppRuntimeInfo{Version: version.AppVersion(), APIPort: cfg.APIPort}
 	if a.ffmpegManager != nil {
 		info.FFmpegPath = a.ffmpegManager.GetPath()
 	}
@@ -1803,4 +1830,79 @@ func (a *App) RestartAsAdmin() error {
 // CanRestartAsAdmin returns true if the platform supports restarting with admin privileges.
 func (a *App) CanRestartAsAdmin() bool {
 	return utils.CanRestartAsAdmin()
+}
+
+// ==================== Auto-Update Methods ====================
+
+// GetUpdateState returns the latest revisioned updater state snapshot.
+func (a *App) GetUpdateState() updater.State {
+	if a.updateManager == nil {
+		return updater.State{
+			Status:         updater.StatusIdle,
+			CurrentVersion: version.AppVersion(),
+			Revision:       1,
+		}
+	}
+	return a.updateManager.State()
+}
+
+// CheckForUpdates checks GitHub Releases for a newer version.
+func (a *App) CheckForUpdates() (updater.State, error) {
+	if a.updateManager == nil {
+		return a.GetUpdateState(), fmt.Errorf("updater is not initialized")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.updateManager.Check(ctx)
+}
+
+// DownloadUpdate downloads and verifies the available update package.
+func (a *App) DownloadUpdate() (updater.State, error) {
+	if a.updateManager == nil {
+		return a.GetUpdateState(), fmt.Errorf("updater is not initialized")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.updateManager.Download(ctx)
+}
+
+// CancelUpdateDownload aborts an in-progress update package download.
+func (a *App) CancelUpdateDownload() updater.State {
+	if a.updateManager == nil {
+		return a.GetUpdateState()
+	}
+	return a.updateManager.CancelDownload()
+}
+
+// ApplyUpdate verifies the downloaded package and launches the platform updater.
+// When an in-place replacement or silent installer requires restarting the app,
+// the backend triggers RequestQuit() so proxy and download state shut down cleanly.
+func (a *App) ApplyUpdate() error {
+	if a.updateManager == nil {
+		return fmt.Errorf("updater is not initialized")
+	}
+	ctx := a.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	shouldQuit, err := a.updateManager.Apply(ctx)
+	if err != nil {
+		return err
+	}
+	if shouldQuit {
+		a.RequestQuit()
+	}
+	return nil
+}
+
+// OpenDownloadedUpdate opens the verified downloaded installer or archive.
+func (a *App) OpenDownloadedUpdate() error {
+	if a.updateManager == nil {
+		return fmt.Errorf("updater is not initialized")
+	}
+	return a.updateManager.OpenDownloaded()
 }

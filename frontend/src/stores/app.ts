@@ -107,6 +107,10 @@ export const useAppStore = defineStore('app', () => {
   // Welcome wizard behavior
   const dontRemindCertWizard = ref(false)
 
+  // Auto-update preferences
+  const autoCheckUpdate = ref(true)
+  const ignoredUpdateVersion = ref('')
+
   // Computed
   const pendingDownloads = computed(() =>
     downloads.value.filter(d => d.status === 'pending' || d.status === 'running' || d.status === 'paused')
@@ -132,6 +136,8 @@ export const useAppStore = defineStore('app', () => {
     closeAction.value = snapshot.closeAction
     dontAskOnClose.value = snapshot.dontAskOnClose
     dontRemindCertWizard.value = snapshot.dontRemindCertWizard
+    autoCheckUpdate.value = snapshot.autoCheckUpdate
+    ignoredUpdateVersion.value = snapshot.ignoredUpdateVersion
     document.documentElement.setAttribute('data-theme', snapshot.theme)
   }
 
@@ -165,7 +171,9 @@ export const useAppStore = defineStore('app', () => {
       upstreamProxy: snapshot.upstreamProxy,
       useUpstreamProxy: snapshot.useUpstreamProxy,
       proxyDebug: snapshot.proxyDebug,
-      dontRemindCertWizard: snapshot.dontRemindCertWizard
+      dontRemindCertWizard: snapshot.dontRemindCertWizard,
+      autoCheckUpdate: snapshot.autoCheckUpdate,
+      ignoredUpdateVersion: snapshot.ignoredUpdateVersion
     }
   }
 
@@ -931,6 +939,14 @@ export const useAppStore = defineStore('app', () => {
     await updateSettings({ dontRemindCertWizard: dontRemind })
   }
 
+  async function setAutoCheckUpdate(enabled: boolean) {
+    await updateSettings({ autoCheckUpdate: enabled })
+  }
+
+  async function setIgnoredUpdateVersion(version: string) {
+    await updateSettings({ ignoredUpdateVersion: version })
+  }
+
   async function setUseUpstreamProxy(enabled: boolean, upstreamProxy?: string) {
     const patch: SettingsPatch = { useUpstreamProxy: enabled }
     // Enabling and supplying the endpoint form one valid candidate snapshot;
@@ -994,6 +1010,8 @@ export const useAppStore = defineStore('app', () => {
     closeAction,
     dontAskOnClose,
     dontRemindCertWizard,
+    autoCheckUpdate,
+    ignoredUpdateVersion,
 
     // Computed
     pendingDownloads,
@@ -1025,6 +1043,8 @@ export const useAppStore = defineStore('app', () => {
     setAppLanguage,
     setCloseBehavior,
     setDontRemindCertWizard,
+    setAutoCheckUpdate,
+    setIgnoredUpdateVersion,
     setUseUpstreamProxy,
     setUpstreamProxy,
     setProxyDebug,
