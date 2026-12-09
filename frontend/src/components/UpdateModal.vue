@@ -298,7 +298,7 @@ function closeModal() {
     </div>
 
     <div v-else class="py-4 text-center text-sm text-text-secondary">
-      当前已是最新版本（v{{ updater.state.currentVersion || appStore.appInfo?.version || '2.0.1' }}）。
+      当前已是最新版本（v{{ updater.state.currentVersion || appStore.appInfo?.version || '2.1.0' }}）。
     </div>
 
     <template #footer>

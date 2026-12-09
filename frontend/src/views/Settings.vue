@@ -341,7 +341,7 @@ async function handleCheckForUpdates() {
   try {
     const result = await updater.checkForUpdates()
     if (result.status === 'up_to_date') {
-      message.success(`当前已是最新版本（v${result.currentVersion || store.appInfo?.version || '2.0.1'}）`)
+      message.success(`当前已是最新版本（v${result.currentVersion || store.appInfo?.version || '2.1.0'}）`)
       return
     }
     if (result.update) {
@@ -889,7 +889,7 @@ async function clearLogs() {
                     </NTag>
                   </div>
                   <div class="text-xs text-text-secondary mt-0.5">
-                    当前版本 <span class="font-mono tabular-nums">v{{ store.appInfo?.version || '2.0.1' }}</span> · Wails v2 · Go · Vue 3
+                    当前版本 <span class="font-mono tabular-nums">v{{ store.appInfo?.version || '2.1.0' }}</span> · Wails v2 · Go · Vue 3
                   </div>
                 </div>
                 <NSpace size="small">

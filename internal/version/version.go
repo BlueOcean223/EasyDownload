@@ -9,7 +9,7 @@ import "strings"
 //	-X EasyDownload/internal/version.BuildTime=<rfc3339>
 //	-X EasyDownload/internal/version.UpdatePublicKey=<base64-ed25519-pubkey>
 var (
-	Version         = "2.0.1"
+	Version         = "2.1.0"
 	Commit          = ""
 	BuildTime       = ""
 	UpdatePublicKey = ""

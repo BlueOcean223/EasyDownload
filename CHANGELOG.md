@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-09
+
+### Added
+- **Windows / macOS 原生安装包与双端发布产物**：
+  - **Windows NSIS 用户级安装程序**（`EasyDownload-windows-amd64-setup.exe`）：默认安装至 `%LOCALAPPDATA%\Programs\EasyDownload`（免 UAC 提权），支持中英双语界面、WebView2 运行时检测、覆盖安装前自动等待旧进程退出、保留用户配置/证书/下载目录的干净卸载以及应用内静默更新（`/S /RELAUNCH /D=...`）；同时继续提供便携版 `EasyDownload-windows-amd64.zip`。
+  - **macOS 拖拽式 DMG 安装镜像**（`EasyDownload-macos-universal.dmg`）：新增 `scripts/build-macos-dmg.sh` 自动化打包脚本，内置 `Applications` 快捷链接与卷图标并经 `hdiutil verify` 校验；同时保留 `EasyDownload-macos-universal.zip` 供应用内自动更新与直下使用。
+- **完整应用内自动更新（Ed25519 签名 + SHA-256 完整性校验）**：
+  - 新增纯 Go 签名工具 `cmd/update-tool` 与自动更新引擎 `internal/updater`，GitHub Actions 发布流水线自动生成并签发 `latest.json`、`latest.json.sig` 与 `SHA256SUMS.txt`，并将派生 Ed25519 公钥注入正式版二进制。
+  - 客户端默认通过 GitHub Release 静态下载路径检查更新（规避未鉴权 API 限流），自动复用应用 `upstreamProxy`（HTTP/HTTPS/SOCKS5/SOCKS5h）与系统代理；严格校验 HTTPS + 官方 GitHub 域名白名单、Ed25519 签名与双阶段 SHA-256，并在受限运行环境（macOS 只读镜像 / App Translocation / 无写权限目录 / 开发构建）自动降级为打开已校验安装包或跳转发布页。
+  - 支持 Windows NSIS 静默升级重启、Windows 便携版与 macOS `.app` 同卷原子替换（含失败回滚与自动清理）；重启更新前自动检查运行中下载任务并经 `RequestQuit()` 完整还原系统代理与持久化队列状态。
+  - 新增前端更新状态管理（`stores/updater.ts`）、更新详情弹窗（`UpdateModal.vue`，含更新日志、实时下载进度、取消下载、忽略此版本）、顶栏低干扰更新胶囊及设置页「日志与关于」手动检查与启动自动检查开关（统一接入 Settings 事务）。
+
+### Changed
+- **单一构建期版本源**（`internal/version`）：通过 `-ldflags` 在构建期统一注入版本、提交哈希、构建时间与更新验签公钥，修复 `GetAppInfo()` 读取历史 `config.json` 导致升级后版本号不刷新的问题；兼容旧配置文件并默认开启 `autoCheckUpdate`。
+
 ## [2.0.1] - 2026-12-05
 
 ### Changed
@@ -90,7 +105,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - 统一可靠下载架构：持久化 v2 任务队列、共享 Fetch 断点续传与镜像回退、原子无覆盖最终发布、事务型设置补丁与本地回环安全边界。
 - 自动化 GitHub Actions 构建与发布工作流（macOS Universal 与 Windows x64）。
 
-[Unreleased]: https://github.com/BlueOcean223/EasyDownload/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/BlueOcean223/EasyDownload/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/BlueOcean223/EasyDownload/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/BlueOcean223/EasyDownload/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/BlueOcean223/EasyDownload/compare/v1.1.0...v2.0.0
 [1.1.0]: https://github.com/BlueOcean223/EasyDownload/compare/v1.0.0...v1.1.0
