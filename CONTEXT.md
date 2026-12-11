@@ -106,9 +106,29 @@ A user action that abandons a download task execution and allows temporary execu
 
 A user action that removes a download task from the application's task list and persistent task store. Task removal cleans temporary artifacts but does not imply deleting already produced final artifacts unless the user explicitly asks for file deletion.
 
+### Logical Resource Key
+
+An optional platform-supplied stable identifier (`ResourceIdentity.Key`) representing a single logical byte entity independent of short-lived signed CDN URLs. When set, the file fetcher matches resumable sidecars by key and prefers the previous mirror while still requiring strong `ETag`/`Last-Modified` validators, `If-Range`, `Content-Range`, and total length consistency.
+
+### Resumable Multipart Transfer
+
+An explicitly enabled chunked transfer mode in `internal/download/fetch/` that splits large resources into fixed-size parts under a task-scoped `.multipart` directory (writing each part to `.partial` before atomic part commit and final atomic assembly). Multipart is gated by `GET Range` probing, shared validator/size checks across all parts, and is preserved across pause or transient network drops when resume is enabled.
+
+### Publish Intent
+
+A durable pre-commit record persisted by `PublishFinal` before moving a verified temporary file into its reserved final path using a native no-replace primitive. It captures the generation, temporary path, final path, size, and SHA-256 so crash recovery can claim an already visible final artifact without re-executing the adapter or overwriting existing files.
+
+### Task Version Fence
+
+The monotonic identity tuple `(instance, generation, revision)` carried on public download task snapshots, stop receipts, and lifecycle events. `instance` distinguishes separate tasks that reuse an ID after removal, `generation` separates execution attempts (resume/retry) within one instance, and `revision` orders events within a generation so stale commands or late events cannot overwrite newer state.
+
+### Lifecycle Operation Receipt and Event
+
+The asynchronous stop contract for pause, cancel, and remove commands. The Wails RPC returns a typed `StopReceipt` immediately with an operation ID, effective stop reason, execution state, operation revision, and task version fence; the terminal outcome arrives via a revisioned `download:lifecycle` `StopEvent` carrying an authoritative public task snapshot.
+
 ### Legacy Download Task
 
-A download task saved by an older application version. During the architecture refactor, legacy download tasks are not a compatibility target and may be discarded rather than inferred.
+A download task saved in the v1 `downloads.json` file by an older application version. Legacy tasks are not imported into `downloads.v2.json`, and `downloads.json` is left byte-for-byte untouched for rollback; when a non-empty v1 file is detected, the Downloads page shows a one-time `download.legacy_state_preserved` notice.
 
 ### Platform-Specific Download
 
@@ -130,17 +150,37 @@ A runtime action caused by a settings update. Settings effects apply validated s
 
 A settings effect that must succeed for the settings update to be accepted and persisted. Critical effects protect runtime correctness, such as proxy reconfiguration, proxy port availability, download directory writability, or startup integration.
 
+### Deferred Settings Effect
+
+A settings effect whose change is persisted immediately but cannot be applied live without restarting a subsystem or the application. Deferred effects are surfaced through typed `restartRequirements` (for example `scope=proxy` when changing `proxyPort` while the proxy is running, or `scope=app` for `apiPort`).
+
 ### Best-Effort Settings Effect
 
-A settings effect whose failure does not block persistence of an accepted settings update. Best-effort effects are diagnostic, presentational, or recoverable side effects such as publishing UI events or refreshing tray presentation.
+A settings effect whose failure does not block persistence of an accepted settings update. Best-effort effects are diagnostic, presentational, or recoverable side effects such as publishing UI events or refreshing tray presentation, and their failures are surfaced via `warnings` and `settings:diagnostic`.
 
 ### Wails Binding Surface
 
-The Go methods exposed to the Vue frontend through Wails generation. In this refactor, the Wails binding surface is an internal same-version application seam, not a public compatibility contract.
+The Go methods and DTOs exposed to the Vue frontend through pinned Wails v2.11.0 code generation (`frontend/wailsjs/`). It is an internal same-version application seam locked by explicit frontend normalizers (`stores/app.ts`, `stores/updater.ts`), `frontend/settings-bindings.denylist.txt`, and `frontend/src/settings-bindings.test.ts`.
 
 ### Feature Slice Migration
 
 A migration that changes backend bindings, generated Wails bindings, frontend stores, and UI calls for one coherent feature area in the same pull request. Each feature slice must remain buildable and type-checkable after migration.
+
+### Unified Link Hub
+
+The default `Home.vue` entry point that auto-detects Bilibili, Douyin, and Xiaohongshu links, share texts, and bare IDs and routes results to the matching workspace under `frontend/src/components/platform/`.
+
+### On-Demand MITM
+
+The WeChat Channels capture architecture in which local CA certificate installation and MITM proxy startup are opt-in on the dedicated `WechatChannels.vue` page rather than prompted globally on first launch, and MITM decryption stays restricted to the WeChat Channels page/script domain allowlist.
+
+### Build-Time Version Source
+
+The `internal/version` package populated via `-ldflags` during builds (`Version`, `Commit`, `BuildTime`, `UpdatePublicKey`). It is the sole runtime source for application version metadata and embedded update verification keys, avoiding drift from persisted `config.json` files.
+
+### Signed Update Manifest and Install Mode
+
+The release distribution contract (`latest.json` + Ed25519 `latest.json.sig` + `SHA256SUMS.txt`) generated by `cmd/update-tool` and consumed by `internal/updater/`. Depending on platform and write permissions, `InstallMode` selects `windows_nsis` (silent NSIS upgrade), `windows_portable` or `macos_bundle` (headless `--apply-update` atomic swap followed by fixed-scope `--cleanup-update`), or `manual` fallback when running from restricted or unverified environments.
 
 ### Detected Video
 

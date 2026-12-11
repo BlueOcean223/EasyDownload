@@ -4,11 +4,11 @@
 //   - Parsing Douyin share URLs/share text, short links, and bare numeric aweme_id values (10-30 digits)
 //   - Fetching metadata via share-page SSR first (using a string-aware brace-balanced window._ROUTER_DATA scanner and automatic anonymous ttwid registration retry), then www.douyin.com aweme/detail and slidesinfo fallbacks
 //   - Probing ratio-based video streams (capped at source resolution) when bit_rate data is unavailable
-//   - Downloading videos with quality selection (720p, 1080p, etc.)
+//   - Downloading videos with quality selection (720p, 1080p, etc.) and 4 MiB / 8 MiB-threshold resumable multipart transfer
 //   - Downloading image albums with concurrent image fetching
-//   - Validator/sidecar-gated resume and no-progress timeout through shared Fetch
-//   - ZIP packaging for album downloads
-//   - Platform adapter integration for unified task management
+//   - Validator/sidecar-gated resume (with logical ResourceIdentity.Key) and no-progress timeout through shared Fetch
+//   - Cancelable zip.Store packaging (WriteZipAtomicContext) for album downloads
+//   - Platform adapter integration with structured HTTP error classification (douyin.resource_expired, douyin.risk_control)
 //
 // Supported Content Types:
 //   - Single videos: downloaded as .mp4 files with selected quality
@@ -20,14 +20,16 @@
 //   - Concurrent image downloads (configurable concurrency)
 //   - Partial download support (select specific images by index)
 //   - Fetch-owned short retry with exponential backoff; HTTP 429 is opt-in
-//   - State persistence via temp directory for resume support
-//   - Temporary ZIP creation followed by manager-owned PublishFinal
+//   - Atomic state persistence via temp directory with corruption self-healing for resume support
+//   - Temporary ZIP creation followed by manager-owned PublishFinal and best-effort post-publish temp cleanup
 //
 // TaskData persists the parsed item, quality, and selected album indices in the
 // v2 snapshot. RunTask selects semantic media candidates, uses only the injected
 // Fetcher for bytes, and publishes through the reserved no-replace output path.
 // The adapter rejects an unknown PlatformDataVersion before decoding TaskData.
-// Pause/shutdown preserve resumable state; cancel/removal clean after worker join.
+// Pause/shutdown preserve resumable state and .multipart chunks; cancel/removal
+// clean task temporaries, sidecars, .assemble.tmp, .multipart, and album temp
+// directories after worker join.
 //
 // Usage with DownloadManager:
 //

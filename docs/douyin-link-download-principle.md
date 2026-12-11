@@ -22,7 +22,8 @@
 - `internal/download/douyin/client.go`
 - `internal/download/douyin/downloader.go`
 - `app.go`
-- `frontend/src/views/Douyin.vue`
+- `frontend/src/views/Home.vue`（聚合链接入口，经 `platformDetector.ts` 自动识别平台）
+- `frontend/src/components/platform/DouyinResult.vue`（抖音专属解析与下载工作区）
 
 ## 2. 总体流程
 
@@ -241,8 +242,8 @@
 1. 根据用户选择的 `qualityKey` 选流
 2. 如果没选中，就回退到第一个可用流
 3. 创建目标文件路径
-4. 把 URL、请求头、断点续传策略和重试策略交给通用 Fetch 模块
-5. Fetch 使用任务专属临时文件下载，支持 validator/sidecar 约束的 Range 续传、服务端忽略 Range 时安全重下、no-progress timeout、短重试和 progress reset
+4. 把 URL、逻辑资源键（`douyin:video:{itemID}:{qualityKey}`）、请求头、断点续传策略（含大文件 4 MiB 分片 / 8 MiB 阈值 / 4 并发的可恢复 multipart 策略）和重试策略交给通用 Fetch 模块
+5. Fetch 使用任务专属临时文件下载，支持 validator/sidecar 约束的 Range 续传与分片续传、服务端忽略 Range 时安全重下、no-progress timeout、短重试和 progress reset；HTTP 401/403/404/410 统一分类为 `douyin.resource_expired`，429 分类为 `douyin.risk_control`
 6. Adapter 校验临时文件后调用 `PublishFinal`，由 manager 按预留路径 no-replace 发布
 
 这样做的目标是把传输能力集中在一个模块里：
@@ -257,12 +258,12 @@
 图集下载走统一的媒体下载核心逻辑：
 
 1. 根据用户选择确定下载哪些索引
-2. 在临时目录中为这次图集下载建立状态文件
+2. 在临时目录中为这次图集下载建立原子写入的状态文件（`internal/utils/album_state.go`，支持损坏自愈）
 3. 校验已经完成的临时文件是否还存在
 4. 并发下载未完成的媒体项；图片和内嵌视频都通过 Fetch 写入临时文件
-5. 周期性保存状态，支持中断后恢复
-6. 全部完成后把临时文件打成 ZIP
-7. 清理临时目录
+5. 周期性原子保存状态，支持中断后恢复
+6. 全部完成后使用支持取消的 `WriteZipAtomicContext` 以 `zip.Store`（零重压缩）打成临时 ZIP，经 `PublishFinal` 原子发布
+7. 仅在 `PublishFinal` 成功后最佳努力清理临时目录（清理失败记录为诊断产物，不推翻已完成状态）
 
 抖音图集默认是并发下载，这和小红书图文的顺序下载不同。
 
@@ -283,9 +284,9 @@
 
 抖音页面的交互很简单：
 
-1. 用户在 `frontend/src/views/Douyin.vue` 输入分享文本或链接
+1. 用户在聚合首页 `frontend/src/views/Home.vue` 输入分享文本、链接或裸数字 `aweme_id`，由 `platformDetector.ts` 自动识别为抖音
 2. 点击“解析”后调用 `GetDouyinVideoInfo`
-3. 前端根据返回的 `DouyinItem` 展示封面、作者、标题、图集或清晰度
+3. 前端切换渲染 `frontend/src/components/platform/DouyinResult.vue`，根据返回的 `DouyinItem` 展示封面、作者、标题、图集或清晰度
 4. 点击“下载视频”或“下载全部”后调用下载接口
 
 ### 7.2 App 层接口
@@ -320,7 +321,7 @@ App 层不会自己直接落盘，也不会创建不可持久化的下载闭包�
 - 文件命名、任务状态、取消/恢复等基础设施不需要重复实现
 - App 重启后，未完成任务通过 `PlatformID=douyin` 找回适配器，并用持久化的 `platformData` 恢复执行
 - 新任务写入 `downloads.v2.json`，旧 `downloads.json` 原样保留且不自动导入
-- pause/shutdown 保留图集状态和 partial；cancel/remove 在 worker join 后清理；Wails 先返回 accepted receipt，再由 lifecycle event 发布终态
+- pause/shutdown 保留图集状态、partial 与 `.multipart` 分片目录；cancel/remove 在 worker join 后统一清理 `.tmp`、`.resume.json`、`.assemble.tmp`、`.multipart` 与图集临时目录；Wails 先返回 accepted receipt，再由 lifecycle event 发布终态
 - 最终 ZIP/MP4 路径由 `OutputPathAllocator` 在创建时预留，同名任务使用 `auto_rename`，外部同名文件不会被覆盖
 
 ## 8. 常见失败点

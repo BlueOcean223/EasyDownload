@@ -19,7 +19,8 @@
 - `internal/download/xiaohongshu/client.go`
 - `internal/download/xiaohongshu/downloader.go`
 - `app.go`
-- `frontend/src/views/Xiaohongshu.vue`
+- `frontend/src/views/Home.vue`（聚合链接入口，经 `platformDetector.ts` 自动识别平台）
+- `frontend/src/components/platform/XiaohongshuResult.vue`（小红书专属解析与下载工作区）
 
 ## 2. 总体流程
 
@@ -222,8 +223,8 @@
 3. 先尝试 `masterUrl`
 4. 把明确属于同一媒体字节实体的 `backupUrls` 作为 `EquivalentMirrorURLs`；不同清晰度的选择仍由 adapter 负责
 5. 调用通用 Fetch 文件传输模块
-6. 传入 `User-Agent`、`Referer`、同字节实体的 equivalent mirror URL、大小上限、no-progress timeout 和断点续传策略
-7. 支持 validator/sidecar 约束的断点续传、Range 被忽略时安全重下、no-progress timeout、短重试、progress reset 和字节级进度
+6. 传入 `User-Agent`、`Referer`、逻辑资源键（`xhs:video:{noteID}:{qualityKey}`）、同字节实体的 equivalent mirror URL、大小上限、no-progress timeout、断点续传策略和大文件 4 MiB 分片 / 8 MiB 阈值 / 4 并发的可恢复 multipart 策略
+7. 支持 validator/sidecar 约束的顺序与分片断点续传、Range 被忽略时安全重下、no-progress timeout、短重试、progress reset 和字节级进度；底层保留 `*fetch.Error` 包装，HTTP 401/403/404/410 统一分类为 `xiaohongshu.resource_expired`，429 分类为 `xiaohongshu.risk_control`
 8. Adapter 校验临时文件后调用 `PublishFinal`，由 manager no-replace 发布最终产物
 
 文件传输额外带了两层保护：
@@ -238,13 +239,13 @@
 图文下载会：
 
 1. 校验用户选择的图片索引
-2. 创建图集临时目录和状态文件
+2. 创建图集临时目录和原子写入的状态文件（`internal/utils/album_state.go`，支持损坏自愈）
 3. 检查历史已完成项是否还存在（Live Photo 会同时检查静态图和视频副本）
 4. 顺序下载每一张图，主图片 URL 失败时通过 Fetch 尝试备用 URL
-5. 如果图片包含 Live Photo，继续通过 Fetch 下载对应视频副本
-6. 每完成一批就保存状态
-7. 全部完成后打成 ZIP
-8. 清理临时目录
+5. 如果图片包含 Live Photo，继续通过 Fetch 下载对应视频副本（大文件同样启用 4 MiB 分片 / 8 MiB 阈值可恢复 multipart，暂停时保留已完成项与中间文件）
+6. 每完成一批就原子保存状态
+7. 全部完成后使用支持取消的 `WriteZipAtomicContext` 以 `zip.Store`（零重压缩）打成临时 ZIP，经 `PublishFinal` 原子发布
+8. 仅在 `PublishFinal` 成功后最佳努力清理临时目录（清理失败记录为诊断产物，不推翻已完成状态）
 
 当前小红书图文下载是顺序执行，不走并发抓取。这和抖音图集的并发下载策略不同。
 
@@ -263,9 +264,9 @@
 
 小红书页面的交互是：
 
-1. 用户在 `frontend/src/views/Xiaohongshu.vue` 输入分享文本或链接
+1. 用户在聚合首页 `frontend/src/views/Home.vue` 输入分享文本、链接或 24 位十六进制 `note_id`，由 `platformDetector.ts` 自动识别为小红书
 2. 点击“解析”后调用 `GetXHSNoteInfo`
-3. 前端拿到完整 `XHSItem`
+3. 前端拿到完整 `XHSItem` 并切换渲染 `frontend/src/components/platform/XiaohongshuResult.vue`
 4. 如果是视频，则展示清晰度
 5. 如果是图文，则展示图片网格和局部选择器
 6. 点击下载时，把 `XHSItem` 原样传回后端
@@ -302,7 +303,7 @@
 
 但是小红书这一侧在进入下载器之前，信息对象已经完整结构化了，因此下载时少了一次重新抓详情的开销。App 重启后，未完成任务通过持久化的 `platformData` 还原执行输入，不需要重新绑定下载闭包。
 
-新任务写入 `downloads.v2.json`，旧 `downloads.json` 原样保留且不自动导入。pause/shutdown 保留图集状态和 partial；cancel/remove 在 worker join 后清理。最终 ZIP/MP4 路径由 `OutputPathAllocator` 预留并使用 `auto_rename`，同名任务和外部文件不能互相覆盖；Wails stop 先返回 accepted receipt，终态由 revisioned lifecycle event 发布。
+新任务写入 `downloads.v2.json`，旧 `downloads.json` 原样保留且不自动导入。pause/shutdown 保留图集状态、Live Photo 中间文件、partial 与 `.multipart` 分片目录；cancel/remove 在 worker join 后统一清理 `.tmp`、`.resume.json`、`.assemble.tmp`、`.multipart` 与图集临时目录。最终 ZIP/MP4 路径由 `OutputPathAllocator` 预留并使用 `auto_rename`，同名任务和外部文件不能互相覆盖；Wails stop 先返回 accepted receipt，终态由 revisioned lifecycle event 发布。
 
 ## 8. 常见失败点
 

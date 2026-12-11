@@ -30,8 +30,8 @@
 ### B站解析与下载
 ![B站解析工作区](assets/images/bilibili-parse.png)
 
-### 抖音解析与评论区无水印原图
-![抖音解析与评论区原图扫描](assets/images/douyin-parse.png)
+### 抖音解析（评论区原图功能当前临时隐藏）
+![抖音解析与评论区原图界面示意](assets/images/douyin-parse.png)
 
 ### 统一下载队列
 ![下载队列页面](assets/images/downloads.png)
@@ -135,24 +135,39 @@ git diff --exit-code -- frontend/wailsjs
 
 ## 项目结构
 
-```
+```text
 EasyDownload/
-├── app.go                 # Wails 应用主入口
-├── main.go                # 程序入口
+├── main.go                     # 程序入口与自动更新辅助命令行分发
+├── app.go                      # Wails 应用主入口与服务装配
+├── cmd/
+│   └── update-tool/            # Ed25519 密钥、更新清单与签名工具
 ├── internal/
-│   ├── api/               # 内部 API 服务器
-│   ├── download/        # 下载管理器、各平台下载器
-│   ├── proxy/             # MITM 代理、证书管理
-│   └── utils/             # 工具函数
+│   ├── api/                    # 内部回环 API 与图片/媒体安全代理
+│   ├── config/                 # 原子配置持久化
+│   ├── detection/              # 有界递增版本检测存储与平台适配
+│   ├── download/               # v2 下载管理器、共享 Fetch 与各平台适配器
+│   ├── infra/                  # 日志、FFmpeg、系统凭据与 douyin-open-cli 管理
+│   ├── platformfix/            # 平台特定兼容修复
+│   ├── proxy/                  # MITM 代理、CA 证书与系统代理管理
+│   ├── settings/               # 事务型设置校验与副作用协调
+│   ├── tray/                   # 系统托盘与桌面通知
+│   ├── updater/                # 签名验签自动更新引擎与原子替换助手
+│   ├── utils/                  # 通用工具（原子写、ZIP 打包、安全打开等）
+│   └── version/                # 构建期单一版本与验签公钥源
 ├── frontend/
 │   ├── src/
-│   │   ├── views/         # 页面组件
-│   │   ├── stores/        # Pinia 状态管理
-│   │   ├── router/        # Vue Router
-│   │   └── types/         # TypeScript 类型
-│   └── wailsjs/           # Wails 生成的绑定
-└── build/
-    └── bin/               # 构建产物
+│   │   ├── views/              # 顶层页面（Home / WechatChannels / Downloads / Settings）
+│   │   ├── components/         # 通用组件与 platform/ 各平台解析工作区
+│   │   ├── stores/             # Pinia 状态管理与 Wails DTO 归一化边界
+│   │   ├── router/             # Vue Router 路由配置
+│   │   ├── theme/              # Naive UI 深浅双主题覆写
+│   │   ├── utils/              # 平台识别、功能开关与错误处理
+│   │   ├── composables/        # 组合式函数
+│   │   └── types/              # TypeScript 领域类型
+│   └── wailsjs/                # Wails 生成的绑定（禁止手工编辑）
+├── scripts/                    # macOS DMG 打包等构建脚本
+├── docs/                       # 平台原理与安全可靠性设计文档
+└── build/                      # 安装包模板（含 Windows NSIS）与构建产物
 ```
 
 ## 免责声明

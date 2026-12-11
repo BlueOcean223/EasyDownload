@@ -1,23 +1,34 @@
-# Vue 3 + TypeScript + Vite
+# EasyDownload Frontend
 
-This template should help get you started developing with Vue 3 and TypeScript in Vite. The template uses Vue
-3 `<script setup>` SFCs, check out
-the [script setup docs](https://v3.vuejs.org/api/sfc-script-setup.html#sfc-script-setup) to learn more.
+Vue 3 + TypeScript + Vite frontend for the EasyDownload Wails v2 desktop application (Naive UI, Pinia, Vue Router, Tailwind CSS).
 
-## Recommended IDE Setup
+## Requirements
 
-- [VS Code](https://code.visualstudio.com/) + [Volar](https://marketplace.visualstudio.com/items?itemName=Vue.volar)
+- Node.js 20+
+- Clean installs use `npm ci` (keep `package-lock.json` committed)
 
-## Type Support For `.vue` Imports in TS
+## Scripts
 
-Since TypeScript cannot handle type information for `.vue` imports, they are shimmed to be a generic Vue component type
-by default. In most cases this is fine if you don't really care about component prop types outside of templates.
-However, if you wish to get actual prop types in `.vue` imports (for example to get props validation when using
-manual `h(...)` calls), you can enable Volar's Take Over mode by following these steps:
+```bash
+npm ci                 # Install locked dependencies
+npm run dev            # Start Vite dev server (usually launched via `wails dev`)
+npm run test           # Run Vitest unit & binding-contract tests once
+npm run test:watch     # Run Vitest in watch mode
+npm run typecheck      # Run vue-tsc --noEmit
+npm run build          # Build production assets into frontend/dist/
+```
 
-1. Run `Extensions: Show Built-in Extensions` from VS Code's command palette, look
-   for `TypeScript and JavaScript Language Features`, then right click and select `Disable (Workspace)`. By default,
-   Take Over mode will enable itself if the default TypeScript extension is disabled.
-2. Reload the VS Code window by running `Developer: Reload Window` from the command palette.
+## Directory Structure
 
-You can learn more about Take Over mode [here](https://github.com/johnsoncodehk/volar/discussions/471).
+- `src/views/`: 4 top-level pages (`Home.vue`, `WechatChannels.vue`, `Downloads.vue`, `Settings.vue`).
+- `src/components/`: Reusable UI components and `platform/` result workspaces (`BilibiliResult.vue`, `DouyinResult.vue`, `XiaohongshuResult.vue`).
+- `src/stores/`: Pinia stores (`app.ts`, `accounts.ts`, `updater.ts`). `app.ts` and `updater.ts` are the Wails DTO normalization boundaries.
+- `src/theme/`: Naive UI dark/light theme overrides (`naive.ts`).
+- `src/utils/`: Link platform detector (`platformDetector.ts`), feature gates (`features.ts`), and error helpers (`errors.ts`).
+- `src/composables/`, `src/router/`, `src/types/`: Virtual grid composable, routes, and domain types.
+- `wailsjs/`: Wails-generated Go RPC bindings. **Do not hand-edit.** Regenerate from the repository root with `go run github.com/wailsapp/wails/v2/cmd/wails@v2.11.0 generate module -nocolour`.
+
+## Binding Contract Guardrails
+
+- Keep `settings-bindings.denylist.txt` and `src/settings-bindings.test.ts` aligned whenever exported Wails settings, detection, download, or updater contracts change.
+- Do not bypass generated Wails types with `as any` or `as unknown as`; normalize DTOs explicitly in `src/stores/`.

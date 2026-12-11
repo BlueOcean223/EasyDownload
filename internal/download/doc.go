@@ -13,10 +13,15 @@
 //   - A shared Fetcher for sequential transfer and explicitly enabled multipart transfer
 //
 // Fetch always writes a verified temporary file. Resume is gated by resource
-// identity, validators, If-Range, and an atomic sidecar; untrusted partials are
-// reset rather than spliced. Multipart is used only when FetchRequest explicitly
-// enables MultipartPolicy. Every part must return a matching 206 Content-Range
-// for the same validator and total size before assembly.
+// identity (including optional logical ResourceIdentity.Key for refreshed signed
+// CDN URLs), validators, If-Range, 416 1-byte tail verification when needed,
+// and an atomic sidecar; untrusted partials are reset rather than spliced.
+// Multipart is used only when FetchRequest explicitly enables MultipartPolicy
+// (4 MiB parts / 8 MiB threshold / 4 concurrency across platform and generic
+// adapters). Every part must return a matching 206 Content-Range for the same
+// validator and total size before atomic part commit and assembly; completed
+// and flushed .partial chunks under .multipart are preserved on pause or
+// transient interruption when resume is enabled.
 //
 // New task state is stored in downloads.v2.json as revisioned full snapshots.
 // The legacy downloads.json is left byte-for-byte unchanged for rollback. Task
@@ -27,9 +32,11 @@
 // Output paths are reserved at creation. Adapters write only temporary files;
 // PublishFinal persists an intent, performs a no-replace publish, and records the
 // primary artifact and completed status atomically for crash recovery. Native
-// no-replace rename primitives are used on Windows, Linux, and macOS; directory
-// sync and fallback temporary-name cleanup happen after the visibility commit
-// and are retained as diagnostics rather than reported as a failed download.
+// no-replace rename primitives are used on Windows (with \\?\ long-path support
+// and transient-lock retry), Linux, and macOS; directory sync and fallback
+// temporary-name cleanup happen after the visibility commit and are retained as
+// diagnostics rather than reported as a failed download. A shuttingDown fence
+// prevents queued tasks from dispatching during application shutdown.
 // After primary publication closes normal mutation sinks, adapters may only
 // record a narrowly-scoped post-publish cleanup-failure artifact.
 //

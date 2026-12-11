@@ -30,8 +30,8 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 ### Bilibili Workspace
 ![Bilibili Parse Workspace](assets/images/bilibili-parse.png)
 
-### Douyin Video & Comment Image Extraction
-![Douyin Parse and Comment Images](assets/images/douyin-parse.png)
+### Douyin Workspace (Comment Image Extraction Temporarily Hidden)
+![Douyin Parse Workspace Preview](assets/images/douyin-parse.png)
 
 ### Unified Download Queue
 ![Download Queue](assets/images/downloads.png)
@@ -135,24 +135,39 @@ Do not hand-edit `frontend/wailsjs/`. `frontend/settings-bindings.denylist.txt` 
 
 ## Project Structure
 
-```
+```text
 EasyDownload/
-├── app.go                 # Wails application entry
-├── main.go                # Program entry
+├── main.go                     # Entry point and headless updater helper dispatch
+├── app.go                      # Wails application boundary and service wiring
+├── cmd/
+│   └── update-tool/            # Ed25519 keygen, release manifest, and signing CLI
 ├── internal/
-│   ├── api/               # Internal API server
-│   ├── download/          # Download manager, platform downloaders
-│   ├── proxy/             # MITM proxy, certificate management
-│   └── utils/             # Utility functions
+│   ├── api/                    # Loopback internal API and SSRF-safe media proxies
+│   ├── config/                 # Atomic configuration persistence
+│   ├── detection/              # Bounded revisioned detection store and adapters
+│   ├── download/               # v2 download manager, shared Fetch, platform adapters
+│   ├── infra/                  # Logger, FFmpeg, secure credentials, douyin-open-cli
+│   ├── platformfix/            # OS-specific compatibility fixes
+│   ├── proxy/                  # Loopback MITM proxy, CA certs, system proxy
+│   ├── settings/               # Transactional settings validation and effects
+│   ├── tray/                   # System tray and desktop notifications
+│   ├── updater/                # Signed in-app auto-updater and atomic swap helper
+│   ├── utils/                  # Shared helpers (atomic writes, ZIP, safe open)
+│   └── version/                # Single build-time version and update public key
 ├── frontend/
 │   ├── src/
-│   │   ├── views/         # Page components
-│   │   ├── stores/        # Pinia state management
-│   │   ├── router/        # Vue Router
-│   │   └── types/         # TypeScript types
-│   └── wailsjs/           # Wails generated bindings
-└── build/
-    └── bin/               # Build output
+│   │   ├── views/              # Top-level views (Home / WechatChannels / Downloads / Settings)
+│   │   ├── components/         # Shared UI components and platform/ workspaces
+│   │   ├── stores/             # Pinia stores and Wails DTO normalization boundaries
+│   │   ├── router/             # Vue Router definitions
+│   │   ├── theme/              # Naive UI dark/light theme overrides
+│   │   ├── utils/              # Platform detection, feature flags, error helpers
+│   │   ├── composables/        # Reusable Vue composables
+│   │   └── types/              # TypeScript domain types
+│   └── wailsjs/                # Wails-generated bindings (do not hand-edit)
+├── scripts/                    # Packaging scripts (e.g. macOS DMG builder)
+├── docs/                       # Platform architecture and security/reliability docs
+└── build/                      # Installer templates (Windows NSIS) and build output
 ```
 
 ## Disclaimer
