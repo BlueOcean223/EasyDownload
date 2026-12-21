@@ -8,10 +8,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/subtle"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -33,20 +31,52 @@ import (
 )
 
 const (
+	// ProxyModeGlobal configures the OS global HTTP/HTTPS system proxy.
+	ProxyModeGlobal = "global"
+	// ProxyModePAC configures the OS Auto-Proxy (PAC) URL served by the local proxy.
+	ProxyModePAC = "pac"
+	// ProxyModeManual listens locally without modifying OS system proxy settings.
+	ProxyModeManual = "manual"
+
 	maxWeChatAPIBodyBytes    = 4 << 20  // 4 MiB cap on /res-downloader/wechat POST payloads
 	maxProxyInspectBodyBytes = 32 << 20 // 32 MiB cap on MITM HTML/JS inspection and decompression
 )
 
-var errProxyBodyTooLarge = errors.New("proxy response body exceeds inspection limit")
+var (
+	errProxyBodyTooLarge = errors.New("proxy response body exceeds inspection limit")
 
-// ProxyServer represents the MITM proxy server using goproxy
+	scriptOpenTagRegex  = regexp.MustCompile(`(?i)<script\b[^>]*>`)
+	sriIntegrityAttrReg = regexp.MustCompile(`(?i)\s+integrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
+)
+
+// ProxyDiagnostics exposes lightweight live health counters and effective routing
+// metadata for the current proxy session.
+type ProxyDiagnostics struct {
+	Running             bool   `json:"running"`
+	ProxyMode           string `json:"proxyMode"`
+	ProxyPort           int    `json:"proxyPort"`
+	EffectiveUpstream   string `json:"effectiveUpstream"`
+	AutoChainedUpstream string `json:"autoChainedUpstream"`
+	ConnectTotal        int64  `json:"connectTotal"`
+	MITMDomainsSeen     int64  `json:"mitmDomainsSeen"`
+	TLSHandshakeErrors  int64  `json:"tlsHandshakeErrors"`
+	HTMLRewritten       int64  `json:"htmlRewritten"`
+	JSInjected          int64  `json:"jsInjected"`
+	PingsReceived       int64  `json:"pingsReceived"`
+	LastPingAt          string `json:"lastPingAt"`
+	LiveSkippedCount    int64  `json:"liveSkippedCount"`
+}
+
+// ProxyServer represents the MITM proxy server using goproxy.
 type ProxyServer struct {
 	proxy       *goproxy.ProxyHttpServer
 	httpServer  *http.Server
 	certManager *CertManager
+	leafSigner  *leafCertSigner
 	listener    net.Listener
 	port        int
 	running     bool
+	proxyMode   string
 	mu          sync.RWMutex
 
 	// Per-instance CONNECT actions to avoid mutating goproxy package globals.
@@ -56,11 +86,20 @@ type ProxyServer struct {
 	// Callback for detected videos
 	onVideoDetected func(wechat.VideoInfo)
 
-	// Upstream proxy support
-	upstreamProxy string
+	// Upstream proxy support (explicit setting takes precedence over ephemeral auto-chained)
+	upstreamProxy     string
+	autoUpstreamProxy string
 
 	// Diagnostics
-	debug atomic.Bool
+	debug              atomic.Bool
+	connectTotal       atomic.Int64
+	mitmDomainsSeen    atomic.Int64
+	tlsHandshakeErrors atomic.Int64
+	htmlRewritten      atomic.Int64
+	jsInjected         atomic.Int64
+	pingsReceived      atomic.Int64
+	liveSkippedCount   atomic.Int64
+	lastPingAt         string
 
 	// WeChat video capture components
 	jsInjector    *JSInjector
@@ -88,12 +127,31 @@ func (c *bufferedConn) Read(p []byte) (int, error) {
 	return c.r.Read(p)
 }
 
-// NewProxyServer creates a new proxy server instance
+// proxyEventLogger captures goproxy warnings to track client TLS handshake errors
+// and route logs through EasyDownload's logger instead of stderr.
+type proxyEventLogger struct {
+	ps *ProxyServer
+}
+
+func (l *proxyEventLogger) Printf(format string, v ...interface{}) {
+	msg := fmt.Sprintf(format, v...)
+	if strings.Contains(strings.ToLower(msg), "cannot handshake client") {
+		l.ps.tlsHandshakeErrors.Add(1)
+		logger.Warn("[proxy] %s", strings.TrimSpace(msg))
+		return
+	}
+	if l.ps.debug.Load() {
+		logger.Debug("[goproxy] %s", strings.TrimSpace(msg))
+	}
+}
+
+// NewProxyServer creates a new proxy server instance.
 func NewProxyServer(certManager *CertManager, port int) *ProxyServer {
 	ps := &ProxyServer{
 		certManager: certManager,
 		port:        port,
 		running:     false,
+		proxyMode:   ProxyModeGlobal,
 	}
 
 	// Initialize WeChat video capture components
@@ -113,7 +171,7 @@ func NewProxyServer(certManager *CertManager, port int) *ProxyServer {
 	return ps
 }
 
-// SetVideoCallback sets the callback function for detected videos
+// SetVideoCallback sets the callback function for detected videos.
 func (ps *ProxyServer) SetVideoCallback(callback func(wechat.VideoInfo)) {
 	ps.mu.Lock()
 	ps.onVideoDetected = callback
@@ -127,37 +185,146 @@ func (ps *ProxyServer) videoCallback() func(wechat.VideoInfo) {
 	return callback
 }
 
-// SetUpstreamProxy sets the upstream proxy URL for proxy chaining.
-// When the proxy is already running, the outbound transport is rebuilt so the
-// change takes effect immediately for new upstream requests.
+// SetProxyMode records the active proxy mode ("global", "pac", or "manual")
+// reported in diagnostics.
+func (ps *ProxyServer) SetProxyMode(mode string) {
+	normalized := strings.ToLower(strings.TrimSpace(mode))
+	switch normalized {
+	case ProxyModeGlobal, ProxyModePAC, ProxyModeManual:
+	default:
+		normalized = ProxyModeGlobal
+	}
+	ps.mu.Lock()
+	ps.proxyMode = normalized
+	ps.mu.Unlock()
+}
+
+// SetUpstreamProxy sets the user-configured upstream proxy URL for proxy chaining.
+// When the proxy is already running, idle connections are closed so the change
+// takes effect immediately for new upstream requests.
 func (ps *ProxyServer) SetUpstreamProxy(proxyURL string) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
 	ps.upstreamProxy = strings.TrimSpace(proxyURL)
 	if ps.running && ps.proxy != nil && ps.proxy.Tr != nil {
-		// The transport's Proxy func reads ps.upstreamProxy for every new request;
-		// close idle connections so future requests pick up the new routing promptly.
 		ps.proxy.Tr.CloseIdleConnections()
 	}
 }
 
-// SetDebug enables/disables verbose proxy diagnostics logging.
-func (ps *ProxyServer) SetDebug(enabled bool) {
-	ps.debug.Store(enabled)
+// SetAutoUpstreamProxy sets an ephemeral auto-chained upstream proxy (such as a
+// pre-existing Clash/Mihomo system proxy). Explicit upstreamProxy takes precedence,
+// and autoUpstreamProxy is automatically cleared on Stop.
+func (ps *ProxyServer) SetAutoUpstreamProxy(raw string) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	ps.autoUpstreamProxy = strings.TrimSpace(raw)
+	if ps.running && ps.proxy != nil && ps.proxy.Tr != nil {
+		ps.proxy.Tr.CloseIdleConnections()
+	}
 }
 
-// setupTransport configures the HTTP transport with optimized settings.
-// This is always called regardless of upstream proxy configuration.
-// Key optimizations:
-// - Disable HTTP/2 to avoid multiplexing issues with video streaming
-// - Connection pooling for better performance
-// - Reasonable timeouts for stability
+// EffectiveUpstreamProxy returns the active upstream proxy URL, giving explicit
+// user configuration precedence over auto-chained upstream detection.
+func (ps *ProxyServer) EffectiveUpstreamProxy() string {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return ps.effectiveUpstreamLocked()
+}
+
+func (ps *ProxyServer) effectiveUpstreamLocked() string {
+	if ps.upstreamProxy != "" {
+		return ps.upstreamProxy
+	}
+	return ps.autoUpstreamProxy
+}
+
+// PACURL returns the localhost URL serving EasyDownload's Proxy Auto-Config script.
+func (ps *ProxyServer) PACURL() string {
+	return fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", ps.effectiveListenPort())
+}
+
+// IncrementLiveSkipped increments the count of skipped live streams/manifests.
+func (ps *ProxyServer) IncrementLiveSkipped() {
+	ps.liveSkippedCount.Add(1)
+}
+
+// Diagnostics returns a snapshot of the proxy's current state and session counters.
+func (ps *ProxyServer) Diagnostics() ProxyDiagnostics {
+	ps.mu.RLock()
+	running := ps.running
+	mode := ps.proxyMode
+	if mode == "" {
+		mode = ProxyModeGlobal
+	}
+	port := ps.effectiveListenPortLocked()
+	effectiveUpstream := ps.effectiveUpstreamLocked()
+	autoUpstream := ps.autoUpstreamProxy
+	lastPingAt := ps.lastPingAt
+	ps.mu.RUnlock()
+
+	return ProxyDiagnostics{
+		Running:             running,
+		ProxyMode:           mode,
+		ProxyPort:           port,
+		EffectiveUpstream:   effectiveUpstream,
+		AutoChainedUpstream: autoUpstream,
+		ConnectTotal:        ps.connectTotal.Load(),
+		MITMDomainsSeen:     ps.mitmDomainsSeen.Load(),
+		TLSHandshakeErrors:  ps.tlsHandshakeErrors.Load(),
+		HTMLRewritten:       ps.htmlRewritten.Load(),
+		JSInjected:          ps.jsInjected.Load(),
+		PingsReceived:       ps.pingsReceived.Load(),
+		LastPingAt:          lastPingAt,
+		LiveSkippedCount:    ps.liveSkippedCount.Load(),
+	}
+}
+
+func (ps *ProxyServer) resetDiagnosticsLocked() {
+	ps.connectTotal.Store(0)
+	ps.mitmDomainsSeen.Store(0)
+	ps.tlsHandshakeErrors.Store(0)
+	ps.htmlRewritten.Store(0)
+	ps.jsInjected.Store(0)
+	ps.pingsReceived.Store(0)
+	ps.liveSkippedCount.Store(0)
+	ps.lastPingAt = ""
+}
+
+func (ps *ProxyServer) effectiveListenPort() int {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return ps.effectiveListenPortLocked()
+}
+
+func (ps *ProxyServer) effectiveListenPortLocked() int {
+	if ps.listener != nil {
+		if tcpAddr, ok := ps.listener.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+			return tcpAddr.Port
+		}
+	}
+	return ps.port
+}
+
+// SetDebug enables/disables verbose proxy diagnostics logging and JS trace emission.
+func (ps *ProxyServer) SetDebug(enabled bool) {
+	ps.debug.Store(enabled)
+	if ps.jsInjector != nil {
+		ps.jsInjector.SetDebug(enabled)
+	}
+}
+
+// setupTransport configures the outbound HTTP transport used for MITM requests.
+// Video CDN domains bypass this transport completely via pass-through CONNECT tunnels.
 func (ps *ProxyServer) setupTransport() {
 	transport := &http.Transport{
 		DisableKeepAlives: false,
-		ForceAttemptHTTP2: false, // Disable HTTP/2 to avoid video streaming issues
+		ForceAttemptHTTP2: false,
 		TLSNextProto:      make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -168,36 +335,115 @@ func (ps *ProxyServer) setupTransport() {
 		MaxIdleConnsPerHost: 10,
 	}
 
-	// The proxy function reads the latest upstream setting per request, allowing
-	// runtime changes without swapping ps.proxy.Tr while requests are in flight.
+	// The proxy function reads the latest effective upstream setting per request,
+	// allowing runtime changes without swapping ps.proxy.Tr while requests are in flight.
 	transport.Proxy = ps.upstreamProxyForRequest
-	if ps.upstreamProxy != "" {
-		logger.Info("Using upstream proxy: %s", ps.upstreamProxy)
+	if eff := ps.effectiveUpstreamLocked(); eff != "" {
+		logger.Info("Using upstream proxy: %s", eff)
 	}
 
 	if oldTransport := ps.proxy.Tr; oldTransport != nil {
 		oldTransport.CloseIdleConnections()
 	}
 	ps.proxy.Tr = transport
-	logger.Info("Transport configured: HTTP/2 disabled, connection pooling enabled")
+	logger.Info("Transport configured: TLS 1.2+, HTTP/2 disabled, connection pooling enabled")
 }
 
 func (ps *ProxyServer) upstreamProxyForRequest(req *http.Request) (*url.URL, error) {
+	targetHost := ""
+	if req != nil {
+		if req.URL != nil && req.URL.Host != "" {
+			targetHost = req.URL.Host
+		} else {
+			targetHost = req.Host
+		}
+	}
+	return ps.resolveUpstreamProxyForTarget(targetHost)
+}
+
+func (ps *ProxyServer) resolveUpstreamProxyForTarget(targetHost string) (*url.URL, error) {
+	if targetHost != "" && shouldBypassUpstreamHost(targetHost) {
+		return nil, nil
+	}
+
 	ps.mu.RLock()
-	proxyURL := strings.TrimSpace(ps.upstreamProxy)
+	proxyURL := strings.TrimSpace(ps.effectiveUpstreamLocked())
+	listenPort := ps.effectiveListenPortLocked()
 	ps.mu.RUnlock()
+
 	if proxyURL == "" {
 		return nil, nil
 	}
+
 	parsed, err := url.Parse(proxyURL)
 	if err != nil {
 		logger.Error("Invalid upstream proxy URL: %v", err)
 		return nil, nil
 	}
+	if isSelfProxyTarget(parsed, listenPort) {
+		logger.Warn("Ignoring self-referencing upstream proxy %q on port %d", proxyURL, listenPort)
+		return nil, nil
+	}
 	return parsed, nil
 }
 
-// Start starts the proxy server
+// shouldBypassUpstreamHost returns true for loopback, local, and RFC1918 / link-local
+// private addresses so local services and LAN traffic never traverse an upstream VPN proxy.
+func shouldBypassUpstreamHost(hostOrAddr string) bool {
+	h := strings.TrimSpace(hostOrAddr)
+	if h == "" {
+		return false
+	}
+	if splitHost, _, err := net.SplitHostPort(h); err == nil {
+		h = splitHost
+	}
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() ||
+			ip.IsPrivate() ||
+			ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() ||
+			ip.IsUnspecified()
+	}
+	return false
+}
+
+// isSelfProxyTarget prevents infinite proxy recursion when an upstream proxy URL
+// points back at EasyDownload's own localhost listener port.
+func isSelfProxyTarget(proxyURL *url.URL, listenPort int) bool {
+	if proxyURL == nil || listenPort <= 0 {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(proxyURL.Hostname()))
+	if !isLoopbackHost(host) {
+		return false
+	}
+	portText := proxyURL.Port()
+	if portText == "" {
+		switch strings.ToLower(proxyURL.Scheme) {
+		case "http":
+			portText = "80"
+		case "https":
+			portText = "443"
+		case "socks5", "socks5h":
+			portText = "1080"
+		default:
+			return false
+		}
+	}
+	port, err := strconv.Atoi(portText)
+	return err == nil && port == listenPort
+}
+
+// Start starts the proxy server.
 func (ps *ProxyServer) Start() error {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -212,27 +458,33 @@ func (ps *ProxyServer) Start() error {
 		return fmt.Errorf("failed to load CA certificate: %w", err)
 	}
 
+	// Build reusable ECDSA P-256 leaf signer with bounded LRU/TTL cache.
+	leafSigner, err := newLeafCertSigner(caCert, caKey, defaultLeafCacheMaxEntries, defaultLeafCacheTTL)
+	if err != nil {
+		return fmt.Errorf("failed to initialize leaf certificate signer: %w", err)
+	}
+	ps.leafSigner = leafSigner
+
 	// Create goproxy instance
 	ps.proxy = goproxy.NewProxyHttpServer()
 	ps.proxy.Verbose = false
 	ps.proxy.KeepAcceptEncoding = true
+	ps.proxy.Logger = &proxyEventLogger{ps: ps}
+	ps.proxy.NonproxyHandler = http.HandlerFunc(ps.handleNonProxyRequest)
 
-	// Set up CA certificate for MITM without mutating goproxy package globals.
-	goproxyCa, err := tls.X509KeyPair(
-		pemEncodeCert(caCert.Raw),
-		pemEncodeKey(caKey),
-	)
-	if err != nil {
-		return fmt.Errorf("failed to create TLS certificate: %w", err)
-	}
-
-	goproxyCa.Leaf = caCert
-	tlsConfig := goproxy.TLSConfigFromCA(&goproxyCa)
+	// Set up per-instance CONNECT actions without mutating goproxy package globals.
+	tlsConfig := leafSigner.TLSConfigFunc(func() {
+		ps.tlsHandshakeErrors.Add(1)
+	})
 	ps.okConnect = &goproxy.ConnectAction{Action: goproxy.ConnectAccept, TLSConfig: tlsConfig}
 	ps.mitmConnect = &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: tlsConfig}
 
-	// Reset per-session JS injection tracking, anti-CSRF token, and cache-busting version.
+	// Reset diagnostics counters and per-session JS injection tracking / token / version.
+	ps.resetDiagnosticsLocked()
 	ps.resetInjectionSession()
+	if ps.jsInjector != nil {
+		ps.jsInjector.SetDebug(ps.debug.Load())
+	}
 
 	// Set up request/response handlers
 	ps.setupHandlers()
@@ -264,19 +516,21 @@ func (ps *ProxyServer) Start() error {
 		}
 	}(srv, listener)
 
-	logger.Info("Proxy server started on 127.0.0.1:%d", ps.port)
+	logger.Info("Proxy server started on 127.0.0.1:%d", ps.effectiveListenPortLocked())
 	return nil
 }
 
-// Stop stops the proxy server
+// Stop stops the proxy server and clears ephemeral auto-chained upstream state.
 func (ps *ProxyServer) Stop() error {
 	ps.mu.Lock()
 	if !ps.running {
+		ps.autoUpstreamProxy = ""
 		ps.mu.Unlock()
 		return nil
 	}
 
 	ps.running = false
+	ps.autoUpstreamProxy = ""
 	srv := ps.httpServer
 	listener := ps.listener
 	var transport *http.Transport
@@ -285,6 +539,7 @@ func (ps *ProxyServer) Stop() error {
 	}
 	ps.httpServer = nil
 	ps.listener = nil
+	ps.leafSigner = nil
 	ps.mu.Unlock()
 
 	if srv != nil {
@@ -300,7 +555,7 @@ func (ps *ProxyServer) Stop() error {
 	return nil
 }
 
-// IsRunning returns whether the proxy is running
+// IsRunning returns whether the proxy is running.
 func (ps *ProxyServer) IsRunning() bool {
 	ps.mu.RLock()
 	defer ps.mu.RUnlock()
@@ -323,58 +578,57 @@ func (ps *ProxyServer) SetPort(port int) error {
 	return nil
 }
 
-// GetPort returns the proxy port
+// GetPort returns the proxy port.
 func (ps *ProxyServer) GetPort() int {
 	ps.mu.RLock()
 	defer ps.mu.RUnlock()
 	return ps.port
 }
 
-// pemEncodeCert encodes a certificate to PEM format
-func pemEncodeCert(certDER []byte) []byte {
-	return []byte("-----BEGIN CERTIFICATE-----\n" +
-		base64Encode(certDER) +
-		"\n-----END CERTIFICATE-----\n")
+func (ps *ProxyServer) handleNonProxyRequest(w http.ResponseWriter, r *http.Request) {
+	if r != nil && r.URL != nil && r.URL.Path == "/proxy.pac" &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		pac := ps.buildPACScript()
+		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("Content-Length", strconv.Itoa(len(pac)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, pac)
+		}
+		return
+	}
+	http.Error(w, "This is a proxy server. Does not respond to non-proxy requests.", http.StatusNotFound)
 }
 
-// pemEncodeKey encodes an RSA private key to PEM format
-func pemEncodeKey(key interface{}) []byte {
-	switch k := key.(type) {
-	case *rsa.PrivateKey:
-		keyDER := x509.MarshalPKCS1PrivateKey(k)
-		return []byte("-----BEGIN RSA PRIVATE KEY-----\n" +
-			base64Encode(keyDER) +
-			"\n-----END RSA PRIVATE KEY-----\n")
-	default:
-		return nil
+func (ps *ProxyServer) buildPACScript() string {
+	port := ps.effectiveListenPort()
+	domains := MITMDomains()
+	conditions := make([]string, 0, len(domains))
+	for _, domain := range domains {
+		quoted := strconv.Quote(domain)
+		quotedDot := strconv.Quote("." + domain)
+		conditions = append(conditions, fmt.Sprintf("host === %s || dnsDomainIs(host, %s)", quoted, quotedDot))
 	}
+	return fmt.Sprintf(`function FindProxyForURL(url, host) {
+  host = (host || "").toLowerCase();
+  if (%s) {
+    return "PROXY 127.0.0.1:%d";
+  }
+  return "DIRECT";
 }
-
-// base64Encode encodes bytes to base64 with line breaks
-func base64Encode(data []byte) string {
-	encoded := base64.StdEncoding.EncodeToString(data)
-	var result strings.Builder
-	for i := 0; i < len(encoded); i += 64 {
-		end := i + 64
-		if end > len(encoded) {
-			end = len(encoded)
-		}
-		result.WriteString(encoded[i:end])
-		if end < len(encoded) {
-			result.WriteString("\n")
-		}
-	}
-	return result.String()
+`, strings.Join(conditions, " ||\n      "), port)
 }
 
 // MITMDomains returns the list of domains that should have MITM enabled.
-// These are page content domains where we need to inject scripts.
+// These are page content and static JS bundle domains where we need to inject scripts.
 // Video streaming domains are NOT included to ensure smooth video playback.
 func MITMDomains() []string {
 	return []string{
 		"channels.weixin.qq.com", // WeChat video channel pages
 		"res.wx.qq.com",          // WeChat static resources (JS files for injection)
-		"wxapp.tc.qq.com",        // Fake domain for injected JS to send data
+		"res2.wx.qq.com",         // WeChat static resources (alternate CDN)
 	}
 }
 
@@ -390,7 +644,7 @@ func PassThroughDomains() []string {
 	}
 }
 
-// setupHandlers configures the goproxy request and response handlers
+// setupHandlers configures the goproxy request and response handlers.
 func (ps *ProxyServer) setupHandlers() {
 	mitmConnect := ps.mitmConnect
 	if mitmConnect == nil {
@@ -405,7 +659,9 @@ func (ps *ProxyServer) setupHandlers() {
 	// Everything else is passed through as a direct CONNECT tunnel to avoid
 	// breaking unrelated traffic and to keep the privacy boundary narrow.
 	ps.proxy.OnRequest().HandleConnectFunc(func(host string, ctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
+		ps.connectTotal.Add(1)
 		if shouldMITMHost(host) {
+			ps.mitmDomainsSeen.Add(1)
 			if ps.debug.Load() {
 				logger.Info("[proxy-debug] CONNECT MITM: %s", host)
 			}
@@ -441,59 +697,15 @@ func hostMatchesDomain(host, domain string) bool {
 	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
-// readResponseBody reads and (if possible) decompresses the response body.
-// Returns:
-// - body: response bytes (decoded if supported encoding)
-// - decoded: true if Content-Encoding was decoded (gzip/br) and body is now plain
-func readResponseBody(resp *http.Response) (body []byte, decoded bool, err error) {
-	if resp.Body == nil {
-		return []byte{}, false, nil
-	}
-
-	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	switch encoding {
-	case "gzip":
-		gzReader, gzErr := gzip.NewReader(resp.Body)
-		if gzErr != nil {
-			// If gzip fails, fall back to raw (but mark as not decoded)
-			body, err = io.ReadAll(resp.Body)
-			return body, false, err
-		}
-		defer gzReader.Close()
-		body, err = io.ReadAll(gzReader)
-		return body, err == nil, err
-	case "br":
-		brReader := brotli.NewReader(resp.Body)
-		body, err = io.ReadAll(brReader)
-		return body, err == nil, err
-	default:
-		body, err = io.ReadAll(resp.Body)
-		return body, false, err
-	}
-}
-
-// setupWeChatHandlers configures WeChat-specific request and response handlers
+// setupWeChatHandlers configures WeChat-specific request and response handlers.
 func (ps *ProxyServer) setupWeChatHandlers() {
-	// Video streaming domains - pass through without any modification
-	videoStreamingPattern := regexp.MustCompile(`^(?i)(?:.+\.)?(?:finder\.video\.qq\.com|findermp\.video\.qq\.com|szextshort\.weixin\.qq\.com|mpvideo\.qpic\.cn)(?::\d+)?$`)
-	ps.proxy.OnResponse(goproxy.ReqHostMatches(videoStreamingPattern)).
-		DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
-			// Return response as-is without any modification
-			return resp
-		})
-
 	// Strip conditional cache validators and unsupported encodings (such as zstd in
 	// WeChat 4.x embedded Chromium/XWeb) on MITM allowlisted HTML/JS domains so
 	// responses are always inspectable and do not short-circuit with 304.
-	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?(?:channels\.weixin\.qq\.com|res\.wx\.qq\.com)(?::\d+)?$`))).
+	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?(?:channels\.weixin\.qq\.com|res\.wx\.qq\.com|res2\.wx\.qq\.com)(?::\d+)?$`))).
 		DoFunc(ps.prepareWeChatAssetRequest)
 
-	// Handle requests to /res-downloader/wechat endpoint (from injected JS)
-	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?wxapp\.tc\.qq\.com(?::\d+)?$`))).
-		DoFunc(ps.handleWeChatAPIRequest)
-
 	// Handle same-origin requests to /res-downloader/wechat from channels.weixin.qq.com
-	// (We inject a script into Channels pages and post back to the same origin.)
 	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?channels\.weixin\.qq\.com(?::\d+)?$`))).
 		DoFunc(ps.handleWeChatAPIRequest)
 
@@ -501,11 +713,11 @@ func (ps *ProxyServer) setupWeChatHandlers() {
 	ps.proxy.OnRequest(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?channels\.weixin\.qq\.com(?::\d+)?$`))).
 		DoFunc(ps.handleWeChatReportRequest)
 
-	// Handle JS responses from res.wx.qq.com for injection
-	ps.proxy.OnResponse(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?res\.wx\.qq\.com(?::\d+)?$`))).
+	// Handle JS responses from res.wx.qq.com and res2.wx.qq.com for injection
+	ps.proxy.OnResponse(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?(?:res\.wx\.qq\.com|res2\.wx\.qq\.com)(?::\d+)?$`))).
 		DoFunc(ps.handleWeChatJSResponse)
 
-	// Handle HTML responses from channels.weixin.qq.com for version injection
+	// Handle HTML responses from channels.weixin.qq.com for version injection and script injection
 	ps.proxy.OnResponse(goproxy.ReqHostMatches(regexp.MustCompile(`^(?i)(?:.+\.)?channels\.weixin\.qq\.com(?::\d+)?$`))).
 		DoFunc(ps.handleWeChatHTMLResponse)
 }
@@ -520,12 +732,10 @@ func (ps *ProxyServer) handleWeChatReportRequest(r *http.Request, ctx *goproxy.P
 		return r, nil
 	}
 
-	// Only log the known endpoints to reduce noise
 	if !strings.Contains(r.URL.Path, "/web/report-error") && !strings.Contains(r.URL.Path, "/web/report-perf") {
 		return r, nil
 	}
 
-	// Avoid buffering huge bodies; peek at most maxLog+1 bytes and stream the rest untouched.
 	const maxLog = 8 * 1024
 	var peeked []byte
 	truncated := false
@@ -559,16 +769,15 @@ func (ps *ProxyServer) handleWeChatReportRequest(r *http.Request, ctx *goproxy.P
 }
 
 func isAllowedWeChatAPIHost(host string) bool {
-	return hostMatchesDomain(host, "channels.weixin.qq.com") || hostMatchesDomain(host, "wxapp.tc.qq.com")
+	return hostMatchesDomain(host, "channels.weixin.qq.com")
 }
 
-// handleWeChatAPIRequest handles POST requests to /res-downloader/wechat
-// Supports type=1/2 (video detection) and type=download (trigger download)
+// handleWeChatAPIRequest handles POST requests to /res-downloader/wechat.
+// Supports type=1/2 (video detection), type=download, type=ping, type=trace, and type=live_skipped.
 func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
 	if r == nil || r.URL == nil {
 		return r, nil
 	}
-	// Only handle requests to our virtual endpoint
 	if r.URL.Path != "/res-downloader/wechat" && !strings.HasSuffix(r.URL.Path, "/res-downloader/wechat") {
 		return r, nil
 	}
@@ -581,7 +790,6 @@ func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.Prox
 		return r, nil
 	}
 
-	// Only handle POST requests
 	if r.Method != http.MethodPost {
 		return r, nil
 	}
@@ -597,10 +805,9 @@ func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.Prox
 		}
 	}
 
-	// Get request type from query parameter
 	reqType := r.URL.Query().Get("type")
 	if reqType == "" {
-		reqType = "1" // Default to video detection
+		reqType = "1"
 	}
 
 	// Read bounded request body
@@ -619,7 +826,6 @@ func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.Prox
 	}
 
 	if ps.debug.Load() {
-		// Avoid dumping huge bodies; keep first 2KB
 		const maxLog = 2 * 1024
 		logBody := body
 		truncated := false
@@ -638,16 +844,29 @@ func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.Prox
 		)
 	}
 
-	// Heartbeat from injected scripts to help diagnose whether script is running at all.
+	// Heartbeat from injected scripts to confirm script execution in diagnostics.
 	if reqType == "ping" {
+		ps.pingsReceived.Add(1)
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		ps.mu.Lock()
+		ps.lastPingAt = nowStr
+		ps.mu.Unlock()
 		if ps.debug.Load() {
 			logger.Info("[proxy-debug] WECHAT_PING host=%q len=%d", r.Host, len(body))
 		}
 		return r, goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusOK, "OK")
 	}
 
-	// Low-frequency trace from injected scripts (throttled on client side).
-	// Useful to confirm whether injected hooks are being executed and what they see.
+	// Live stream skipped notification from injected runtime.
+	if reqType == "live_skipped" {
+		ps.IncrementLiveSkipped()
+		if ps.debug.Load() {
+			logger.Info("[proxy-debug] WECHAT_LIVE_SKIPPED host=%q body=%s", r.Host, string(body))
+		}
+		return r, goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusOK, "OK")
+	}
+
+	// Low-frequency trace from injected scripts (emitted only when debug is enabled).
 	if reqType == "trace" {
 		if ps.debug.Load() {
 			logger.Info("[proxy-debug] WECHAT_TRACE host=%q len=%d body=%s", r.Host, len(body), string(body))
@@ -657,10 +876,12 @@ func (ps *ProxyServer) handleWeChatAPIRequest(r *http.Request, ctx *goproxy.Prox
 
 	// Process the request through WeChatHandler with type
 	if err := ps.wechatHandler.HandleRequestWithType(body, reqType); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "live/stream") {
+			ps.IncrementLiveSkipped()
+		}
 		logger.Debug("WeChat request processing (type=%s): %v", reqType, err)
 	}
 
-	// Return a success response to the injected JS
 	return r, goproxy.NewResponse(r, goproxy.ContentTypeText, http.StatusOK, "OK")
 }
 
@@ -761,10 +982,20 @@ func setNoStoreHeaders(h http.Header) {
 	h.Set("Pragma", "no-cache")
 }
 
-// handleWeChatJSResponse handles JS responses from res.wx.qq.com for injection
-// It processes two types of JS files:
-// 1. Target / candidate finder bundles: Apply both injection AND import version rewriting
-// 2. Other versioned JS files: Apply only version rewriting to their internal imports
+func isJavaScriptContentType(contentType string) bool {
+	lower := strings.ToLower(contentType)
+	return strings.Contains(lower, "javascript") ||
+		strings.Contains(lower, "ecmascript") ||
+		strings.Contains(lower, "text/plain")
+}
+
+func stripScriptIntegrityAttributes(html string) string {
+	return scriptOpenTagRegex.ReplaceAllStringFunc(html, func(tag string) string {
+		return sriIntegrityAttrReg.ReplaceAllString(tag, "")
+	})
+}
+
+// handleWeChatJSResponse handles JS responses from res.wx.qq.com / res2.wx.qq.com for injection.
 func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
 	if resp == nil || ctx == nil || ctx.Req == nil {
 		return resp
@@ -780,19 +1011,17 @@ func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.
 	requestPath := ctx.Req.URL.String()
 	basePath := strings.Split(requestPath, "?")[0]
 	if ps.debug.Load() {
-		logger.Info("[proxy-debug] RESP res.wx.qq.com %s status=%d enc=%q ct=%q", requestPath, resp.StatusCode, resp.Header.Get("Content-Encoding"), resp.Header.Get("Content-Type"))
+		logger.Info("[proxy-debug] RESP js %s status=%d enc=%q ct=%q", requestPath, resp.StatusCode, resp.Header.Get("Content-Encoding"), resp.Header.Get("Content-Type"))
 	}
 
 	contentType := resp.Header.Get("Content-Type")
-	// Only process JavaScript files
-	if !strings.Contains(contentType, "javascript") && !strings.Contains(contentType, "text/plain") {
+	if !isJavaScriptContentType(contentType) {
 		if ps.debug.Load() {
 			logger.Info("[proxy-debug] SKIP js (content-type): %s ct=%q", requestPath, contentType)
 		}
 		return resp
 	}
 
-	// Read raw bytes first so we can keep pass-through responses unchanged if we decide not to inject.
 	rawBody, err := readResponseBodyRaw(resp)
 	if err != nil {
 		if !errors.Is(err, errProxyBodyTooLarge) {
@@ -804,14 +1033,12 @@ func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.
 	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	decodedBody, decoded, derr := decodeBodyBytes(rawBody, encoding)
 	if derr != nil {
-		// Can't inspect/modify; keep original body/headers intact
 		if ps.debug.Load() {
 			logger.Info("[proxy-debug] SKIP js (decode failed enc=%q): %s", encoding, requestPath)
 		}
 		return resp
 	}
 	if !decoded && encoding != "" && encoding != "identity" {
-		// Unsupported encoding (e.g. zstd); preserve original bytes unmodified.
 		if ps.debug.Load() {
 			logger.Info("[proxy-debug] SKIP js (cannot decode enc=%q): %s", encoding, requestPath)
 		}
@@ -820,14 +1047,10 @@ func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.
 
 	jsContent := string(decodedBody)
 
-	// Decide whether to inject capture hooks and/or rewrite dynamic import versions:
-	// - Always inject into virtual_svg-icons-register (known-safe)
-	// - Additionally, inject into distinct finder bundles containing target patterns
-	// - For versioned finder JS files, propagate ?v= to internal imports to bypass stale cache
 	isTargetFile := ps.jsInjector.IsTargetJSFile(requestPath)
-	isFinderBundle := strings.Contains(requestPath, "/t/wx_fed/finder/web/web-finder/res/js/") &&
-		strings.HasSuffix(basePath, ".js") &&
-		strings.Contains(requestPath, "publish")
+	lowerBasePath := strings.ToLower(basePath)
+	isFinderBundle := (strings.Contains(lowerBasePath, "/finder/") || strings.Contains(lowerBasePath, "/web-finder/")) &&
+		strings.HasSuffix(lowerBasePath, ".js")
 	isVersionedJS := ps.jsInjector.ShouldProcessJSForVersioning(requestPath)
 	hasCandidate := strings.Contains(jsContent, "finderGetCommentDetail") || strings.Contains(jsContent, "get media")
 
@@ -868,16 +1091,15 @@ func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.
 	}
 
 	if injected {
+		ps.jsInjected.Add(1)
 		logger.Info("Injected capture code into WeChat JS file: %s", ctx.Req.URL.Path)
 	}
 
-	// Create new response with modified body
 	modifiedBody := []byte(modifiedJS)
 	resp.Body = io.NopCloser(bytes.NewReader(modifiedBody))
 	resp.ContentLength = int64(len(modifiedBody))
 	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(modifiedBody)))
 	setNoStoreHeaders(resp.Header)
-	// We are serving plain JS bytes now; remove encoding to avoid mismatches.
 	if decoded || strings.TrimSpace(resp.Header.Get("Content-Encoding")) != "" {
 		resp.Header.Del("Content-Encoding")
 	}
@@ -912,13 +1134,11 @@ func readResponseBodyRaw(resp *http.Response) ([]byte, error) {
 		return nil, errProxyBodyTooLarge
 	}
 	_ = origBody.Close()
-	// Restore the original bytes for pass-through
 	resp.Body = io.NopCloser(bytes.NewReader(raw))
 	return raw, nil
 }
 
 // decodeBodyBytes decodes gzip/br response bodies from raw bytes for inspection/modification.
-// Returns decoded bytes, a decoded flag (true if encoding was decoded), and error if decoding failed.
 func decodeBodyBytes(raw []byte, encoding string) ([]byte, bool, error) {
 	switch encoding {
 	case "gzip":
@@ -946,13 +1166,12 @@ func decodeBodyBytes(raw []byte, encoding string) ([]byte, bool, error) {
 		}
 		return b, true, nil
 	default:
-		// no encoding
 		return raw, false, nil
 	}
 }
 
 // handleWeChatHTMLResponse handles HTML responses from channels.weixin.qq.com
-// to add version parameters to JS links for cache busting and inject download button script
+// to strip CSP/SRI, version JS links, and inject the download/capture runtime.
 func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
 	if resp == nil {
 		return resp
@@ -969,17 +1188,13 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 	if ps.debug.Load() && ctx != nil && ctx.Req != nil {
 		logger.Info("[proxy-debug] RESP channels.weixin.qq.com %s status=%d enc=%q ct=%q", ctx.Req.URL.String(), resp.StatusCode, resp.Header.Get("Content-Encoding"), contentType)
 	}
-	// Only process HTML responses
-	if !strings.Contains(contentType, "text/html") {
+	if !strings.Contains(strings.ToLower(contentType), "text/html") {
 		if ps.debug.Load() && ctx != nil && ctx.Req != nil {
 			logger.Info("[proxy-debug] SKIP html (content-type): %s ct=%q", ctx.Req.URL.String(), contentType)
 		}
 		return resp
 	}
 
-	// Read raw bytes first and restore the original body. If the response uses an
-	// unsupported/invalid Content-Encoding, returning resp below still preserves
-	// the original body for pass-through.
 	rawBody, err := readResponseBodyRaw(resp)
 	if err != nil {
 		if !errors.Is(err, errProxyBodyTooLarge) {
@@ -995,7 +1210,6 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 		}
 		return resp
 	}
-	// If Content-Encoding exists (other than identity) and we didn't decode it, do NOT modify this response.
 	if !decoded && encoding != "" && encoding != "identity" {
 		if ps.debug.Load() && ctx != nil && ctx.Req != nil {
 			logger.Info("[proxy-debug] SKIP html (cannot decode enc=%q): %s", resp.Header.Get("Content-Encoding"), ctx.Req.URL.String())
@@ -1003,23 +1217,23 @@ func (ps *ProxyServer) handleWeChatHTMLResponse(resp *http.Response, ctx *goprox
 		return resp
 	}
 
-	// Add version to JS links
-	htmlContent := string(body)
+	// Strip SRI attributes from script tags, version JS links, and inject runtime.
+	htmlContent := stripScriptIntegrityAttributes(string(body))
 	modifiedHTML := ps.jsInjector.AddVersionToJSLinks(htmlContent)
-
-	// Inject download button script into HTML
 	modifiedHTML = ps.injectDownloadButtonScript(modifiedHTML)
 
-	// Create new response with modified body
 	modifiedBody := []byte(modifiedHTML)
 	resp.Body = io.NopCloser(bytes.NewReader(modifiedBody))
 	resp.ContentLength = int64(len(modifiedBody))
 	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(modifiedBody)))
+	resp.Header.Del("Content-Security-Policy")
+	resp.Header.Del("Content-Security-Policy-Report-Only")
 	setNoStoreHeaders(resp.Header)
-	// Remove encoding only if we decoded it or stripped identity
 	if decoded || encoding == "identity" {
 		resp.Header.Del("Content-Encoding")
 	}
+
+	ps.htmlRewritten.Add(1)
 	if ps.debug.Load() && ctx != nil && ctx.Req != nil {
 		logger.Info("[proxy-debug] REWRITE html done: %s decoded=%v out=%d", ctx.Req.URL.String(), decoded, len(modifiedBody))
 	}
@@ -1084,7 +1298,7 @@ func lastIndexASCIIFold(s, lowerNeedle string) int {
 	return -1
 }
 
-// injectDownloadButtonScript injects the download button JavaScript into HTML content
+// injectDownloadButtonScript injects the download button JavaScript into HTML content.
 func (ps *ProxyServer) injectDownloadButtonScript(htmlContent string) string {
 	downloadScript := ps.jsInjector.GetDownloadButtonScript()
 	if downloadScript == "" {
@@ -1093,9 +1307,6 @@ func (ps *ProxyServer) injectDownloadButtonScript(htmlContent string) string {
 
 	scriptTag := fmt.Sprintf("<script>%s</script>", downloadScript)
 
-	// Prefer injecting early (inside <head>) so fetch/XHR hooks are installed
-	// before the page's main bundles execute. Use ASCII-only case folding so
-	// Unicode characters (e.g. Turkish İ) never shift byte offsets.
 	if headIdx := indexASCIIFold(htmlContent, "<head"); headIdx != -1 {
 		if gtIdx := strings.IndexByte(htmlContent[headIdx:], '>'); gtIdx != -1 {
 			insertAt := headIdx + gtIdx + 1
@@ -1103,12 +1314,10 @@ func (ps *ProxyServer) injectDownloadButtonScript(htmlContent string) string {
 		}
 	}
 
-	// Fallback: insert before the first <script ...> to be as early as possible
 	if scriptIdx := indexASCIIFold(htmlContent, "<script"); scriptIdx != -1 {
 		return htmlContent[:scriptIdx] + scriptTag + htmlContent[scriptIdx:]
 	}
 
-	// Last resorts: before </body> / </html> / append
 	if idx := lastIndexASCIIFold(htmlContent, "</body>"); idx != -1 {
 		return htmlContent[:idx] + scriptTag + htmlContent[idx:]
 	}
@@ -1116,12 +1325,12 @@ func (ps *ProxyServer) injectDownloadButtonScript(htmlContent string) string {
 		return htmlContent[:idx] + scriptTag + htmlContent[idx:]
 	}
 
-	// If no closing tags found, append to end
 	return htmlContent + scriptTag
 }
 
 // dialUpstreamConnect dials pass-through CONNECT tunnels through the configured
-// upstream proxy (HTTP/HTTPS CONNECT or SOCKS5/SOCKS5h), or directly when unset.
+// upstream proxy (HTTP/HTTPS CONNECT or SOCKS5/SOCKS5h), bypassing loopback/LAN
+// targets and preventing self-loops, or directly when unset.
 func (ps *ProxyServer) dialUpstreamConnect(req *http.Request, network, addr string) (net.Conn, error) {
 	ctx := context.Background()
 	if req != nil && req.Context() != nil {
@@ -1132,7 +1341,16 @@ func (ps *ProxyServer) dialUpstreamConnect(req *http.Request, network, addr stri
 		KeepAlive: 30 * time.Second,
 	}
 
-	upstreamURL, err := ps.upstreamProxyForRequest(req)
+	target := addr
+	if target == "" && req != nil {
+		if req.URL != nil && req.URL.Host != "" {
+			target = req.URL.Host
+		} else {
+			target = req.Host
+		}
+	}
+
+	upstreamURL, err := ps.resolveUpstreamProxyForTarget(target)
 	if err != nil {
 		return nil, err
 	}
@@ -1166,7 +1384,10 @@ func dialViaHTTPConnectProxy(ctx context.Context, dialer *net.Dialer, proxyURL *
 		return nil, err
 	}
 	if strings.EqualFold(proxyURL.Scheme, "https") {
-		tlsConn := tls.Client(conn, &tls.Config{ServerName: proxyURL.Hostname()})
+		tlsConn := tls.Client(conn, &tls.Config{
+			ServerName: proxyURL.Hostname(),
+			MinVersion: tls.VersionTLS12,
+		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = conn.Close()
 			return nil, err
@@ -1356,12 +1577,12 @@ func dialViaSOCKS5Proxy(ctx context.Context, dialer *net.Dialer, proxyURL *url.U
 	return conn, nil
 }
 
-// GetWeChatHandler returns the WeChat handler instance
+// GetWeChatHandler returns the WeChat handler instance.
 func (ps *ProxyServer) GetWeChatHandler() *wechat.Handler {
 	return ps.wechatHandler
 }
 
-// GetJSInjector returns the JS injector instance
+// GetJSInjector returns the JS injector instance.
 func (ps *ProxyServer) GetJSInjector() *JSInjector {
 	return ps.jsInjector
 }

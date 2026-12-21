@@ -18,30 +18,95 @@ import (
 func (cm *CertManager) IsCertInstalled() bool {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
+	installed, _ := cm.certInstallStateLocked()
+	return installed
+}
 
+// CertStatus reports detailed trust, orphan, and trust-domain status on Windows.
+func (cm *CertManager) CertStatus() CertStatus {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+
+	installed, trustDomain := cm.certInstallStateLocked()
+	hasOrphan := false
+	if !installed {
+		hasOrphan = cm.hasCertByCNInStore(easyDownloadCACommonName, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE) ||
+			cm.hasCertByCNInStore(easyDownloadCACommonName, windows.CERT_SYSTEM_STORE_CURRENT_USER)
+	}
+
+	return CertStatus{
+		Installed:   installed,
+		HasOrphan:   hasOrphan,
+		TrustDomain: trustDomain,
+		CertPath:    cm.CertPath,
+	}
+}
+
+func (cm *CertManager) certInstallStateLocked() (bool, string) {
 	// Load our certificate to get its data for comparison
 	certPEM, err := os.ReadFile(cm.CertPath)
 	if err != nil {
-		return false
+		return false, ""
 	}
 
 	block, _ := pem.Decode(certPEM)
 	if block == nil {
-		return false
+		return false, ""
 	}
 
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return false
+		return false, ""
 	}
 
 	// Check LocalMachine store first (where we install certs with admin privileges)
 	if cm.isCertInStore(cert, windows.CERT_SYSTEM_STORE_LOCAL_MACHINE) {
-		return true
+		return true, "system"
 	}
 
 	// Also check CurrentUser store as fallback
-	return cm.isCertInStore(cert, windows.CERT_SYSTEM_STORE_CURRENT_USER)
+	if cm.isCertInStore(cert, windows.CERT_SYSTEM_STORE_CURRENT_USER) {
+		return true, "user"
+	}
+	return false, ""
+}
+
+func (cm *CertManager) hasCertByCNInStore(commonName string, storeLocation uint32) bool {
+	rootStorePtr, err := windows.UTF16PtrFromString("ROOT")
+	if err != nil {
+		return false
+	}
+
+	store, err := windows.CertOpenStore(
+		windows.CERT_STORE_PROV_SYSTEM,
+		0,
+		0,
+		storeLocation,
+		uintptr(unsafe.Pointer(rootStorePtr)),
+	)
+	if err != nil {
+		return false
+	}
+	defer windows.CertCloseStore(store, 0)
+
+	subjectPtr, err := windows.UTF16PtrFromString(commonName)
+	if err != nil {
+		return false
+	}
+
+	certContext, err := windows.CertFindCertificateInStore(
+		store,
+		windows.X509_ASN_ENCODING|windows.PKCS_7_ASN_ENCODING,
+		0,
+		windows.CERT_FIND_SUBJECT_STR,
+		unsafe.Pointer(subjectPtr),
+		nil,
+	)
+	if err != nil || certContext == nil {
+		return false
+	}
+	_ = windows.CertFreeCertificateContext(certContext)
+	return true
 }
 
 // isCertInStore checks if a certificate is in a specific Windows certificate store

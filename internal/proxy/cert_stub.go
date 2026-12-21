@@ -10,6 +10,21 @@ func (cm *CertManager) IsCertInstalled() bool {
 	return cm.CertExists()
 }
 
+// CertStatus reports local certificate status on unsupported platforms.
+func (cm *CertManager) CertStatus() CertStatus {
+	installed := cm.IsCertInstalled()
+	domain := ""
+	if installed {
+		domain = "user"
+	}
+	return CertStatus{
+		Installed:   installed,
+		HasOrphan:   false,
+		TrustDomain: domain,
+		CertPath:    cm.CertPath,
+	}
+}
+
 // InstallCert is not implemented outside Windows yet.
 func (cm *CertManager) InstallCert() error {
 	return fmt.Errorf("certificate installation is not supported on this platform yet")

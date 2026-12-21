@@ -4,9 +4,14 @@ import (
 	"EasyDownload/internal/download/wechat"
 	"bufio"
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -63,9 +68,6 @@ func TestProxyVideoCallbackCanBeReplacedConcurrently(t *testing.T) {
 	wg.Wait()
 }
 
-// For any video streaming domain (finder.video.qq.com, findermp.video.qq.com, szextshort.weixin.qq.com),
-// that domain should NOT appear in the MITM configuration list.
-// This ensures video streaming domains pass through directly without MITM to avoid slow video loading.
 func TestHostMatchesDomain(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -91,6 +93,15 @@ func TestHostMatchesDomain(t *testing.T) {
 func TestStrictMITMAllowlist(t *testing.T) {
 	if !shouldMITMHost("channels.weixin.qq.com:443") {
 		t.Fatal("expected WeChat page domain to be MITM'ed")
+	}
+	if !shouldMITMHost("res.wx.qq.com:443") {
+		t.Fatal("expected res.wx.qq.com to be MITM'ed")
+	}
+	if !shouldMITMHost("res2.wx.qq.com:443") {
+		t.Fatal("expected res2.wx.qq.com to be MITM'ed")
+	}
+	if shouldMITMHost("wxapp.tc.qq.com:443") {
+		t.Fatal("unused wxapp.tc.qq.com must NOT be MITM'ed")
 	}
 	if shouldMITMHost("example.com:443") {
 		t.Fatal("non-allowlisted domain must pass through")
@@ -148,17 +159,19 @@ func TestPrepareWeChatAssetRequestStripsCacheAndZstd(t *testing.T) {
 	}
 }
 
-func TestHandleWeChatHTMLStripsAltSvcAndSetsNoStore(t *testing.T) {
+func TestHandleWeChatHTMLStripsAltSvcCSPAndSRI(t *testing.T) {
 	ps := NewProxyServer(nil, 0)
 	ps.jsInjector.SetVersion("vtest")
-	original := []byte(`<html><head></head><body><script src="/app.js"></script></body></html>`)
+	original := []byte(`<html><head></head><body><script src="/app.js" integrity="sha384-abc123" crossorigin="anonymous"></script><script src='/two.js' INTEGRITY='sha256-xyz'></script></body></html>`)
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		Header: http.Header{
-			"Content-Type":  []string{"text/html; charset=utf-8"},
-			"Alt-Svc":       []string{`h3=":443"; ma=86400`},
-			"ETag":          []string{`"abc"`},
-			"Last-Modified": []string{"Mon, 01 Jan 2026 00:00:00 GMT"},
+			"Content-Type":                        []string{"TEXT/HTML; charset=utf-8"},
+			"Alt-Svc":                             []string{`h3=":443"; ma=86400`},
+			"Content-Security-Policy":             []string{"default-src 'self'"},
+			"Content-Security-Policy-Report-Only": []string{"script-src 'strict-dynamic'"},
+			"ETag":                                []string{`"abc"`},
+			"Last-Modified":                       []string{"Mon, 01 Jan 2026 00:00:00 GMT"},
 		},
 		Body:          io.NopCloser(bytes.NewReader(original)),
 		ContentLength: int64(len(original)),
@@ -170,20 +183,29 @@ func TestHandleWeChatHTMLStripsAltSvcAndSetsNoStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	if gotResp.Header.Get("Alt-Svc") != "" {
-		t.Fatalf("Alt-Svc must be stripped to prevent QUIC bypass")
+		t.Fatal("Alt-Svc must be stripped to prevent QUIC bypass")
+	}
+	if gotResp.Header.Get("Content-Security-Policy") != "" || gotResp.Header.Get("Content-Security-Policy-Report-Only") != "" {
+		t.Fatal("CSP headers must be stripped on rewritten HTML")
 	}
 	if gotResp.Header.Get("ETag") != "" || gotResp.Header.Get("Last-Modified") != "" {
-		t.Fatalf("cache validators must be stripped on rewritten HTML")
+		t.Fatal("cache validators must be stripped on rewritten HTML")
 	}
 	if !strings.Contains(gotResp.Header.Get("Cache-Control"), "no-store") {
 		t.Fatalf("Cache-Control = %q, want no-store", gotResp.Header.Get("Cache-Control"))
 	}
-	if !strings.Contains(string(body), "/app.js?v=vtest") {
-		t.Fatalf("expected versioned JS link in rewritten HTML")
+	if strings.Contains(strings.ToLower(string(body)), "integrity=") {
+		t.Fatalf("expected SRI integrity attributes to be stripped, got: %s", body)
+	}
+	if !strings.Contains(string(body), "/app.js?v=vtest") || !strings.Contains(string(body), `crossorigin="anonymous"`) {
+		t.Fatalf("expected versioned JS link and non-SRI attributes preserved, got: %s", body)
+	}
+	if ps.Diagnostics().HTMLRewritten != 1 {
+		t.Fatalf("HTMLRewritten = %d, want 1", ps.Diagnostics().HTMLRewritten)
 	}
 }
 
-func TestHandleWeChatJSRewritesVersionedImportsAndDeduplicatesBudget(t *testing.T) {
+func TestHandleWeChatJSRewritesVersionedImportsRelaxedPathAndContentType(t *testing.T) {
 	ps := NewProxyServer(nil, 0)
 	ps.jsInjector.SetVersion("vtest")
 
@@ -209,21 +231,21 @@ func TestHandleWeChatJSRewritesVersionedImportsAndDeduplicatesBudget(t *testing.
 	gotVer := ps.handleWeChatJSResponse(verResp, makeCtx(verURL))
 	gotVerBytes, _ := io.ReadAll(gotVer.Body)
 	if gotVer.Header.Get("Alt-Svc") != "" {
-		t.Fatalf("Alt-Svc must be stripped on JS responses")
+		t.Fatal("Alt-Svc must be stripped on JS responses")
 	}
 	if !strings.Contains(string(gotVerBytes), `import("./chunk.js?v=vtest")`) ||
 		!strings.Contains(string(gotVerBytes), `from "./dep.js?v=vtest"`) {
 		t.Fatalf("expected dynamic imports to be versioned, got: %s", gotVerBytes)
 	}
 
-	// 2. Repeated fetches of the same candidate bundle URL should not exhaust budget.
-	bundleURL := "https://res.wx.qq.com/t/wx_fed/finder/web/web-finder/res/js/feed.publish.abc.js?v=vtest"
-	bundleBody := []byte(`class F { async finderGetCommentDetail(e) { return e; } nextSync(){} }`)
+	// 2. Finder JS on res2.wx.qq.com WITHOUT "publish" in URL and uppercase ecmascript CT should be injected.
+	bundleURL := "https://res2.wx.qq.com/t/wx_fed/finder/web/web-finder/res/js/feed.chunk.abc.js"
+	bundleBody := []byte(`class F { finderGetCommentDetail(e) { return e; } nextSync(){} }`)
 	for i := 0; i < 12; i++ {
 		resp := &http.Response{
 			StatusCode: http.StatusOK,
 			Header: http.Header{
-				"Content-Type": []string{"application/javascript"},
+				"Content-Type": []string{"Application/ECMAScript; charset=utf-8"},
 			},
 			Body:          io.NopCloser(bytes.NewReader(bundleBody)),
 			ContentLength: int64(len(bundleBody)),
@@ -231,8 +253,11 @@ func TestHandleWeChatJSRewritesVersionedImportsAndDeduplicatesBudget(t *testing.
 		got := ps.handleWeChatJSResponse(resp, makeCtx(bundleURL))
 		b, _ := io.ReadAll(got.Body)
 		if !strings.Contains(string(b), "__easydownload_tryUpdateFromAny__") {
-			t.Fatalf("iteration %d: expected repeated bundle URL to remain injectable", i)
+			t.Fatalf("iteration %d: expected relaxed bundle URL & ecmascript CT to be injectable", i)
 		}
+	}
+	if ps.Diagnostics().JSInjected != 12 {
+		t.Fatalf("JSInjected = %d, want 12", ps.Diagnostics().JSInjected)
 	}
 
 	// 3. Session reset clears tracked distinct paths.
@@ -351,7 +376,6 @@ func TestMITMDomainConfigurationProperty(t *testing.T) {
 
 func TestInjectDownloadButtonScriptUnicodeNoPanic(t *testing.T) {
 	ps := NewProxyServer(nil, 0)
-	// Turkish capital I with dot above ('İ' U+0130) expands byte length under strings.ToLower.
 	html := "<html><!-- İİİİİİİİİİ --><HEAD data-x=\"İ\"><title>Test</title></HEAD><body>hello İ</body></html>"
 	out := ps.injectDownloadButtonScript(html)
 	if !strings.Contains(out, `<HEAD data-x="İ"><script>`) {
@@ -362,15 +386,15 @@ func TestInjectDownloadButtonScriptUnicodeNoPanic(t *testing.T) {
 	}
 }
 
-func TestHandleWeChatAPIRequestRequiresSessionTokenAndAllowedHTTPSHost(t *testing.T) {
+func TestHandleWeChatAPIRequestRequiresSessionTokenAndTracksDiagnostics(t *testing.T) {
 	ps := NewProxyServer(nil, 0)
 	token := ps.jsInjector.GetSessionToken()
 	if token == "" {
 		t.Fatal("expected initial proxy session token")
 	}
 
-	makeReq := func(rawURL, host, headerToken string) *http.Request {
-		req, err := http.NewRequest(http.MethodPost, rawURL, strings.NewReader(`{"ts":1}`))
+	makeReq := func(rawURL, host, headerToken, body string) *http.Request {
+		req, err := http.NewRequest(http.MethodPost, rawURL, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -384,33 +408,55 @@ func TestHandleWeChatAPIRequestRequiresSessionTokenAndAllowedHTTPSHost(t *testin
 	}
 
 	// 1. Missing token -> 403 Forbidden
-	_, resp := ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", ""), nil)
+	_, resp := ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", "", `{"ts":1}`), nil)
 	if resp == nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for missing token, got %v", resp)
 	}
 
 	// 2. Wrong token -> 403 Forbidden
-	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", "wrong-token"), nil)
+	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", "wrong-token", `{"ts":1}`), nil)
 	if resp == nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for wrong token, got %v", resp)
 	}
 
-	// 3. Plain HTTP -> ignored (nil response, not intercepted)
-	_, resp = ps.handleWeChatAPIRequest(makeReq("http://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", token), nil)
+	// 3. Plain HTTP -> ignored
+	_, resp = ps.handleWeChatAPIRequest(makeReq("http://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", token, `{"ts":1}`), nil)
 	if resp != nil {
 		t.Fatalf("expected plain HTTP request not to be intercepted, got status %d", resp.StatusCode)
 	}
 
-	// 4. Unanchored evil host -> ignored
-	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com.evil.example/res-downloader/wechat?type=ping", "channels.weixin.qq.com.evil.example", token), nil)
+	// 4. Unanchored evil host & removed wxapp.tc.qq.com -> ignored
+	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com.evil.example/res-downloader/wechat?type=ping", "channels.weixin.qq.com.evil.example", token, `{"ts":1}`), nil)
 	if resp != nil {
 		t.Fatalf("expected evil lookalike host not to be intercepted, got status %d", resp.StatusCode)
 	}
+	_, resp = ps.handleWeChatAPIRequest(makeReq("https://wxapp.tc.qq.com/res-downloader/wechat?type=ping", "wxapp.tc.qq.com", token, `{"ts":1}`), nil)
+	if resp != nil {
+		t.Fatalf("expected removed wxapp.tc.qq.com not to be intercepted, got status %d", resp.StatusCode)
+	}
 
-	// 5. Valid HTTPS + exact host + valid session token -> 200 OK
-	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", token), nil)
+	// 5. Valid HTTPS + exact host + valid session token -> 200 OK & updates PingsReceived/LastPingAt
+	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=ping", "channels.weixin.qq.com", token, `{"ts":1}`), nil)
 	if resp == nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK for valid WeChat API request, got %v", resp)
+	}
+	diag := ps.Diagnostics()
+	if diag.PingsReceived != 1 || diag.LastPingAt == "" {
+		t.Fatalf("expected PingsReceived=1 and non-empty LastPingAt, got %+v", diag)
+	}
+
+	// 6. Live skipped notification updates LiveSkippedCount
+	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=live_skipped", "channels.weixin.qq.com", token, `{"url":"https://live.example/a.m3u8"}`), nil)
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for live_skipped, got %v", resp)
+	}
+	// Direct m3u8 payload via type=1 also increments LiveSkippedCount
+	_, resp = ps.handleWeChatAPIRequest(makeReq("https://channels.weixin.qq.com/res-downloader/wechat?type=1", "channels.weixin.qq.com", token, `{"media":[{"url":"https://live.example/stream.m3u8"}]}`), nil)
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for type=1 live payload, got %v", resp)
+	}
+	if got := ps.Diagnostics().LiveSkippedCount; got != 2 {
+		t.Fatalf("LiveSkippedCount = %d, want 2", got)
 	}
 }
 
@@ -463,5 +509,188 @@ func TestDialUpstreamConnectChainsThroughHTTPProxy(t *testing.T) {
 	}
 	if !strings.HasPrefix(receivedAuth, "Basic ") {
 		t.Fatalf("expected Basic Proxy-Authorization header, got %q", receivedAuth)
+	}
+}
+
+func TestUpstreamSafeguardsLoopbackRFC1918BypassAndSelfLoopGuard(t *testing.T) {
+	ps := NewProxyServer(nil, 8899)
+	ps.SetUpstreamProxy("http://127.0.0.1:7890")
+
+	bypassTargets := []string{
+		"http://localhost:8080/api",
+		"http://127.0.0.1:8080/api",
+		"http://[::1]:8080/api",
+		"http://printer.local/status",
+		"http://10.0.0.5:8080/x",
+		"http://172.16.0.10:443/x",
+		"http://192.168.1.1/router",
+		"http://169.254.169.254/latest",
+	}
+	for _, raw := range bypassTargets {
+		req, _ := http.NewRequest(http.MethodGet, raw, nil)
+		u, err := ps.upstreamProxyForRequest(req)
+		if err != nil {
+			t.Fatalf("upstreamProxyForRequest(%q) error: %v", raw, err)
+		}
+		if u != nil {
+			t.Fatalf("expected %q to bypass upstream proxy, got %v", raw, u)
+		}
+	}
+
+	// External host uses upstream proxy.
+	extReq, _ := http.NewRequest(http.MethodGet, "https://channels.weixin.qq.com/web/pages/home", nil)
+	u, err := ps.upstreamProxyForRequest(extReq)
+	if err != nil || u == nil || u.Host != "127.0.0.1:7890" {
+		t.Fatalf("expected external host to use upstream 127.0.0.1:7890, got u=%v err=%v", u, err)
+	}
+
+	// Self-loop guard: upstream pointing to EasyDownload's own listen port must be ignored.
+	for _, selfURL := range []string{"http://127.0.0.1:8899", "http://localhost:8899", "http://[::1]:8899"} {
+		ps.SetUpstreamProxy(selfURL)
+		got, err := ps.upstreamProxyForRequest(extReq)
+		if err != nil {
+			t.Fatalf("unexpected error for %q: %v", selfURL, err)
+		}
+		if got != nil {
+			t.Fatalf("self-loop upstream %q must be ignored, got %v", selfURL, got)
+		}
+	}
+}
+
+func TestAutoUpstreamPrecedenceAndStopClearsAutoUpstream(t *testing.T) {
+	ps := NewProxyServer(nil, 8899)
+	ps.SetProxyMode(ProxyModePAC)
+	ps.SetAutoUpstreamProxy("http://127.0.0.1:7890")
+
+	if got := ps.EffectiveUpstreamProxy(); got != "http://127.0.0.1:7890" {
+		t.Fatalf("EffectiveUpstreamProxy = %q, want auto-chained", got)
+	}
+	if d := ps.Diagnostics(); d.ProxyMode != ProxyModePAC || d.AutoChainedUpstream != "http://127.0.0.1:7890" {
+		t.Fatalf("unexpected diagnostics: %+v", d)
+	}
+
+	// Explicit upstream takes precedence over auto-chained.
+	ps.SetUpstreamProxy("socks5://127.0.0.1:1080")
+	if got := ps.EffectiveUpstreamProxy(); got != "socks5://127.0.0.1:1080" {
+		t.Fatalf("EffectiveUpstreamProxy = %q, want explicit upstream", got)
+	}
+
+	// Clearing explicit falls back to auto-chained.
+	ps.SetUpstreamProxy("")
+	if got := ps.EffectiveUpstreamProxy(); got != "http://127.0.0.1:7890" {
+		t.Fatalf("EffectiveUpstreamProxy = %q, want auto-chained fallback", got)
+	}
+
+	// Stop clears ephemeral auto-chained upstream.
+	_ = ps.Stop()
+	if got := ps.EffectiveUpstreamProxy(); got != "" {
+		t.Fatalf("expected auto-chained upstream to be cleared on Stop, got %q", got)
+	}
+}
+
+func TestPACEndpointAndLiveMITMHandshakeDiagnostics(t *testing.T) {
+	caCert, cm := newTestCA(t)
+
+	ps := NewProxyServer(cm, 0)
+	if err := ps.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer ps.Stop()
+
+	// 1. Verify /proxy.pac via NonproxyHandler on the live listener.
+	pacURL := ps.PACURL()
+	resp, err := http.Get(pacURL)
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", pacURL, err)
+	}
+	pacBytes, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PAC status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(resp.Header.Get("Content-Type"), "application/x-ns-proxy-autoconfig") {
+		t.Fatalf("PAC Content-Type = %q", resp.Header.Get("Content-Type"))
+	}
+	pacText := string(pacBytes)
+	wantProxyDirective := fmt.Sprintf("PROXY 127.0.0.1:%d", ps.effectiveListenPort())
+	for _, want := range []string{"FindProxyForURL", "channels.weixin.qq.com", "res.wx.qq.com", "res2.wx.qq.com", wantProxyDirective, `"DIRECT"`} {
+		if !strings.Contains(pacText, want) {
+			t.Fatalf("PAC script missing %q:\n%s", want, pacText)
+		}
+	}
+	if strings.Contains(pacText, "wxapp.tc.qq.com") {
+		t.Fatalf("PAC script should not include removed wxapp.tc.qq.com:\n%s", pacText)
+	}
+
+	// 2. Verify non-PAC direct request returns 404.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/unknown", nil)
+	ps.handleNonProxyRequest(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("non-PAC request status = %d, want 404", rec.Code)
+	}
+
+	// 3. Perform a live CONNECT + TLS handshake for channels.weixin.qq.com:443 and verify
+	// ECDSA P-256 leaf cert, TLS 1.2+, HTTP/1.1 ALPN, and diagnostics counters.
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", ps.effectiveListenPort())
+	rawConn, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatalf("dial proxy failed: %v", err)
+	}
+	defer rawConn.Close()
+
+	_, err = io.WriteString(rawConn, "CONNECT channels.weixin.qq.com:443 HTTP/1.1\r\nHost: channels.weixin.qq.com:443\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(rawConn)
+	connectResp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("read CONNECT response failed: %v", err)
+	}
+	if connectResp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", connectResp.StatusCode)
+	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName: "channels.weixin.qq.com",
+		RootCAs:    roots,
+		NextProtos: []string{"h2", "http/1.1"},
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("TLS handshake with MITM proxy failed: %v", err)
+	}
+	state := tlsConn.ConnectionState()
+	if state.Version < tls.VersionTLS12 {
+		t.Fatalf("negotiated TLS version %#x < TLS 1.2", state.Version)
+	}
+	if state.NegotiatedProtocol != "http/1.1" {
+		t.Fatalf("negotiated ALPN = %q, want http/1.1", state.NegotiatedProtocol)
+	}
+	if len(state.PeerCertificates) == 0 {
+		t.Fatal("expected peer certificate")
+	}
+	if _, ok := state.PeerCertificates[0].PublicKey.(*ecdsa.PublicKey); !ok {
+		t.Fatalf("expected ECDSA leaf public key, got %T", state.PeerCertificates[0].PublicKey)
+	}
+	_ = tlsConn.Close()
+
+	// 4. Verify TLS handshake error counter increments on goproxy handshake warning.
+	ps.proxy.Logger.Printf("[001] WARN: Cannot handshake client channels.weixin.qq.com:443 EOF\n")
+
+	diag := ps.Diagnostics()
+	if !diag.Running {
+		t.Fatal("expected Diagnostics().Running == true")
+	}
+	if diag.ConnectTotal < 1 || diag.MITMDomainsSeen < 1 {
+		t.Fatalf("expected ConnectTotal>=1 and MITMDomainsSeen>=1, got %+v", diag)
+	}
+	if diag.TLSHandshakeErrors < 1 {
+		t.Fatalf("expected TLSHandshakeErrors>=1, got %+v", diag)
 	}
 }

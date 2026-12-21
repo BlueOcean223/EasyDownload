@@ -11,6 +11,11 @@ import (
 	"al.essio.dev/pkg/shellescape"
 )
 
+var (
+	darwinRunCommand            = runDarwinCommand
+	darwinRunPrivilegedCommands = runDarwinPrivilegedCommands
+)
+
 func runDarwinCommand(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
 	output, err := cmd.CombinedOutput()

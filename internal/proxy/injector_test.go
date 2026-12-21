@@ -11,7 +11,7 @@ import (
 
 // **Feature: video-capture-fix, Property 1: JS 注入正确性**
 // **Validates: Requirements 1.1, 1.2**
-// For any JavaScript code containing `get media()` or `finderGetCommentDetail` method,
+// For any JavaScript code containing WeChat feed `get media()` or `finderGetCommentDetail` method,
 // the injected code should contain capture logic that sends objectDesc to `/res-downloader/wechat`,
 // and the original code functionality should not be affected.
 
@@ -22,39 +22,31 @@ func TestJSInjectionCorrectnessProperty(t *testing.T) {
 
 	injector := NewJSInjector()
 
-	// Property 1a: Media getter injection preserves structure and adds capture code
-	properties.Property("media getter injection adds capture code and preserves return", prop.ForAll(
+	// Property 1a: Feed media getter injection preserves structure and adds capture code
+	properties.Property("feed media getter injection adds capture code and preserves return", prop.ForAll(
 		func(prefix, suffix string) bool {
-			// Create JS content with get media() getter
-			jsContent := prefix + `get media(){` + suffix
+			jsContent := prefix + ` get media(){return this.objectDesc.media;}` + suffix
 
 			result := injector.InjectMediaCapture(jsContent)
 
-			// Check that injection occurred
 			if !strings.Contains(result, "res-downloader/wechat") {
 				return false
 			}
-
-			// Check that objectDesc capture is present
 			if !strings.Contains(result, "this.objectDesc") {
 				return false
 			}
-
-			// Check that fetch POST is present
 			if !strings.Contains(result, `method: "POST"`) {
 				return false
 			}
-
-			// Check that JSON.stringify is used
 			if !strings.Contains(result, "JSON.stringify") {
 				return false
 			}
-
-			// Check prefix is preserved
 			if !strings.HasPrefix(result, prefix) {
 				return false
 			}
-
+			if !strings.Contains(result, "return this.objectDesc.media;") {
+				return false
+			}
 			return true
 		},
 		gen.AlphaString(),
@@ -67,7 +59,6 @@ func TestJSInjectionCorrectnessProperty(t *testing.T) {
 			if len(paramName) == 0 {
 				paramName = "e"
 			}
-			// Ensure paramName is a valid identifier (alphanumeric starting with letter)
 			paramName = "p" + strings.Map(func(r rune) rune {
 				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
 					return r
@@ -75,31 +66,22 @@ func TestJSInjectionCorrectnessProperty(t *testing.T) {
 				return -1
 			}, paramName)
 
-			// Create JS content with finderGetCommentDetail method (body shape may vary in 4.1+)
 			jsContent := `async finderGetCommentDetail(` + paramName + `) { var r = 1; return someAsyncCall(); } async`
 
 			result := injector.InjectCommentCapture(jsContent)
 
-			// Check that injection occurred
 			if !strings.Contains(result, "res-downloader/wechat") {
 				return false
 			}
-
-			// Check that objectDesc capture is present (robust extraction)
 			if !strings.Contains(result, "objectDesc") && !strings.Contains(result, "_od") {
 				return false
 			}
-
-			// Check that result is returned
 			if !strings.Contains(result, "return res") {
 				return false
 			}
-
-			// Check that fetch POST is present
 			if !strings.Contains(result, `method: "POST"`) {
 				return false
 			}
-
 			return true
 		},
 		gen.AlphaString(),
@@ -108,11 +90,10 @@ func TestJSInjectionCorrectnessProperty(t *testing.T) {
 	// Property 1c: Non-matching content is unchanged
 	properties.Property("non-matching JS content remains unchanged", prop.ForAll(
 		func(content string) bool {
-			// Content without target patterns
 			if strings.Contains(content, "get media()") ||
 				strings.Contains(content, "get media(){") ||
 				strings.Contains(content, "finderGetCommentDetail") {
-				return true // Skip content that matches patterns
+				return true
 			}
 
 			resultMedia := injector.InjectMediaCapture(content)
@@ -126,12 +107,10 @@ func TestJSInjectionCorrectnessProperty(t *testing.T) {
 	// Property 1d: InjectAll applies both injections
 	properties.Property("InjectAll applies both media and comment injections", prop.ForAll(
 		func(prefix string) bool {
-			// Create JS content with both patterns
-			jsContent := prefix + `get media(){return this._media;} async finderGetCommentDetail(e) { return await fetch(); } async`
+			jsContent := prefix + ` get media(){return this._media;} async finderGetCommentDetail(e) { return await fetch(); } async`
 
 			result := injector.InjectAll(jsContent)
 
-			// Both injections should be present
 			hasMediaInjection := strings.Contains(result, "this.objectDesc") &&
 				strings.Contains(result, "type=1")
 			hasCommentInjection := strings.Contains(result, "res?.data?.object?.objectDesc") &&
@@ -145,7 +124,6 @@ func TestJSInjectionCorrectnessProperty(t *testing.T) {
 	properties.TestingRun(t)
 }
 
-// TestIsTargetJSFileProperty tests the IsTargetJSFile method
 func TestIsTargetJSFileProperty(t *testing.T) {
 	parameters := gopter.DefaultTestParameters()
 	parameters.MinSuccessfulTests = 100
@@ -153,10 +131,8 @@ func TestIsTargetJSFileProperty(t *testing.T) {
 
 	injector := NewJSInjector()
 
-	// Property: Target JS files are correctly identified
 	properties.Property("target JS files are correctly identified", prop.ForAll(
 		func(randomPath string) bool {
-			// Test known target patterns
 			targetPaths := []string{
 				"/t/wx_fed/finder/web/web-finder/res/js/virtual_svg-icons-register.publish.123.js",
 				"https://res.wx.qq.com/virtual_svg-icons-register.js",
@@ -169,7 +145,6 @@ func TestIsTargetJSFileProperty(t *testing.T) {
 				}
 			}
 
-			// Test known non-target patterns
 			nonTargetPaths := []string{
 				"/some/other/file.js",
 				"/virtual_svg-icons-register.css",
@@ -190,7 +165,6 @@ func TestIsTargetJSFileProperty(t *testing.T) {
 	properties.TestingRun(t)
 }
 
-// TestAddVersionToJSLinksProperty tests version addition to JS links
 func TestAddVersionToJSLinksProperty(t *testing.T) {
 	parameters := gopter.DefaultTestParameters()
 	parameters.MinSuccessfulTests = 100
@@ -199,15 +173,12 @@ func TestAddVersionToJSLinksProperty(t *testing.T) {
 	injector := NewJSInjector()
 	injector.SetVersion("test123")
 
-	// Property: Version is added to matching JS links
 	properties.Property("version is added to virtual_svg-icons-register JS links", prop.ForAll(
 		func(prefix, suffix string) bool {
-			// Create HTML with JS link
 			html := prefix + `<script src="https://res.wx.qq.com/virtual_svg-icons-register.js"></script>` + suffix
 
 			result := injector.AddVersionToJSLinks(html)
 
-			// Version should be added
 			return strings.Contains(result, "v=test123") || strings.Contains(result, "virtual_svg-icons-register")
 		},
 		gen.AlphaString(),
@@ -216,8 +187,6 @@ func TestAddVersionToJSLinksProperty(t *testing.T) {
 
 	properties.TestingRun(t)
 }
-
-// Unit tests for specific edge cases
 
 func TestInjectMediaCapture_EmptyContent(t *testing.T) {
 	injector := NewJSInjector()
@@ -235,20 +204,33 @@ func TestInjectCommentCapture_EmptyContent(t *testing.T) {
 	}
 }
 
-func TestInjectMediaCapture_WithWhitespace(t *testing.T) {
+func TestInjectMediaCapture_WithWhitespaceAndNarrowing(t *testing.T) {
 	injector := NewJSInjector()
 
-	// Test with various whitespace patterns
-	testCases := []string{
-		`get media() {`,
-		`get  media(){`,
-		`get media( ) {`,
+	feedCases := []string{
+		`class Feed { get media() { return this.objectDesc?.media; } }`,
+		`class Feed { get  media(){ return this._media; } }`,
+		`class Feed { get media( ) { return this.decodeKey ? this.mediaList : []; } }`,
 	}
 
-	for _, tc := range testCases {
+	for _, tc := range feedCases {
 		result := injector.InjectMediaCapture(tc)
 		if !strings.Contains(result, "res-downloader/wechat") {
-			t.Errorf("Expected injection for pattern: %s", tc)
+			t.Errorf("Expected injection for feed getter: %s", tc)
+		}
+	}
+
+	// Unrelated getters must NOT be blindly rewritten.
+	unrelatedCases := []string{
+		`class Style { get media() { return "screen"; } }`,
+		`class Sheet { get media(){ return this.mediaQueryList; } }`,
+		`class Elem { get media() { return document.querySelector("audio"); } }`,
+	}
+
+	for _, tc := range unrelatedCases {
+		result := injector.InjectMediaCapture(tc)
+		if result != tc {
+			t.Errorf("Expected unrelated get media() NOT to be rewritten:\ninput:  %s\noutput: %s", tc, result)
 		}
 	}
 }
@@ -283,7 +265,8 @@ func TestHasCommentDetail(t *testing.T) {
 		{`async finderGetCommentDetail(param){ return data; }async`, true},
 		{`async finderGetCommentDetail(e){ return data; } getTitle(){ return 1; }`, true},
 		{`class Api { async finderGetCommentDetail(e, t) { if (e) { return t; } } }`, true},
-		{`finderGetCommentDetail(e) { return data; }`, false},
+		{`finderGetCommentDetail(e) { return data; }`, true},
+		{`class Api { finderGetCommentDetail(e) { return this.req(e); } }`, true},
 		{`async finderGetCommentDetail`, false},
 		{``, false},
 	}
@@ -296,7 +279,41 @@ func TestHasCommentDetail(t *testing.T) {
 	}
 }
 
-func TestInjectCommentCapture_WeChat41Resilient(t *testing.T) {
+func TestFindMatchingBraceSkipsRegexLiteralsAndHandlesDivision(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "closing brace inside regex literal",
+			src:  `{ const re = /}/g; return re; }`,
+		},
+		{
+			name: "slash and brace inside regex character class",
+			src:  `{ return /a{1,2}[/}]/i.test(s); }`,
+		},
+		{
+			name: "division operators do not trigger regex state",
+			src:  `{ const x = a / b; const y = c / d; if (x > y) { return 1; } }`,
+		},
+		{
+			name: "postfix increment before division",
+			src:  `{ const z = count++ / 2; const r = /}/; return z + r.source; }`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := findMatchingBrace(tc.src, 0)
+			want := len(tc.src) - 1
+			if got != want {
+				t.Fatalf("findMatchingBrace(%q, 0) = %d, want %d", tc.src, got, want)
+			}
+		})
+	}
+}
+
+func TestInjectCommentCapture_WeChat41ResilientAndNonAsync(t *testing.T) {
 	injector := NewJSInjector()
 
 	cases := []struct {
@@ -324,6 +341,25 @@ return await req(e); } getTitle() { return "ok"; } }`,
 				"return res;",
 			},
 		},
+		{
+			name:  "regex literal containing closing brace inside method body",
+			input: `class Api { async finderGetCommentDetail(e) { const re = /[}/]+/g; return await req(e, re); } other() { return 1; } }`,
+			wantContains: []string{
+				"const re = /[}/]+/g;",
+				"return await req(e, re);",
+				"other() { return 1; }",
+			},
+		},
+		{
+			name:  "non-async finderGetCommentDetail returning Promise",
+			input: `class Api { finderGetCommentDetail(e) { return this.fetchDetail(e); } next() {} }`,
+			wantContains: []string{
+				"finderGetCommentDetail(e)",
+				"return this.fetchDetail(e);",
+				`typeof res.then === "function"`,
+				"next() {}",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -338,5 +374,42 @@ return await req(e); } getTitle() { return "ok"; } }`,
 				}
 			}
 		})
+	}
+}
+
+func TestEmbeddedRuntimeScriptDebugGatingAndScrollFixes(t *testing.T) {
+	injector := NewJSInjector()
+	injector.SetSessionToken("tok-123")
+
+	// Non-debug default injects __easydownload_debug__=false
+	script := injector.GetDownloadButtonScript()
+	if !strings.HasPrefix(script, "window.__easydownload_debug__=false;\n") {
+		t.Fatalf("expected debug=false prefix by default, got: %q", script[:min(len(script), 80)])
+	}
+	if !strings.Contains(script, `window.__easydownload_token__="tok-123";`) {
+		t.Fatal("expected session token in download button script")
+	}
+	// Trace helpers must short-circuit when !window.__easydownload_debug__
+	if strings.Count(script, "if (!window.__easydownload_debug__) return;") < 2 {
+		t.Fatal("expected both __easydownload_trace__ and __easydownload_trace_gate__ to gate on window.__easydownload_debug__")
+	}
+	// macOS natural scrolling upward-swipe suppression must be gone
+	if strings.Contains(script, "__ed_lastSlideDirection__") {
+		t.Fatal("expected __ed_lastSlideDirection__ upward-swipe suppression to be removed")
+	}
+	// Dead buildVideoProfile helper must be deleted
+	if strings.Contains(script, "function buildVideoProfile") {
+		t.Fatal("expected dead buildVideoProfile helper to be removed")
+	}
+	// Relaxed 60s pending expiry
+	if !strings.Contains(script, "> 60000") {
+		t.Fatal("expected pending expiry to be relaxed to 60000ms")
+	}
+
+	// Enabling debug flips injected flag to true
+	injector.SetDebug(true)
+	debugScript := injector.GetDownloadButtonScript()
+	if !strings.HasPrefix(debugScript, "window.__easydownload_debug__=true;\n") {
+		t.Fatalf("expected debug=true prefix when debug enabled, got: %q", debugScript[:min(len(debugScript), 80)])
 	}
 }

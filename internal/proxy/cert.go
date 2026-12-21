@@ -15,6 +15,16 @@ import (
 	"time"
 )
 
+const easyDownloadCACommonName = "EasyDownload Root CA"
+
+// CertStatus describes the installation, orphan, and trust domain status of the local CA certificate.
+type CertStatus struct {
+	Installed   bool   `json:"installed"`
+	HasOrphan   bool   `json:"hasOrphan"`
+	TrustDomain string `json:"trustDomain"` // "user", "admin", "system", or ""
+	CertPath    string `json:"certPath"`
+}
+
 // CertManager handles CA certificate generation and installation
 type CertManager struct {
 	mu       sync.Mutex
@@ -88,22 +98,19 @@ func (cm *CertManager) generateCACertLocked() error {
 		return fmt.Errorf("failed to generate serial number: %w", err)
 	}
 
+	now := time.Now()
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
-			Organization:  []string{"EasyDownload"},
-			Country:       []string{"CN"},
-			Province:      []string{""},
-			Locality:      []string{""},
-			CommonName:    "EasyDownload Root CA",
-			StreetAddress: []string{""},
-			PostalCode:    []string{""},
+			Organization: []string{"EasyDownload"},
+			Country:      []string{"CN"},
+			CommonName:   easyDownloadCACommonName,
 		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().AddDate(10, 0, 0), // Valid for 10 years
+		NotBefore:             now.Add(-24 * time.Hour),
+		NotAfter:              now.AddDate(10, 0, 0), // Valid for 10 years
 		IsCA:                  true,
+		MaxPathLenZero:        true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature | x509.KeyUsageCRLSign,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 	}
 
@@ -168,7 +175,10 @@ func writeCertFileAtomic(path string, data []byte, perm os.FileMode) error {
 func (cm *CertManager) LoadCACert() (*x509.Certificate, *rsa.PrivateKey, error) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
+	return cm.loadCACertLocked()
+}
 
+func (cm *CertManager) loadCACertLocked() (*x509.Certificate, *rsa.PrivateKey, error) {
 	// Load certificate
 	certPEM, err := os.ReadFile(cm.CertPath)
 	if err != nil {

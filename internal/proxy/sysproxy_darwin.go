@@ -3,47 +3,76 @@
 package proxy
 
 import (
+	"EasyDownload/internal/infra/logger"
+	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 )
 
+var darwinDefaultBypassDomains = []string{
+	"localhost",
+	"127.0.0.1",
+	"::1",
+	"*.local",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"169.254.0.0/16",
+}
+
 type proxyEndpointState struct {
-	Enabled       bool
-	Server        string
-	Port          int
-	Authenticated bool
-	Username      string
-	Password      string
+	Enabled       bool   `json:"enabled"`
+	Server        string `json:"server"`
+	Port          int    `json:"port"`
+	Authenticated bool   `json:"authenticated"`
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
 }
 
 type autoProxyURLState struct {
-	Enabled bool
-	URL     string
+	Enabled bool   `json:"enabled"`
+	URL     string `json:"url"`
 }
 
 type proxyServiceState struct {
-	Service       string
-	Web           proxyEndpointState
-	Secure        proxyEndpointState
-	Socks         proxyEndpointState
-	AutoProxyURL  autoProxyURLState
-	AutoDiscovery bool
-	BypassDomains []string
+	Service       string             `json:"service"`
+	Web           proxyEndpointState `json:"web"`
+	Secure        proxyEndpointState `json:"secure"`
+	Socks         proxyEndpointState `json:"socks"`
+	AutoProxyURL  autoProxyURLState  `json:"autoProxyUrl"`
+	AutoDiscovery bool               `json:"autoDiscovery"`
+	BypassDomains []string           `json:"bypassDomains,omitempty"`
 }
 
-// SystemProxy manages macOS system proxy settings using networksetup.
+type darwinProxyRestorePayload struct {
+	Services map[string]proxyServiceState `json:"services"`
+}
+
+// SystemProxy manages macOS system proxy settings using networksetup, with
+// active-service targeting, Clash/VPN coexistence, PAC mode, and crash recovery.
 type SystemProxy struct {
 	mu             sync.Mutex
+	backupPath     string
 	originalStates map[string]proxyServiceState
 	currentProxy   string
+	currentPACURL  string
 }
 
-// NewSystemProxy creates a new SystemProxy instance.
+// NewSystemProxy creates a new SystemProxy instance without durable backup persistence.
 func NewSystemProxy() *SystemProxy {
+	return NewSystemProxyWithBackupPath("")
+}
+
+// NewSystemProxyWithBackupPath creates a SystemProxy instance that persists pre-change
+// OS proxy state to backupPath for crash recovery.
+func NewSystemProxyWithBackupPath(backupPath string) *SystemProxy {
 	return &SystemProxy{
+		backupPath:     strings.TrimSpace(backupPath),
 		originalStates: make(map[string]proxyServiceState),
 	}
 }
@@ -78,7 +107,7 @@ func mergeDarwinBypassDomains(existing []string, required ...string) []string {
 	return result
 }
 
-// Enable enables web and secure web proxies for all active network services.
+// Enable configures macOS Global HTTP/HTTPS system proxy on active network services.
 func (sp *SystemProxy) Enable(proxyAddress string) error {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
@@ -88,11 +117,12 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 		return fmt.Errorf("invalid proxy address %q: %w", proxyAddress, err)
 	}
 	port, err := strconv.Atoi(portText)
-	if err != nil {
-		return fmt.Errorf("invalid proxy port %q: %w", portText, err)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid proxy port %q", portText)
 	}
+	normalizedAddr := net.JoinHostPort(host, strconv.Itoa(port))
 
-	services, err := listDarwinNetworkServices()
+	services, err := resolveDarwinTargetNetworkServices()
 	if err != nil {
 		return err
 	}
@@ -100,24 +130,45 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 		return fmt.Errorf("no active macOS network services found")
 	}
 
+	// Refuse to overwrite an existing durable backup: if in-memory state is empty
+	// and a backup file already exists on disk, load it instead of re-snapshotting.
+	createdBackup := false
+	if len(sp.originalStates) == 0 {
+		if loaded, ok := sp.loadBackupLocked(); ok && len(loaded.states) > 0 {
+			sp.originalStates = loaded.states
+		}
+	}
+
 	captureOriginal := len(sp.originalStates) == 0
 	states := make(map[string]proxyServiceState, len(services))
+	extraStates := make(map[string]proxyServiceState)
 	commands := make([][]string, 0, len(services)*6)
+	targetedCount := 0
+
 	for _, service := range services {
 		var existingBypass []string
 		if captureOriginal {
-			state, err := readDarwinProxyState(service)
-			if err != nil {
-				return err
+			state, readErr := readDarwinProxyState(service)
+			if readErr != nil {
+				logger.Warn("Skipping macOS network service %q while reading proxy state: %v", service, readErr)
+				continue
 			}
-			states[service] = state
-			existingBypass = state.BypassDomains
+			sanitized := sanitizeDarwinServiceState(state, normalizedAddr, "")
+			states[service] = sanitized
+			existingBypass = sanitized.BypassDomains
 		} else if prev, ok := sp.originalStates[service]; ok {
 			existingBypass = prev.BypassDomains
+		} else if state, readErr := readDarwinProxyState(service); readErr == nil {
+			sanitized := sanitizeDarwinServiceState(state, normalizedAddr, "")
+			extraStates[service] = sanitized
+			existingBypass = sanitized.BypassDomains
+		} else {
+			logger.Warn("Skipping macOS network service %q while reading proxy state: %v", service, readErr)
+			continue
 		}
 
 		bypassCmd := []string{"/usr/sbin/networksetup", "-setproxybypassdomains", service}
-		bypassCmd = append(bypassCmd, mergeDarwinBypassDomains(existingBypass, "localhost", "127.0.0.1", "::1")...)
+		bypassCmd = append(bypassCmd, mergeDarwinBypassDomains(existingBypass, darwinDefaultBypassDomains...)...)
 
 		commands = append(commands,
 			[]string{"/usr/sbin/networksetup", "-setwebproxy", service, host, portText, "off"},
@@ -127,48 +178,217 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 			[]string{"/usr/sbin/networksetup", "-setproxyautodiscovery", service, "off"},
 			bypassCmd,
 		)
+		targetedCount++
 	}
 
-	if err := runDarwinPrivilegedCommands(commands...); err != nil {
+	if targetedCount == 0 {
+		return fmt.Errorf("failed to read proxy state for any active macOS network service")
+	}
+
+	if captureOriginal && !proxyRestoreExists(sp.backupPath) {
+		if saveErr := sp.saveBackupLocked(ProxyModeGlobal, normalizedAddr, "", states); saveErr != nil {
+			logger.Warn("Failed to persist macOS proxy restore backup: %v", saveErr)
+		} else if sp.backupPath != "" {
+			createdBackup = true
+		}
+	}
+
+	if err := darwinRunPrivilegedCommands(commands...); err != nil {
+		if createdBackup {
+			_ = clearProxyRestoreRecord(sp.backupPath)
+		}
 		return err
 	}
 
 	if captureOriginal {
 		sp.originalStates = states
+	} else {
+		for svc, st := range extraStates {
+			sp.originalStates[svc] = st
+		}
 	}
-	sp.currentProxy = net.JoinHostPort(host, strconv.Itoa(port))
+	sp.currentProxy = normalizedAddr
+	sp.currentPACURL = ""
 	return nil
 }
 
-// Disable restores the previous proxy state when possible.
+// EnablePAC configures macOS Auto-Proxy (PAC) URL on active network services,
+// leaving manual web/secure/socks proxies off and restoring everything on Disable.
+func (sp *SystemProxy) EnablePAC(pacURL string) error {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+
+	validatedPAC, err := validateLocalPACURL(pacURL)
+	if err != nil {
+		return err
+	}
+	selfProxyAddr := proxyAddrFromPACURL(validatedPAC)
+
+	services, err := resolveDarwinTargetNetworkServices()
+	if err != nil {
+		return err
+	}
+	if len(services) == 0 {
+		return fmt.Errorf("no active macOS network services found")
+	}
+
+	createdBackup := false
+	if len(sp.originalStates) == 0 {
+		if loaded, ok := sp.loadBackupLocked(); ok && len(loaded.states) > 0 {
+			sp.originalStates = loaded.states
+		}
+	}
+
+	captureOriginal := len(sp.originalStates) == 0
+	states := make(map[string]proxyServiceState, len(services))
+	extraStates := make(map[string]proxyServiceState)
+	commands := make([][]string, 0, len(services)*6)
+	targetedCount := 0
+
+	for _, service := range services {
+		if captureOriginal {
+			state, readErr := readDarwinProxyState(service)
+			if readErr != nil {
+				logger.Warn("Skipping macOS network service %q while reading proxy state: %v", service, readErr)
+				continue
+			}
+			states[service] = sanitizeDarwinServiceState(state, selfProxyAddr, validatedPAC)
+		} else if _, ok := sp.originalStates[service]; !ok {
+			state, readErr := readDarwinProxyState(service)
+			if readErr != nil {
+				logger.Warn("Skipping macOS network service %q while reading proxy state: %v", service, readErr)
+				continue
+			}
+			extraStates[service] = sanitizeDarwinServiceState(state, selfProxyAddr, validatedPAC)
+		}
+
+		commands = append(commands,
+			[]string{"/usr/sbin/networksetup", "-setautoproxyurl", service, validatedPAC},
+			[]string{"/usr/sbin/networksetup", "-setautoproxystate", service, "on"},
+			[]string{"/usr/sbin/networksetup", "-setwebproxystate", service, "off"},
+			[]string{"/usr/sbin/networksetup", "-setsecurewebproxystate", service, "off"},
+			[]string{"/usr/sbin/networksetup", "-setsocksfirewallproxystate", service, "off"},
+			[]string{"/usr/sbin/networksetup", "-setproxyautodiscovery", service, "off"},
+		)
+		targetedCount++
+	}
+
+	if targetedCount == 0 {
+		return fmt.Errorf("failed to read proxy state for any active macOS network service")
+	}
+
+	if captureOriginal && !proxyRestoreExists(sp.backupPath) {
+		if saveErr := sp.saveBackupLocked(ProxyModePAC, selfProxyAddr, validatedPAC, states); saveErr != nil {
+			logger.Warn("Failed to persist macOS PAC proxy restore backup: %v", saveErr)
+		} else if sp.backupPath != "" {
+			createdBackup = true
+		}
+	}
+
+	if err := darwinRunPrivilegedCommands(commands...); err != nil {
+		if createdBackup {
+			_ = clearProxyRestoreRecord(sp.backupPath)
+		}
+		return err
+	}
+
+	if captureOriginal {
+		sp.originalStates = states
+	} else {
+		for svc, st := range extraStates {
+			sp.originalStates[svc] = st
+		}
+	}
+	sp.currentProxy = selfProxyAddr
+	sp.currentPACURL = validatedPAC
+	return nil
+}
+
+// Disable restores the previous proxy state ONLY for services that still point
+// to EasyDownload's proxy/PAC endpoint. If the user or another proxy manager
+// (e.g. Clash) has already changed the OS proxy, Disable clears local state and
+// returns nil with zero authorization prompts and without clobbering the OS proxy.
 func (sp *SystemProxy) Disable() error {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 
+	selfProxy := sp.currentProxy
+	selfPAC := sp.currentPACURL
+	if len(sp.originalStates) == 0 {
+		if loaded, ok := sp.loadBackupLocked(); ok && len(loaded.states) > 0 {
+			sp.originalStates = loaded.states
+			if selfProxy == "" {
+				selfProxy = loaded.selfProxy
+			}
+			if selfPAC == "" {
+				selfPAC = loaded.selfPAC
+			}
+		}
+	}
+
 	if len(sp.originalStates) == 0 {
 		sp.currentProxy = ""
+		sp.currentPACURL = ""
+		_ = clearProxyRestoreRecord(sp.backupPath)
 		return nil
 	}
 
-	commands := make([][]string, 0, len(sp.originalStates)*8)
-	for _, state := range sp.originalStates {
-		commands = append(commands, buildRestoreCommands(state)...)
+	serviceNames := sortedServiceNames(sp.originalStates)
+	commands := make([][]string, 0, len(serviceNames)*8)
+	for _, service := range serviceNames {
+		origState := sp.originalStates[service]
+		currentState, err := readDarwinProxyState(service)
+		if err != nil {
+			logger.Warn("Skipping macOS network service %q during Disable state check: %v", service, err)
+			continue
+		}
+		if !darwinServicePointsToEasyDownload(currentState, selfProxy, selfPAC) {
+			continue
+		}
+		sanitizedOrig := sanitizeDarwinServiceState(origState, selfProxy, selfPAC)
+		commands = append(commands, buildRestoreCommands(sanitizedOrig)...)
 	}
 
-	if err := runDarwinPrivilegedCommands(commands...); err != nil {
+	// No service still points to EasyDownload: skip privileged commands completely!
+	if len(commands) == 0 {
+		sp.originalStates = make(map[string]proxyServiceState)
+		sp.currentProxy = ""
+		sp.currentPACURL = ""
+		_ = clearProxyRestoreRecord(sp.backupPath)
+		return nil
+	}
+
+	if err := darwinRunPrivilegedCommands(commands...); err != nil {
 		return err
 	}
 
 	sp.originalStates = make(map[string]proxyServiceState)
 	sp.currentProxy = ""
+	sp.currentPACURL = ""
+	_ = clearProxyRestoreRecord(sp.backupPath)
 	return nil
 }
 
-// IsEnabled returns true when any active network service has our proxy enabled.
+// IsEnabled returns true ONLY when an active network service currently points
+// to EasyDownload's configured proxy address or PAC URL (not an unrelated proxy like Clash).
 func (sp *SystemProxy) IsEnabled() bool {
-	services, err := listDarwinNetworkServices()
-	if err != nil {
+	sp.mu.Lock()
+	currentProxy := sp.currentProxy
+	currentPAC := sp.currentPACURL
+	trackedServices := sortedServiceNames(sp.originalStates)
+	sp.mu.Unlock()
+
+	if currentProxy == "" && currentPAC == "" {
 		return false
+	}
+
+	services := trackedServices
+	if len(services) == 0 {
+		var err error
+		services, err = resolveDarwinTargetNetworkServices()
+		if err != nil {
+			return false
+		}
 	}
 
 	for _, service := range services {
@@ -176,17 +396,16 @@ func (sp *SystemProxy) IsEnabled() bool {
 		if err != nil {
 			continue
 		}
-		if state.Web.Enabled || state.Secure.Enabled || state.Socks.Enabled {
+		if darwinServicePointsToEasyDownload(state, currentProxy, currentPAC) {
 			return true
 		}
 	}
-
 	return false
 }
 
-// GetCurrentProxy returns the first enabled proxy endpoint discovered.
+// GetCurrentProxy returns the first enabled proxy endpoint discovered on macOS.
 func (sp *SystemProxy) GetCurrentProxy() string {
-	services, err := listDarwinNetworkServices()
+	services, err := resolveDarwinTargetNetworkServices()
 	if err != nil {
 		return ""
 	}
@@ -204,6 +423,376 @@ func (sp *SystemProxy) GetCurrentProxy() string {
 	}
 
 	return ""
+}
+
+// DetectPreExistingProxy inspects active macOS network services for a pre-existing
+// non-EasyDownload proxy (e.g. Clash/Mihomo/Surge) and returns it as a full URL
+// suitable for auto-chaining as an ephemeral upstream proxy.
+func (sp *SystemProxy) DetectPreExistingProxy(selfProxyAddr string) string {
+	services, err := resolveDarwinTargetNetworkServices()
+	if err != nil {
+		return ""
+	}
+
+	for _, service := range services {
+		state, err := readDarwinProxyState(service)
+		if err != nil {
+			continue
+		}
+		if proxyURL := extractPreExistingDarwinProxyURL(state, selfProxyAddr); proxyURL != "" {
+			return proxyURL
+		}
+	}
+	return ""
+}
+
+// RecoverStaleProxy checks on startup whether a previous crash left the macOS
+// system proxy pointing at EasyDownload, restoring the backed-up original settings
+// (or clearing stale EasyDownload entries) without touching unrelated proxies.
+func (sp *SystemProxy) RecoverStaleProxy(selfProxyAddr string) (bool, error) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+
+	selfProxyAddr = strings.TrimSpace(selfProxyAddr)
+
+	// Case 1: Durable restore backup exists on disk.
+	if loaded, ok := sp.loadBackupLocked(); ok && len(loaded.states) > 0 {
+		targetProxy := loaded.selfProxy
+		if targetProxy == "" {
+			targetProxy = selfProxyAddr
+		}
+		targetPAC := loaded.selfPAC
+
+		commands := make([][]string, 0, len(loaded.states)*8)
+		for _, service := range sortedServiceNames(loaded.states) {
+			currentState, err := readDarwinProxyState(service)
+			if err != nil {
+				continue
+			}
+			matchesSaved := darwinServicePointsToEasyDownload(currentState, targetProxy, targetPAC)
+			matchesSelf := selfProxyAddr != "" && darwinServicePointsToEasyDownload(currentState, selfProxyAddr, "")
+			if !matchesSaved && !matchesSelf {
+				continue
+			}
+			sanitizedOrig := sanitizeDarwinServiceState(loaded.states[service], targetProxy, targetPAC)
+			if selfProxyAddr != "" {
+				sanitizedOrig = sanitizeDarwinServiceState(sanitizedOrig, selfProxyAddr, "")
+			}
+			commands = append(commands, buildRestoreCommands(sanitizedOrig)...)
+		}
+
+		if len(commands) == 0 {
+			// OS proxy no longer points to EasyDownload; discard stale backup without prompting.
+			_ = clearProxyRestoreRecord(sp.backupPath)
+			return false, nil
+		}
+
+		if err := darwinRunPrivilegedCommands(commands...); err != nil {
+			return false, err
+		}
+		_ = clearProxyRestoreRecord(sp.backupPath)
+		return true, nil
+	}
+
+	// Case 2: No backup file on disk, check whether any service still points directly to selfProxyAddr.
+	if selfProxyAddr == "" {
+		return false, nil
+	}
+	services, err := listDarwinNetworkServices()
+	if err != nil {
+		return false, nil
+	}
+
+	commands := make([][]string, 0)
+	for _, service := range services {
+		state, readErr := readDarwinProxyState(service)
+		if readErr != nil {
+			continue
+		}
+		if state.Web.Enabled && isSameLocalProxyEndpoint(endpointAddr(state.Web), selfProxyAddr) {
+			commands = append(commands, []string{"/usr/sbin/networksetup", "-setwebproxystate", service, "off"})
+		}
+		if state.Secure.Enabled && isSameLocalProxyEndpoint(endpointAddr(state.Secure), selfProxyAddr) {
+			commands = append(commands, []string{"/usr/sbin/networksetup", "-setsecurewebproxystate", service, "off"})
+		}
+		if state.Socks.Enabled && isSameLocalProxyEndpoint(endpointAddr(state.Socks), selfProxyAddr) {
+			commands = append(commands, []string{"/usr/sbin/networksetup", "-setsocksfirewallproxystate", service, "off"})
+		}
+		if state.AutoProxyURL.Enabled && isSameLocalPACURL(state.AutoProxyURL.URL, selfProxyAddr, "") {
+			commands = append(commands, []string{"/usr/sbin/networksetup", "-setautoproxystate", service, "off"})
+		}
+	}
+
+	if len(commands) == 0 {
+		return false, nil
+	}
+	if err := darwinRunPrivilegedCommands(commands...); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+type loadedDarwinBackup struct {
+	selfProxy string
+	selfPAC   string
+	states    map[string]proxyServiceState
+}
+
+func (sp *SystemProxy) saveBackupLocked(mode, selfProxy, selfPAC string, states map[string]proxyServiceState) error {
+	if sp.backupPath == "" {
+		return nil
+	}
+	rawState, err := json.Marshal(darwinProxyRestorePayload{Services: states})
+	if err != nil {
+		return err
+	}
+	return saveProxyRestoreRecord(sp.backupPath, proxyRestoreRecord{
+		Version:   proxyRestoreSchemaVersion,
+		Mode:      mode,
+		SelfProxy: selfProxy,
+		SelfPAC:   selfPAC,
+		State:     rawState,
+	})
+}
+
+func (sp *SystemProxy) loadBackupLocked() (loadedDarwinBackup, bool) {
+	if sp.backupPath == "" {
+		return loadedDarwinBackup{}, false
+	}
+	rec, exists, err := loadProxyRestoreRecord(sp.backupPath)
+	if err != nil || !exists || rec == nil {
+		return loadedDarwinBackup{}, false
+	}
+	var payload darwinProxyRestorePayload
+	if err := json.Unmarshal(rec.State, &payload); err != nil || len(payload.Services) == 0 {
+		return loadedDarwinBackup{}, false
+	}
+	return loadedDarwinBackup{
+		selfProxy: rec.SelfProxy,
+		selfPAC:   rec.SelfPAC,
+		states:    payload.Services,
+	}, true
+}
+
+func endpointAddr(ep proxyEndpointState) string {
+	if ep.Server == "" || ep.Port <= 0 {
+		return ""
+	}
+	return net.JoinHostPort(ep.Server, strconv.Itoa(ep.Port))
+}
+
+func formatDarwinEndpointURL(scheme string, ep proxyEndpointState) string {
+	if !ep.Enabled || ep.Server == "" || ep.Port <= 0 {
+		return ""
+	}
+	u := &url.URL{
+		Scheme: scheme,
+		Host:   net.JoinHostPort(ep.Server, strconv.Itoa(ep.Port)),
+	}
+	if ep.Authenticated && ep.Username != "" {
+		if ep.Password != "" {
+			u.User = url.UserPassword(ep.Username, ep.Password)
+		} else {
+			u.User = url.User(ep.Username)
+		}
+	}
+	return u.String()
+}
+
+func extractPreExistingDarwinProxyURL(state proxyServiceState, selfProxyAddr string) string {
+	candidates := []struct {
+		scheme string
+		ep     proxyEndpointState
+	}{
+		{scheme: "http", ep: state.Web},
+		{scheme: "http", ep: state.Secure},
+		{scheme: "socks5", ep: state.Socks},
+	}
+	for _, c := range candidates {
+		if !c.ep.Enabled || c.ep.Server == "" || c.ep.Port <= 0 {
+			continue
+		}
+		if isSameLocalProxyEndpoint(endpointAddr(c.ep), selfProxyAddr) {
+			continue
+		}
+		return formatDarwinEndpointURL(c.scheme, c.ep)
+	}
+	return ""
+}
+
+func darwinServicePointsToEasyDownload(state proxyServiceState, selfProxy, selfPAC string) bool {
+	if selfProxy != "" {
+		if state.Web.Enabled && isSameLocalProxyEndpoint(endpointAddr(state.Web), selfProxy) {
+			return true
+		}
+		if state.Secure.Enabled && isSameLocalProxyEndpoint(endpointAddr(state.Secure), selfProxy) {
+			return true
+		}
+		if state.AutoProxyURL.Enabled && isSameLocalPACURL(state.AutoProxyURL.URL, selfProxy, selfPAC) {
+			return true
+		}
+	}
+	if selfPAC != "" && state.AutoProxyURL.Enabled && isSameLocalPACURL(state.AutoProxyURL.URL, selfProxy, selfPAC) {
+		return true
+	}
+	return false
+}
+
+func sanitizeDarwinServiceState(state proxyServiceState, selfProxy, selfPAC string) proxyServiceState {
+	if selfProxy != "" {
+		if isSameLocalProxyEndpoint(endpointAddr(state.Web), selfProxy) {
+			state.Web = proxyEndpointState{}
+		}
+		if isSameLocalProxyEndpoint(endpointAddr(state.Secure), selfProxy) {
+			state.Secure = proxyEndpointState{}
+		}
+		if isSameLocalProxyEndpoint(endpointAddr(state.Socks), selfProxy) {
+			state.Socks = proxyEndpointState{}
+		}
+	}
+	if isSameLocalPACURL(state.AutoProxyURL.URL, selfProxy, selfPAC) {
+		state.AutoProxyURL = autoProxyURLState{}
+	}
+	return state
+}
+
+func sortedServiceNames(states map[string]proxyServiceState) []string {
+	names := make([]string, 0, len(states))
+	for name := range states {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func resolveDarwinTargetNetworkServices() ([]string, error) {
+	allServices, err := listDarwinNetworkServices()
+	if err != nil {
+		return nil, err
+	}
+	if len(allServices) == 0 {
+		return nil, nil
+	}
+
+	nwiOutput, nwiErr := darwinRunCommand("/usr/sbin/scutil", "--nwi")
+	orderOutput, orderErr := darwinRunCommand("/usr/sbin/networksetup", "-listnetworkserviceorder")
+	if nwiErr != nil || orderErr != nil {
+		return allServices, nil
+	}
+
+	activeIfaces := parseDarwinActiveInterfaces(nwiOutput)
+	if len(activeIfaces) == 0 {
+		return allServices, nil
+	}
+	deviceToService := parseDarwinServiceOrderDevices(orderOutput)
+	if len(deviceToService) == 0 {
+		return allServices, nil
+	}
+
+	allowed := make(map[string]struct{}, len(allServices))
+	for _, svc := range allServices {
+		allowed[svc] = struct{}{}
+	}
+
+	seen := make(map[string]struct{})
+	activeServices := make([]string, 0, len(activeIfaces))
+	for _, iface := range activeIfaces {
+		svc, ok := deviceToService[iface]
+		if !ok {
+			continue
+		}
+		if _, ok := allowed[svc]; !ok {
+			continue
+		}
+		if _, dup := seen[svc]; dup {
+			continue
+		}
+		seen[svc] = struct{}{}
+		activeServices = append(activeServices, svc)
+	}
+
+	if len(activeServices) == 0 {
+		return allServices, nil
+	}
+	return activeServices, nil
+}
+
+func parseDarwinActiveInterfaces(output string) []string {
+	seen := make(map[string]struct{})
+	var ifaces []string
+	add := func(iface string) {
+		iface = strings.TrimSpace(iface)
+		if iface == "" {
+			return
+		}
+		if _, ok := seen[iface]; ok {
+			return
+		}
+		seen[iface] = struct{}{}
+		ifaces = append(ifaces, iface)
+	}
+
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "Network interfaces:") {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "Network interfaces:"))
+			for _, field := range strings.Fields(rest) {
+				add(field)
+			}
+			continue
+		}
+		if idx := strings.Index(trimmed, " : flags"); idx > 0 {
+			candidate := strings.TrimSpace(trimmed[:idx])
+			if candidate != "" && !strings.EqualFold(candidate, "REACH") && !strings.Contains(candidate, " ") {
+				add(candidate)
+			}
+		}
+	}
+	return ifaces
+}
+
+func parseDarwinServiceOrderDevices(output string) map[string]string {
+	result := make(map[string]string)
+	currentService := ""
+
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "An asterisk") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "(") && strings.Contains(trimmed, "Device:") {
+			if currentService == "" {
+				continue
+			}
+			inner := strings.TrimSuffix(strings.TrimPrefix(trimmed, "("), ")")
+			if idx := strings.Index(inner, "Device:"); idx != -1 {
+				dev := strings.TrimSpace(inner[idx+len("Device:"):])
+				if comma := strings.Index(dev, ","); comma != -1 {
+					dev = strings.TrimSpace(dev[:comma])
+				}
+				if dev != "" {
+					result[dev] = currentService
+				}
+			}
+			currentService = ""
+			continue
+		}
+		if strings.HasPrefix(trimmed, "(") {
+			closeIdx := strings.Index(trimmed, ")")
+			if closeIdx > 1 {
+				prefix := trimmed[1:closeIdx]
+				if prefix == "*" {
+					currentService = ""
+					continue
+				}
+				currentService = strings.TrimSpace(trimmed[closeIdx+1:])
+			}
+		}
+	}
+	return result
 }
 
 func buildRestoreCommands(state proxyServiceState) [][]string {
@@ -287,7 +876,7 @@ func darwinOnOff(enabled bool) string {
 }
 
 func listDarwinNetworkServices() ([]string, error) {
-	output, err := runDarwinCommand("/usr/sbin/networksetup", "-listallnetworkservices")
+	output, err := darwinRunCommand("/usr/sbin/networksetup", "-listallnetworkservices")
 	if err != nil {
 		return nil, fmt.Errorf("failed to enumerate network services: %w", err)
 	}
@@ -295,27 +884,27 @@ func listDarwinNetworkServices() ([]string, error) {
 }
 
 func readDarwinProxyState(service string) (proxyServiceState, error) {
-	webOutput, err := runDarwinCommand("/usr/sbin/networksetup", "-getwebproxy", service)
+	webOutput, err := darwinRunCommand("/usr/sbin/networksetup", "-getwebproxy", service)
 	if err != nil {
 		return proxyServiceState{}, fmt.Errorf("failed to read web proxy for %s: %w", service, err)
 	}
-	secureOutput, err := runDarwinCommand("/usr/sbin/networksetup", "-getsecurewebproxy", service)
+	secureOutput, err := darwinRunCommand("/usr/sbin/networksetup", "-getsecurewebproxy", service)
 	if err != nil {
 		return proxyServiceState{}, fmt.Errorf("failed to read secure web proxy for %s: %w", service, err)
 	}
-	socksOutput, err := runDarwinCommand("/usr/sbin/networksetup", "-getsocksfirewallproxy", service)
+	socksOutput, err := darwinRunCommand("/usr/sbin/networksetup", "-getsocksfirewallproxy", service)
 	if err != nil {
 		return proxyServiceState{}, fmt.Errorf("failed to read SOCKS proxy for %s: %w", service, err)
 	}
-	autoProxyOutput, err := runDarwinCommand("/usr/sbin/networksetup", "-getautoproxyurl", service)
+	autoProxyOutput, err := darwinRunCommand("/usr/sbin/networksetup", "-getautoproxyurl", service)
 	if err != nil {
 		return proxyServiceState{}, fmt.Errorf("failed to read auto proxy URL for %s: %w", service, err)
 	}
-	autoDiscoveryOutput, err := runDarwinCommand("/usr/sbin/networksetup", "-getproxyautodiscovery", service)
+	autoDiscoveryOutput, err := darwinRunCommand("/usr/sbin/networksetup", "-getproxyautodiscovery", service)
 	if err != nil {
 		return proxyServiceState{}, fmt.Errorf("failed to read auto discovery for %s: %w", service, err)
 	}
-	bypassOutput, err := runDarwinCommand("/usr/sbin/networksetup", "-getproxybypassdomains", service)
+	bypassOutput, err := darwinRunCommand("/usr/sbin/networksetup", "-getproxybypassdomains", service)
 	if err != nil {
 		return proxyServiceState{}, fmt.Errorf("failed to read bypass domains for %s: %w", service, err)
 	}
@@ -364,9 +953,13 @@ func parseDarwinProxyEndpoint(output string) proxyEndpointState {
 
 func parseDarwinAutoProxyURL(output string) autoProxyURLState {
 	values := parseDarwinKeyValueOutput(output)
+	urlVal := strings.TrimSpace(values["URL"])
+	if strings.EqualFold(urlVal, "(null)") {
+		urlVal = ""
+	}
 	return autoProxyURLState{
 		Enabled: parseDarwinBool(values["Enabled"]),
-		URL:     values["URL"],
+		URL:     urlVal,
 	}
 }
 
