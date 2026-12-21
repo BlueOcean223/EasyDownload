@@ -4,12 +4,12 @@ import "strings"
 
 // Build-time metadata. Release builds override these values with -ldflags:
 //
-//	-X EasyDownload/internal/version.Version=2.1.0
+//	-X EasyDownload/internal/version.Version=2.2.0
 //	-X EasyDownload/internal/version.Commit=<git-sha>
 //	-X EasyDownload/internal/version.BuildTime=<rfc3339>
 //	-X EasyDownload/internal/version.UpdatePublicKey=<base64-ed25519-pubkey>
 var (
-	Version         = "2.1.0"
+	Version         = "2.2.0"
 	Commit          = ""
 	BuildTime       = ""
 	UpdatePublicKey = ""

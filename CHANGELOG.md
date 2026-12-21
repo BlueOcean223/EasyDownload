@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### 新增
+## [2.2.0] - 2026-12-21
+
+### Added
 - **微信视频号零证书分享链接直下（腾讯元宝双步免证书模式，默认推荐）**：
   - 首页聚合链接框（`Home.vue`、`platformDetector.ts`）自动识别 `weixin.qq.com/sph/...`、`channels.weixin.qq.com/finder-preview/pages/sph?id=...` 与中文分享文案，新增 `WechatResult.vue` 解析工作区（由 `WECHAT_YUANBAO_LINK_ENABLED` 开关控制）。
   - 支持未登录匿名公开预览（作者、封面、发布时间、地点及中文格式化互动计数 `*CountFmt` 解析），以及绑定个人腾讯元宝账号后的双步直链解析：Step 1 携带 `X-Id` / `T-Userid` 请求 `yuanbao.tencent.com/api/weixin/get_parse_result` 换取短期 `generalToken`/`exportId`（强制 5 秒串行防风控限速），Step 2 严格剥离 Cookie 与用户头请求 `channels.weixin.qq.com/finder-preview/api/feed/get_feed_info`，直下无加密 H.264/H.265 MP4（含并发有界 `Range: bytes=0-0` 体积探测）、单图/多图轮播（`.zip`）与 BGM 音频（`.m4a`）。
@@ -17,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **本地视频极速离线解密工具**：
   - 「视频号」页工具栏新增「本地解密」（`SelectEncryptedVideoFile`、`DecryptWechatVideoFile`），支持选择本地加密视频与 `decodeKey` 离线解密输出不覆盖原文件的 `<原文件名>_decrypted.mp4`；先在内存中执行 `DecryptPrefix` 校验密钥与容器前缀再单遍流式写出，错误密钥毫秒级快速失败，避免对大文件产生无效磁盘拷贝。
 
-### 修复
+### Fixed
 - **根治 macOS CA 证书安装 `-60007` 错误与跨平台孤儿证书清理**：
   - `internal/proxy/cert_darwin.go` 改为默认在当前 GUI 会话直接调用 `/usr/bin/security add-trusted-cert -r trustRoot -k <login.keychain-db>` 写入用户信任域（单次 Touch ID / 密码授权，不再通过 `osascript` 调用信任设置 API），安装后签发 7 天临时叶子证书校验真实 SSL 信任链；企业 MDM 禁用用户级信任时自动降级为「提权写入 `System.keychain` → 非 root 设置信任」两步方案，第二步失败或取消时自动提权回滚删除防止产生孤儿证书。
   - 新增跨平台 `GetCertStatus()` / `CertStatus` 检测未信任孤儿证书与信任域（macOS `user`/`admin`、Windows `system`/`user`），完善 macOS 与 Windows `UninstallCert()` 以彻底清除历史或重新生成本地 `ca.crt` 后的残留 Root CA，并在设置页提供一键清理孤儿证书与打开证书目录入口。
@@ -29,7 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - 严格区分 `mediaType == 9`（或含 `liveInfo`）直播流与 `mediaType == 2` 图文轮播，防止直播被误判为图集；JS 响应改写显式跳过 `wasm_video_decode` 解码器脚本。
   - 修复未加密视频号直链（无 `decodeKey` 且无 `fileFormat`）被误剥离 `X-snsvideoflag` 参数的问题，并兼容 `finder-preview` 响应中 `data.errMsg` 为 JSON 对象（`{type, title, content}`）时的错误提取。
 
-### 优化
+### Changed
 - **ECDSA P-256 缓存叶子签发器与模块化嵌入式注入脚本**：
   - 新增 `internal/proxy/cert_signer.go`，复用单份 ECDSA P-256 叶子私钥配合线程安全有界 LRU/TTL 缓存（64 主机 / 24h TTL），显著降低 MITM 握手延迟并强制 TLS 1.2+ 与 `http/1.1` ALPN；精简 MITM 白名单（移除冗余 `wxapp.tc.qq.com`）并剥离 `CSP` 及 `<script integrity>` SRI 属性。
   - 将内联注入脚本拆分为 `internal/proxy/scripts/01_bootstrap.js` ~ `05_ui_and_video.js` 五个 `//go:embed` 模块；诊断 trace 严格受 `window.__easydownload_debug__` 门控，非 debug 模式下零 trace 请求洪峰。
@@ -40,7 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `internal/download/wechat/decryptor.go` 新增 `validateMoovBox`（含跨候选 `encLen` 边界的 `trak` 子 box 校验），防止真实加密前缀大于 `128 KiB` 时仅因 `ftyp` + `moov` 头合法而被误判通过。
   - 后端 `WechatShareInfo` 缓存增加 15 分钟 TTL 与 32 条容量淘汰；通过 `NormalizeSingleLineTitle` 清洗 HTML 标签、实体与多行控制符并规范日志转义。
 
-### 安全与可靠性
+### Security
 - **`proxy_restore.json` 崩溃恢复与损坏兜底**：修改系统代理前以 `0600` 原子写入 `{appDataDir}/proxy_restore.json`（剥离自身端点并保护既有有效备份）；正常停止时比对第三方代理接管避免误覆盖，异常崩溃重启后由 `RecoverStaleProxy` 自动恢复网络（遇到损坏备份自动清理并回退残留端点检测）。
 - **代理凭据脱敏与防自循环**：新增 `RedactProxyURL` 对日志与 `ProxyDiagnostics` 中的上游代理 URL 密码字段全面脱敏（兼容无协议头及畸形输入）；上游代理与共享 `fetch` 传输层强制旁路回环与内网地址并阻断本机监听端口自循环。
 - **元宝凭据隔离与临时 CDP 浏览器进程树清理**：
@@ -146,7 +148,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - 统一可靠下载架构：持久化 v2 任务队列、共享 Fetch 断点续传与镜像回退、原子无覆盖最终发布、事务型设置补丁与本地回环安全边界。
 - 自动化 GitHub Actions 构建与发布工作流（macOS Universal 与 Windows x64）。
 
-[Unreleased]: https://github.com/BlueOcean223/EasyDownload/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/BlueOcean223/EasyDownload/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/BlueOcean223/EasyDownload/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/BlueOcean223/EasyDownload/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/BlueOcean223/EasyDownload/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/BlueOcean223/EasyDownload/compare/v1.1.0...v2.0.0
