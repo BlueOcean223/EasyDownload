@@ -261,6 +261,7 @@ describe('settings Wails boundary', () => {
     expect(generatedClassFields(models, 'YuanbaoAccountStatus')).toEqual({
       loggedIn: required('boolean'),
       hasCookie: required('boolean'),
+      maskedUserId: optional('string'),
       chromeAvailable: required('boolean'),
       chromePath: required('string')
     })
@@ -268,7 +269,9 @@ describe('settings Wails boundary', () => {
     expect(generatedClassFields(models, 'YuanbaoQRSession')).toEqual({
       sessionId: required('string'),
       status: required('string'),
+      stage: optional('string'),
       qrDataUrl: optional('string'),
+      expiresAt: optional('number'),
       message: optional('string')
     })
 
@@ -303,11 +306,16 @@ describe('settings Wails boundary', () => {
       author: required('string'),
       authorAvatar: required('string'),
       coverUrl: required('string'),
+      location: optional('string'),
       publishTime: required('number'),
       likeCount: required('number'),
+      likeCountFmt: optional('string'),
       commentCount: required('number'),
+      commentCountFmt: optional('string'),
       favCount: required('number'),
+      favCountFmt: optional('string'),
       forwardCount: required('number'),
+      forwardCountFmt: optional('string'),
       mediaType: required('number'),
       requiresLogin: required('boolean'),
       authExpired: required('boolean'),

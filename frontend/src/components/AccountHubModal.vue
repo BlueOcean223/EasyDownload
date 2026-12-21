@@ -172,7 +172,7 @@ function handleYuanbaoLogout() {
               <p class="text-xs text-text-secondary mt-0.5 truncate">
                 {{
                   accounts.yuanbaoLoggedIn
-                    ? '凭据已存于系统凭据库，首页粘贴视频号短链即可免证书直下'
+                    ? `${accounts.yuanbaoStatus?.maskedUserId ? `账号 ${accounts.yuanbaoStatus.maskedUserId} · ` : ''}凭据已存于系统凭据库，首页粘贴视频号短链即可免证书直下`
                     : '登录个人腾讯元宝账号，免装 CA 证书直下视频号明文 MP4 / 图集 / BGM'
                 }}
               </p>

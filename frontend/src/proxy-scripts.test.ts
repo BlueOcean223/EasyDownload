@@ -151,4 +151,98 @@ describe('WeChat proxy injected runtime scripts (01_bootstrap..05_ui_and_video)'
     expect((init.headers as Record<string, string>)['X-EasyDownload-WeChat-Token']).toBe('session-tok-2')
     expect(JSON.parse(String(init.body)).id).toBe('vid-upward-1')
   })
+
+  it('allows a rich spec[] follow-up to overwrite empty worker specs and preserves rich specs on later empty updates', () => {
+    const win = window as EasyDownloadWindow
+    win.__easydownload_debug__ = false
+    win.__easydownload_token__ = 'session-tok-3'
+
+    window.eval(bundleSource)
+    fetchMock.mockClear()
+
+    const descEl = document.createElement('div')
+    descEl.className = 'feed-desc'
+    descEl.textContent = '多清晰度规格合并测试视频'
+    document.body.appendChild(descEl)
+
+    const videoEl = document.createElement('video')
+    Object.defineProperty(videoEl, 'readyState', { value: 3, configurable: true })
+    Object.defineProperty(videoEl, 'currentTime', { value: 1.5, configurable: true })
+    Object.defineProperty(videoEl, 'paused', { value: false, configurable: true })
+    document.body.appendChild(videoEl)
+
+    // Establish recent focus & playback window before update calls
+    window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120 }))
+    videoEl.dispatchEvent(new Event('play', { bubbles: false }))
+    fetchMock.mockClear()
+
+    const baseMedia = {
+      url: 'https://finder.video.qq.com/251/20302/stodownload?encfilekey=rich-spec-key-1',
+      urlToken: '',
+      decodeKey: '99887766',
+      coverUrl: 'https://mmbiz.qpic.cn/cover.jpg',
+      fileSize: 0,
+      mediaType: 4,
+      spec: [] as Array<Record<string, unknown>>,
+    }
+
+    // 1. Worker reports first with empty spec[]
+    win.__easydownload_updateVideo__?.(
+      {
+        id: 'feed-spec-merge-1',
+        description: '多清晰度规格合并测试视频',
+        media: [{ ...baseMedia, spec: [] }],
+      },
+      null,
+      { source: 'worker' }
+    )
+
+    const getReports = () =>
+      fetchMock.mock.calls
+        .filter(([url]) => String(url).includes('/res-downloader/wechat?type=1'))
+        .map(([, init]) => JSON.parse(String((init as RequestInit).body)))
+
+    expect(getReports()).toHaveLength(1)
+    expect(getReports()[0].media[0].spec).toEqual([])
+
+    // 2. Follow-up API payload arrives for the same video with rich spec[]
+    const richSpecs = [
+      { fileFormat: 'xWT111', width: 720, height: 1280, durationMs: 20000, fileSize: 3200000 },
+      { fileFormat: 'xWT158', width: 1080, height: 1920, durationMs: 20000, fileSize: 8400000 },
+    ]
+    win.__easydownload_updateVideo__?.(
+      {
+        id: 'feed-spec-merge-1',
+        description: '多清晰度规格合并测试视频',
+        media: [{ ...baseMedia, fileSize: 8400000, spec: richSpecs }],
+      },
+      { nickname: '视频作者' },
+      { source: 'fetch' }
+    )
+
+    expect(getReports()).toHaveLength(2)
+    expect(getReports()[1].media[0].spec).toHaveLength(2)
+    expect(getReports()[1].media[0].spec.map((s: { fileFormat: string }) => s.fileFormat)).toEqual([
+      'xWT111',
+      'xWT158',
+    ])
+
+    // 3. Subsequent DOM/title-improved update with empty spec[] must NOT clobber rich specs
+    win.__easydownload_updateVideo__?.(
+      {
+        id: 'feed-spec-merge-1',
+        description: '多清晰度规格合并测试视频（完整扩展标题）',
+        media: [{ ...baseMedia, spec: [] }],
+      },
+      null,
+      { source: 'payload' }
+    )
+
+    expect(getReports()).toHaveLength(3)
+    expect(getReports()[2].media[0].spec).toHaveLength(2)
+    expect(getReports()[2].media[0].spec.map((s: { fileFormat: string }) => s.fileFormat)).toEqual([
+      'xWT111',
+      'xWT158',
+    ])
+  })
 })

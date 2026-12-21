@@ -19,6 +19,7 @@ import {
   QrCodeOutline,
   RefreshOutline,
   ShieldCheckmarkOutline,
+  TimeOutline,
 } from '@vicons/ionicons5'
 import type { YuanbaoAccountStatus, YuanbaoQRSession } from '@/types'
 import {
@@ -33,6 +34,7 @@ import { getErrorMessage } from '@/utils/errors'
 
 const props = defineProps<{
   show: boolean
+  forceRelogin?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -52,8 +54,10 @@ const activeTab = ref<'qr' | 'cookie'>('qr')
 const qrLoading = ref(false)
 const qrSession = ref<YuanbaoQRSession | null>(null)
 const qrError = ref('')
+const remainingSeconds = ref<number | null>(null)
 let activeQRSessionId: string | null = null
 let pollTimer: number | null = null
+let countdownTimer: number | null = null
 let modalSessionSeq = 0
 
 // Cookie / cURL login state
@@ -68,15 +72,45 @@ const isLoggedInView = computed(
 
 const qrStatus = computed(() => qrSession.value?.status || (qrLoading.value ? 'loading' : 'idle'))
 
+const qrStage = computed(() => qrSession.value?.stage || qrStatus.value)
+
+const isSyncingStage = computed(() => qrStage.value === 'syncing')
+
+const isScannedStage = computed(() => qrStatus.value === 'scanned' && !isSyncingStage.value)
+
+const showCookieFallbackLink = computed(
+  () =>
+    qrStatus.value === 'ready' ||
+    qrStatus.value === 'loading' ||
+    qrStatus.value === 'error' ||
+    qrStatus.value === 'expired'
+)
+
+const qrLoadingStageText = computed(() => {
+  switch (qrStage.value) {
+    case 'launching':
+      return '正在启动本地浏览器...'
+    case 'loading_page':
+      return '正在加载腾讯元宝页面...'
+    case 'fetching_qr':
+      return '正在获取微信登录二维码...'
+    default:
+      return '正在加载二维码...'
+  }
+})
+
 const qrStatusText = computed(() => {
+  if (isSyncingStage.value) {
+    return qrSession.value?.message || '手机已确认，正在同步登录态...'
+  }
   if (qrSession.value?.message) return qrSession.value.message
   switch (qrStatus.value) {
     case 'loading':
-      return '正在启动本地浏览器并加载腾讯元宝二维码...'
+      return qrLoadingStageText.value
     case 'ready':
       return '请使用微信扫描二维码登录腾讯元宝'
     case 'scanned':
-      return '已扫码，请在微信手机端确认登录'
+      return '已扫码，请在微信手机端确认'
     case 'confirmed':
       return '登录成功，凭据已保存至本机系统凭据库'
     case 'expired':
@@ -92,15 +126,66 @@ function isModalActive(seq: number) {
   return seq === modalSessionSeq && props.show
 }
 
+function getPollDelayMs(snapshot?: YuanbaoQRSession | null): number {
+  if (!snapshot) return 400
+  if (snapshot.status === 'loading' || snapshot.stage === 'syncing') {
+    return 400
+  }
+  return 1000
+}
+
+function normalizeExpiresAtMs(expiresAt?: number): number | null {
+  if (!expiresAt || !Number.isFinite(expiresAt) || expiresAt <= 0) return null
+  return expiresAt > 1e12 ? expiresAt : expiresAt * 1000
+}
+
 function stopPolling() {
   if (pollTimer !== null) {
-    window.clearInterval(pollTimer)
+    window.clearTimeout(pollTimer)
     pollTimer = null
+  }
+}
+
+function stopCountdown() {
+  if (countdownTimer !== null) {
+    window.clearInterval(countdownTimer)
+    countdownTimer = null
+  }
+}
+
+function updateRemainingSeconds() {
+  const expiresAtMs = normalizeExpiresAtMs(qrSession.value?.expiresAt)
+  if (expiresAtMs === null || qrSession.value?.status !== 'ready') {
+    remainingSeconds.value = null
+    stopCountdown()
+    return
+  }
+  const secs = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000))
+  remainingSeconds.value = secs
+  if (secs <= 0) {
+    stopCountdown()
+  }
+}
+
+function syncCountdownFromSession(session?: YuanbaoQRSession | null) {
+  stopCountdown()
+  const expiresAtMs = normalizeExpiresAtMs(session?.expiresAt)
+  if (!session || session.status !== 'ready' || expiresAtMs === null) {
+    remainingSeconds.value = null
+    return
+  }
+  updateRemainingSeconds()
+  if ((remainingSeconds.value ?? 0) > 0) {
+    countdownTimer = window.setInterval(() => {
+      updateRemainingSeconds()
+    }, 1000)
   }
 }
 
 function cancelActiveQRSession() {
   stopPolling()
+  stopCountdown()
+  remainingSeconds.value = null
   const sessionId = activeQRSessionId
   activeQRSessionId = null
   if (sessionId) {
@@ -136,7 +221,8 @@ async function startQRLogin(existingSeq?: number) {
   qrSession.value = {
     sessionId: '',
     status: 'loading',
-    message: '正在启动本地浏览器并加载腾讯元宝二维码...',
+    stage: 'launching',
+    message: '正在启动本地浏览器...',
   }
 
   try {
@@ -148,19 +234,25 @@ async function startQRLogin(existingSeq?: number) {
       return
     }
     qrSession.value = session
+    syncCountdownFromSession(session)
     if (session.sessionId) {
       activeQRSessionId = session.sessionId
     }
     if (session.status === 'confirmed') {
+      activeQRSessionId = null
+      stopCountdown()
       await handleQRConfirmed(seq)
       return
     }
     if (session.status === 'loading' || session.status === 'ready' || session.status === 'scanned') {
       if (session.sessionId) {
-        startPolling(session.sessionId, seq)
+        startPolling(session.sessionId, seq, session)
       }
-    } else if (session.status === 'error') {
-      qrError.value = session.message || '启动扫码登录失败'
+    } else {
+      activeQRSessionId = null
+      if (session.status === 'error') {
+        qrError.value = session.message || '启动扫码登录失败'
+      }
     }
   } catch (e) {
     if (!isModalActive(seq)) return
@@ -169,6 +261,7 @@ async function startQRLogin(existingSeq?: number) {
     qrSession.value = {
       sessionId: '',
       status: 'error',
+      stage: 'error',
       message: errMsg,
     }
   } finally {
@@ -178,57 +271,69 @@ async function startQRLogin(existingSeq?: number) {
   }
 }
 
-function startPolling(sessionId: string, seq: number) {
+function startPolling(sessionId: string, seq: number, initialSnapshot?: YuanbaoQRSession | null) {
   stopPolling()
-  let inFlight = false
   let consecutiveErrors = 0
 
-  pollTimer = window.setInterval(async () => {
+  const scheduleNext = (delayMs: number) => {
+    stopPolling()
     if (!isModalActive(seq) || activeQRSessionId !== sessionId) {
-      stopPolling()
       return
     }
-    if (inFlight) return
-    inFlight = true
-    try {
-      const snapshot = await PollYuanbaoQRLogin(sessionId)
+    pollTimer = window.setTimeout(async () => {
+      pollTimer = null
       if (!isModalActive(seq) || activeQRSessionId !== sessionId) {
-        stopPolling()
         return
       }
-      consecutiveErrors = 0
-      qrSession.value = snapshot
+      try {
+        const snapshot = await PollYuanbaoQRLogin(sessionId)
+        if (!isModalActive(seq) || activeQRSessionId !== sessionId) {
+          return
+        }
+        consecutiveErrors = 0
+        qrSession.value = snapshot
+        syncCountdownFromSession(snapshot)
 
-      if (snapshot.status === 'confirmed') {
-        activeQRSessionId = null
-        stopPolling()
-        await handleQRConfirmed(seq)
-      } else if (snapshot.status === 'expired' || snapshot.status === 'error') {
-        activeQRSessionId = null
-        stopPolling()
-        if (snapshot.status === 'error') {
-          qrError.value = snapshot.message || '扫码登录失败'
+        if (snapshot.status === 'confirmed') {
+          activeQRSessionId = null
+          stopPolling()
+          stopCountdown()
+          await handleQRConfirmed(seq)
+          return
         }
-      }
-    } catch (e) {
-      if (!isModalActive(seq)) {
-        stopPolling()
-        return
-      }
-      consecutiveErrors++
-      if (consecutiveErrors >= 3) {
-        stopPolling()
-        qrError.value = getErrorMessage(e, '轮询扫码状态失败，请刷新重试')
-        qrSession.value = {
-          sessionId,
-          status: 'error',
-          message: qrError.value,
+        if (snapshot.status === 'expired' || snapshot.status === 'error') {
+          activeQRSessionId = null
+          stopPolling()
+          stopCountdown()
+          if (snapshot.status === 'error') {
+            qrError.value = snapshot.message || '扫码登录失败'
+          }
+          return
         }
+        scheduleNext(getPollDelayMs(snapshot))
+      } catch (e) {
+        if (!isModalActive(seq) || activeQRSessionId !== sessionId) {
+          stopPolling()
+          return
+        }
+        consecutiveErrors++
+        if (consecutiveErrors >= 3) {
+          cancelActiveQRSession()
+          qrError.value = getErrorMessage(e, '轮询扫码状态失败，请刷新重试')
+          qrSession.value = {
+            sessionId,
+            status: 'error',
+            stage: 'error',
+            message: qrError.value,
+          }
+          return
+        }
+        scheduleNext(getPollDelayMs(qrSession.value))
       }
-    } finally {
-      inFlight = false
-    }
-  }, 1500)
+    }, delayMs)
+  }
+
+  scheduleNext(getPollDelayMs(initialSnapshot))
 }
 
 async function handleQRConfirmed(seq: number) {
@@ -247,7 +352,9 @@ async function handleSaveCookie() {
     cookieError.value = '请粘贴包含 hy_user 与 hy_token 的 Cookie 或浏览器 Copy as cURL 内容'
     return
   }
-  const seq = modalSessionSeq
+  const seq = ++modalSessionSeq
+  qrLoading.value = false
+  cancelActiveQRSession()
   savingCookie.value = true
   cookieError.value = ''
   try {
@@ -308,17 +415,37 @@ function enterReplaceCredentials() {
     activeTab.value = 'qr'
     void startQRLogin()
   } else {
+    modalSessionSeq++
+    qrLoading.value = false
+    cancelActiveQRSession()
     activeTab.value = 'cookie'
   }
 }
 
 function cancelReplaceCredentials() {
+  modalSessionSeq++
+  qrLoading.value = false
   cancelActiveQRSession()
   replacingCredentials.value = false
 }
 
+function handleTabChange(nextTab: string | number) {
+  const tab: 'qr' | 'cookie' = nextTab === 'cookie' ? 'cookie' : 'qr'
+  if (tab === activeTab.value) return
+  activeTab.value = tab
+  if (!props.show || isLoggedInView.value) return
+  if (tab === 'cookie') {
+    modalSessionSeq++
+    qrLoading.value = false
+    cancelActiveQRSession()
+  } else if (tab === 'qr' && status.value?.chromeAvailable && !activeQRSessionId && !qrLoading.value) {
+    void startQRLogin()
+  }
+}
+
 function close() {
   modalSessionSeq++
+  qrLoading.value = false
   cancelActiveQRSession()
   emit('update:show', false)
 }
@@ -326,14 +453,14 @@ function close() {
 async function openModalSession() {
   const seq = ++modalSessionSeq
   cancelActiveQRSession()
-  replacingCredentials.value = false
+  replacingCredentials.value = Boolean(props.forceRelogin)
   cookieError.value = ''
   qrError.value = ''
   qrSession.value = null
 
   const latest = await fetchStatus(seq)
   if (!isModalActive(seq)) return
-  if (!latest?.loggedIn) {
+  if (!latest?.loggedIn || props.forceRelogin) {
     if (latest?.chromeAvailable) {
       activeTab.value = 'qr'
       await startQRLogin(seq)
@@ -350,19 +477,11 @@ watch(
       await openModalSession()
     } else {
       modalSessionSeq++
+      qrLoading.value = false
       cancelActiveQRSession()
     }
   }
 )
-
-watch(activeTab, (tab, prev) => {
-  if (!props.show || isLoggedInView.value || tab === prev) return
-  if (tab === 'cookie') {
-    cancelActiveQRSession()
-  } else if (tab === 'qr' && status.value?.chromeAvailable && !activeQRSessionId) {
-    void startQRLogin()
-  }
-})
 
 onMounted(async () => {
   if (props.show) {
@@ -407,9 +526,12 @@ onUnmounted(() => {
           <CheckmarkCircleOutline class="w-7 h-7" />
         </div>
         <div>
-          <div class="flex items-center justify-center gap-2 mb-1">
+          <div class="flex items-center justify-center gap-2 mb-1 flex-wrap">
             <h3 class="text-base font-semibold">已连接腾讯元宝</h3>
             <NTag type="success" size="tiny">凭据已托管</NTag>
+            <NTag v-if="status?.maskedUserId" size="tiny" class="font-mono">
+              账号 {{ status.maskedUserId }}
+            </NTag>
           </div>
           <p class="text-xs text-text-secondary">
             可在首页直接粘贴 <code class="font-mono">weixin.qq.com/sph/...</code> 分享链接免证书直下明文 MP4、图集与 BGM。
@@ -449,14 +571,14 @@ onUnmounted(() => {
 
       <!-- Logged-out or replacing credentials: 2-tab auth flow -->
       <div v-else>
-        <NTabs v-model:value="activeTab" type="segment" animated>
+        <NTabs :value="activeTab" type="segment" animated @update:value="handleTabChange">
           <NTabPane name="qr" tab="扫码登录 (本机浏览器)">
             <div class="pt-3 text-center space-y-3">
               <template v-if="status && !status.chromeAvailable">
                 <NAlert type="warning" :bordered="false" class="text-left">
                   未检测到本机安装的 Chrome / Edge / Chromium 浏览器，无法启动本地扫码会话。请切换至「粘贴 Cookie / cURL」手动导入凭据。
                 </NAlert>
-                <NButton type="primary" size="small" @click="activeTab = 'cookie'">
+                <NButton type="primary" size="small" @click="handleTabChange('cookie')">
                   前往粘贴 Cookie / cURL
                 </NButton>
               </template>
@@ -466,10 +588,10 @@ onUnmounted(() => {
                   <div class="relative w-[210px] h-[210px] flex items-center justify-center">
                     <div
                       v-if="qrStatus === 'loading' && !qrSession?.qrDataUrl"
-                      class="w-full h-full flex flex-col items-center justify-center gap-2 bg-inset rounded"
+                      class="w-full h-full flex flex-col items-center justify-center gap-2.5 bg-inset rounded px-3"
                     >
                       <NSpin size="large" />
-                      <span class="text-xs text-text-secondary">加载二维码...</span>
+                      <span class="text-xs text-text-secondary">{{ qrLoadingStageText }}</span>
                     </div>
 
                     <template v-else>
@@ -478,7 +600,13 @@ onUnmounted(() => {
                         :src="qrSession.qrDataUrl"
                         alt="腾讯元宝登录二维码"
                         class="w-full h-full rounded object-contain"
-                        :class="{ 'opacity-30': qrStatus === 'expired' || qrStatus === 'scanned' || qrStatus === 'error' }"
+                        :class="{
+                          'opacity-25':
+                            qrStatus === 'expired' ||
+                            isScannedStage ||
+                            isSyncingStage ||
+                            qrStatus === 'error',
+                        }"
                       />
                       <div
                         v-else
@@ -488,20 +616,33 @@ onUnmounted(() => {
                       </div>
 
                       <div
-                        v-if="qrStatus === 'scanned'"
-                        class="absolute inset-0 flex items-center justify-center bg-black/60 rounded px-3"
+                        v-if="isScannedStage"
+                        class="absolute inset-0 flex flex-col items-center justify-center bg-black/60 rounded px-3 gap-2"
                       >
-                        <p class="text-white text-xs font-medium">已扫码，请在微信上确认登录</p>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-[var(--plat-wechat)] text-[#041a0d]">
+                          <CheckmarkCircleOutline class="w-3.5 h-3.5" />
+                          已扫码，请在微信手机端确认
+                        </span>
                       </div>
 
                       <div
-                        v-if="qrStatus === 'expired' || qrStatus === 'error'"
-                        class="absolute inset-0 flex flex-col items-center justify-center bg-black/65 rounded px-3 gap-2"
+                        v-else-if="isSyncingStage"
+                        class="absolute inset-0 flex flex-col items-center justify-center bg-black/65 rounded px-3 gap-2.5"
                       >
-                        <p class="text-white text-xs">
+                        <NSpin size="medium" />
+                        <p class="text-white text-xs font-medium">
+                          手机已确认，正在同步登录态...
+                        </p>
+                      </div>
+
+                      <div
+                        v-else-if="qrStatus === 'expired' || qrStatus === 'error'"
+                        class="absolute inset-0 flex flex-col items-center justify-center bg-black/70 rounded px-3 gap-2.5"
+                      >
+                        <p class="text-white text-xs font-medium">
                           {{ qrStatus === 'expired' ? '二维码已过期' : '获取二维码失败' }}
                         </p>
-                        <NButton size="small" @click="startQRLogin()">
+                        <NButton type="primary" size="small" @click="startQRLogin()">
                           <template #icon>
                             <RefreshOutline class="w-4 h-4" />
                           </template>
@@ -512,20 +653,46 @@ onUnmounted(() => {
                   </div>
                 </div>
 
-                <p class="text-xs text-text-secondary px-2">
-                  {{ qrStatusText }}
-                </p>
+                <div class="space-y-1.5 px-2">
+                  <div class="flex items-center justify-center gap-2 flex-wrap">
+                    <p class="text-xs text-text-secondary">
+                      {{ qrStatusText }}
+                    </p>
+                    <NTag
+                      v-if="qrStatus === 'ready' && remainingSeconds !== null"
+                      :type="remainingSeconds <= 30 ? 'warning' : 'default'"
+                      size="tiny"
+                      class="font-mono tabular-nums"
+                    >
+                      <template #icon>
+                        <TimeOutline class="w-3 h-3" />
+                      </template>
+                      剩余 {{ remainingSeconds }} 秒
+                    </NTag>
+                  </div>
 
-                <div class="flex items-center justify-center gap-2">
-                  <NButton size="tiny" quaternary :loading="qrLoading" @click="startQRLogin()">
-                    <template #icon>
-                      <RefreshOutline class="w-3.5 h-3.5" />
-                    </template>
-                    重新获取
-                  </NButton>
-                  <NButton size="tiny" quaternary @click="activeTab = 'cookie'">
-                    改用 Cookie / cURL
-                  </NButton>
+                  <div class="flex items-center justify-center gap-3 flex-wrap pt-0.5">
+                    <NButton
+                      size="tiny"
+                      quaternary
+                      :loading="qrLoading"
+                      :disabled="isSyncingStage"
+                      @click="startQRLogin()"
+                    >
+                      <template #icon>
+                        <RefreshOutline class="w-3.5 h-3.5" />
+                      </template>
+                      重新获取
+                    </NButton>
+                    <button
+                      v-if="showCookieFallbackLink"
+                      type="button"
+                      class="text-xs text-text-tertiary hover:text-accent bg-transparent border-0 p-0 cursor-pointer underline-offset-2 hover:underline transition-colors"
+                      @click="handleTabChange('cookie')"
+                    >
+                      仍无法扫码？切换 Cookie / cURL
+                    </button>
+                  </div>
                 </div>
               </template>
             </div>

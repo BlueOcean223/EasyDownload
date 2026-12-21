@@ -869,6 +869,7 @@ export const useAppStore = defineStore('app', () => {
         await StopProxy()
         proxyRunning.value = false
         proxyDiagnostics.value = null
+        restartRequirements.value = restartRequirements.value.filter(requirement => requirement.scope !== 'proxy')
       } else {
         await StartProxy()
         proxyRunning.value = true

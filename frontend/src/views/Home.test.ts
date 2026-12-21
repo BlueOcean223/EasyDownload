@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import HomeView from './Home.vue'
+import { useAccountsStore } from '@/stores/accounts'
 import type {
   BilibiliVideo,
   DouyinCLIStatus,
@@ -116,7 +117,7 @@ const DouyinLoginStub = defineComponent({
 
 const YuanbaoLoginStub = defineComponent({
   name: 'YuanbaoLogin',
-  props: ['show'],
+  props: ['show', 'forceRelogin'],
   emits: ['update:show', 'login', 'logout'],
   setup(props, { emit }) {
     return () =>
@@ -125,6 +126,7 @@ const YuanbaoLoginStub = defineComponent({
         {
           class: 'yuanbao-login-stub',
           'data-show': String(props.show),
+          'data-force-relogin': String(Boolean(props.forceRelogin)),
         },
         [
           h(
@@ -618,5 +620,138 @@ describe('Home.vue unified link downloader', () => {
         mediaKind: 'audio',
       })
     )
+  })
+
+  it('renders formatted WeChat engagement counts, location badge, probed video size, and hides empty zero rows', async () => {
+    const richInfo: WechatShareInfo = {
+      shortId: 'LiveFmt01',
+      exportId: 'exp-live-1',
+      title: '外滩夜景延时摄影',
+      author: '城市观察',
+      authorAvatar: '',
+      coverUrl: 'https://mmbiz.qpic.cn/cover-live.jpg',
+      location: '上海 · 外滩',
+      publishTime: 1700000000,
+      likeCount: 96,
+      likeCountFmt: '96',
+      commentCount: 12000,
+      commentCountFmt: '1.2万',
+      favCount: 100000,
+      favCountFmt: '10万+',
+      forwardCount: 42,
+      forwardCountFmt: '42',
+      mediaType: 4,
+      requiresLogin: false,
+      authExpired: false,
+      videos: [
+        {
+          id: 'h264',
+          label: 'H.264 高清 (兼容优先)',
+          codec: 'h264',
+          url: 'https://finder.video.qq.com/clear-h264.mp4',
+          width: 0,
+          height: 0,
+          durationMs: 0,
+          sizeBytes: Math.round(12.4 * 1024 * 1024),
+        },
+      ],
+      images: [],
+    }
+    const zeroStatsInfo: WechatShareInfo = {
+      ...richInfo,
+      shortId: 'ZeroStat02',
+      title: '无互动数据预览',
+      location: '',
+      likeCount: 0,
+      likeCountFmt: '',
+      commentCount: 0,
+      commentCountFmt: '',
+      favCount: 0,
+      favCountFmt: '',
+      forwardCount: 0,
+      forwardCountFmt: '',
+    }
+    mocks.app.ParseWechatShareLink
+      .mockResolvedValueOnce(richInfo)
+      .mockResolvedValueOnce(zeroStatsInfo)
+
+    const wrapper = mountHome()
+    await enterAndParse(wrapper, 'https://weixin.qq.com/sph/LiveFmt01')
+
+    expect(wrapper.text()).toContain('上海 · 外滩')
+    expect(wrapper.text()).toContain('赞 96')
+    expect(wrapper.text()).toContain('评 1.2万')
+    expect(wrapper.text()).toContain('藏 10万+')
+    expect(wrapper.text()).toContain('转 42')
+    expect(wrapper.text()).toContain('H.264 高清 (兼容优先) · 12.4 MB')
+    expect(wrapper.text()).not.toContain('0×0')
+    expect(wrapper.text()).not.toContain('0:00')
+
+    await enterAndParse(wrapper, 'https://weixin.qq.com/sph/ZeroStat02')
+    expect(wrapper.text()).toContain('无互动数据预览')
+    expect(wrapper.text()).not.toContain('赞 0')
+    expect(wrapper.text()).not.toContain('评 0')
+  })
+
+  it('passes forceRelogin on authExpired and auto-reparses when top-bar AccountHub logs into Yuanbao', async () => {
+    const expiredPreview: WechatShareInfo = {
+      shortId: 'ExpLink01',
+      exportId: 'exp-expired-1',
+      title: '过期会话重登测试',
+      author: '作者A',
+      authorAvatar: '',
+      coverUrl: '',
+      publishTime: 0,
+      likeCount: 0,
+      commentCount: 0,
+      favCount: 0,
+      forwardCount: 0,
+      mediaType: 4,
+      requiresLogin: true,
+      authExpired: true,
+      videos: [],
+      images: [],
+    }
+    const unlockedInfo: WechatShareInfo = {
+      ...expiredPreview,
+      requiresLogin: false,
+      authExpired: false,
+      videos: [
+        {
+          id: 'h264',
+          label: 'H.264 高清 (兼容优先)',
+          codec: 'h264',
+          url: 'https://finder.video.qq.com/unlocked.mp4',
+          width: 1080,
+          height: 1920,
+          durationMs: 12000,
+          sizeBytes: 5 * 1024 * 1024,
+        },
+      ],
+    }
+    mocks.app.ParseWechatShareLink
+      .mockResolvedValueOnce(expiredPreview)
+      .mockResolvedValueOnce(unlockedInfo)
+
+    const wrapper = mountHome()
+    const accounts = useAccountsStore()
+    await enterAndParse(wrapper, 'https://weixin.qq.com/sph/ExpLink01')
+
+    expect(mocks.app.ParseWechatShareLink).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.yuanbao-login-stub').attributes('data-force-relogin')).toBe('true')
+
+    // Simulate top-bar AccountHubModal completing Yuanbao login
+    accounts.setYuanbaoStatus({
+      loggedIn: true,
+      hasCookie: true,
+      maskedUserId: '***9999',
+      chromeAvailable: true,
+      chromePath: '/Applications/Google Chrome.app',
+    })
+    await flushPromises()
+
+    expect(mocks.app.ParseWechatShareLink).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('免证书直下')
+    expect(wrapper.text()).toContain('1080×1920')
   })
 })

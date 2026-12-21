@@ -784,7 +784,7 @@ async function clearLogs() {
                   <div class="text-xs text-text-secondary mt-0.5">
                     {{
                       accounts.yuanbaoLoggedIn
-                        ? '已保存个人腾讯元宝凭据，支持首页粘贴 weixin.qq.com/sph/... 短链免证书直下'
+                        ? `${accounts.yuanbaoStatus?.maskedUserId ? `账号 ${accounts.yuanbaoStatus.maskedUserId} · ` : ''}已保存个人腾讯元宝凭据，支持首页粘贴 weixin.qq.com/sph/... 短链免证书直下`
                         : '登录个人腾讯元宝账号（建议小号）后，可在首页直接下载视频号明文 MP4 / 图集 / BGM'
                     }}
                   </div>

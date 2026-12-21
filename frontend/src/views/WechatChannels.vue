@@ -88,6 +88,14 @@ const decrypting = ref(false)
 const decryptError = ref('')
 const decryptedOutputPath = ref('')
 
+const isMacOS = computed(() => {
+  if (typeof navigator === 'undefined') return false
+  return (
+    /mac/i.test(navigator.platform || '') ||
+    /mac os x|macintosh/i.test(navigator.userAgent || '')
+  )
+})
+
 const showMitmOnboarding = computed(() => {
   if (forceShowGuide.value) return true
   if (store.proxyRunning || store.detectedVideos.length > 0) return false
@@ -325,7 +333,7 @@ async function copyManualInstallCommand() {
       certPath = ''
     }
   }
-  const safePath = certPath || '~/Library/Application Support/EasyDownload/certs/ca.crt'
+  const safePath = certPath || '~/.easydownload/certs/ca.crt'
   const cmd = `security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "${safePath}"`
   try {
     await ClipboardSetText(cmd)
@@ -591,7 +599,7 @@ async function openDecryptedFile() {
                   </template>
                   打开证书目录
                 </NButton>
-                <NButton size="tiny" @click="copyManualInstallCommand">
+                <NButton v-if="isMacOS" size="tiny" @click="copyManualInstallCommand">
                   <template #icon>
                     <CopyOutline class="w-3.5 h-3.5" />
                   </template>

@@ -923,4 +923,52 @@ describe('app store', () => {
     expect(store.proxyDiagnostics?.pingsReceived).toBe(4)
     expect(store.proxyDiagnostics?.liveSkippedCount).toBe(1)
   })
+
+  it('clears proxy restartRequirements on both StopProxy and StartProxy while preserving app requirements', async () => {
+    mocks.app.IsProxyRunning.mockResolvedValueOnce(true)
+    mocks.app.StopProxy.mockResolvedValue(undefined)
+    mocks.app.StartProxy.mockResolvedValue(undefined)
+
+    const store = useAppStore()
+    await store.initApp()
+    expect(store.proxyRunning).toBe(true)
+
+    mocks.app.UpdateSettings.mockResolvedValueOnce({
+      settings: { ...baseSettings, proxyMode: 'pac', apiPort: baseSettings.apiPort + 1 },
+      restartRequired: true,
+      restartRequirements: [
+        { scope: 'proxy', fields: ['proxyMode'], reason: '重启代理生效' },
+        { scope: 'app', fields: ['apiPort'], reason: '重启应用生效' }
+      ]
+    } satisfies SettingsUpdateResult)
+    await store.updateSettings({ proxyMode: 'pac', apiPort: baseSettings.apiPort + 1 })
+    expect(store.restartRequirements).toHaveLength(2)
+
+    // Stopping proxy must clear stale proxy restart requirements while preserving app requirements
+    await store.toggleProxy()
+    expect(mocks.app.StopProxy).toHaveBeenCalledTimes(1)
+    expect(store.proxyRunning).toBe(false)
+    expect(store.restartRequirements).toEqual([
+      { scope: 'app', fields: ['apiPort'], reason: '重启应用生效' }
+    ])
+
+    // Starting proxy also clears proxy restart requirements while preserving app requirements
+    mocks.app.UpdateSettings.mockResolvedValueOnce({
+      settings: { ...baseSettings, proxyPort: 9001, apiPort: baseSettings.apiPort + 1 },
+      restartRequired: true,
+      restartRequirements: [
+        { scope: 'proxy', fields: ['proxyPort'], reason: '重启代理生效' },
+        { scope: 'app', fields: ['apiPort'], reason: '重启应用生效' }
+      ]
+    } satisfies SettingsUpdateResult)
+    await store.updateSettings({ proxyPort: 9001 })
+    expect(store.restartRequirements).toHaveLength(2)
+
+    await store.toggleProxy()
+    expect(mocks.app.StartProxy).toHaveBeenCalledTimes(1)
+    expect(store.proxyRunning).toBe(true)
+    expect(store.restartRequirements).toEqual([
+      { scope: 'app', fields: ['apiPort'], reason: '重启应用生效' }
+    ])
+  })
 })

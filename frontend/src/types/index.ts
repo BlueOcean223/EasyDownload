@@ -284,16 +284,30 @@ export interface ProxyDiagnostics {
 export interface YuanbaoAccountStatus {
   loggedIn: boolean
   hasCookie: boolean
+  maskedUserId?: string
   chromeAvailable: boolean
   chromePath: string
 }
 
 export type YuanbaoQRStatus = 'loading' | 'ready' | 'scanned' | 'confirmed' | 'expired' | 'error'
 
+export type YuanbaoQRStage =
+  | 'launching'
+  | 'loading_page'
+  | 'fetching_qr'
+  | 'ready'
+  | 'scanned'
+  | 'syncing'
+  | 'confirmed'
+  | 'expired'
+  | 'error'
+
 export interface YuanbaoQRSession {
   sessionId: string
   status: YuanbaoQRStatus | string
+  stage?: YuanbaoQRStage | string
   qrDataUrl?: string
+  expiresAt?: number
   message?: string
 }
 
@@ -328,11 +342,16 @@ export interface WechatShareInfo {
   author: string
   authorAvatar: string
   coverUrl: string
+  location?: string
   publishTime: number
   likeCount: number
+  likeCountFmt?: string
   commentCount: number
+  commentCountFmt?: string
   favCount: number
+  favCountFmt?: string
   forwardCount: number
+  forwardCountFmt?: string
   mediaType: number
   requiresLogin: boolean
   authExpired: boolean

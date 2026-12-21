@@ -9,6 +9,7 @@ import {
   ExpandOutline,
   HeartOutline,
   ImagesOutline,
+  LocationOutline,
   LogInOutline,
   MusicalNotesOutline,
   PersonOutline,
@@ -113,10 +114,31 @@ function formatCount(count?: number) {
   return String(count)
 }
 
+function hasMetricValue(count?: number, fmt?: string) {
+  const trimmed = fmt?.trim() || ''
+  if (trimmed && trimmed !== '0') return true
+  return Boolean(count && count > 0)
+}
+
+function displayMetric(count?: number, fmt?: string) {
+  const trimmed = fmt?.trim() || ''
+  return trimmed || formatCount(count)
+}
+
+const hasAnyEngagementStats = computed(
+  () =>
+    hasMetricValue(props.item.likeCount, props.item.likeCountFmt) ||
+    hasMetricValue(props.item.commentCount, props.item.commentCountFmt) ||
+    hasMetricValue(props.item.favCount, props.item.favCountFmt) ||
+    hasMetricValue(props.item.forwardCount, props.item.forwardCountFmt)
+)
+
+const locationLabel = computed(() => props.item.location?.trim() || '')
+
 function videoOptionLabel(opt: WechatShareVideoOption) {
   const parts: string[] = [opt.label || formatCodec(opt.codec)]
   const codecTag = formatCodec(opt.codec)
-  if (codecTag && !parts[0].toUpperCase().includes(codecTag)) {
+  if (codecTag && codecTag !== '默认' && !parts[0].toUpperCase().includes(codecTag)) {
     parts.push(codecTag)
   }
   if (opt.width > 0 && opt.height > 0) {
@@ -295,10 +317,10 @@ async function downloadBgm() {
             </div>
 
             <span
-              v-if="selectedVideo?.durationMs"
+              v-if="(selectedVideo?.durationMs ?? 0) > 0"
               class="absolute bottom-2 right-2 px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums bg-black/75 text-white"
             >
-              {{ formatDuration(selectedVideo.durationMs) }}
+              {{ formatDuration(selectedVideo?.durationMs) }}
             </span>
           </div>
         </div>
@@ -341,29 +363,37 @@ async function downloadBgm() {
               {{ formatPublishDate(item.publishTime) }}
             </span>
 
-            <span v-if="selectedVideo?.durationMs" class="inline-flex items-center gap-1 tabular-nums">
+            <span v-if="locationLabel" class="ed-pill inline-flex items-center gap-1">
+              <LocationOutline class="w-3 h-3" />
+              {{ locationLabel }}
+            </span>
+
+            <span v-if="(selectedVideo?.durationMs ?? 0) > 0" class="inline-flex items-center gap-1 tabular-nums">
               <TimeOutline class="w-3.5 h-3.5" />
-              {{ formatDuration(selectedVideo.durationMs) }}
+              {{ formatDuration(selectedVideo?.durationMs) }}
             </span>
           </div>
 
           <!-- Interaction Stats -->
-          <div class="flex items-center gap-3 text-xs text-text-tertiary flex-wrap mb-4 tabular-nums">
+          <div
+            v-if="hasAnyEngagementStats"
+            class="flex items-center gap-3 text-xs text-text-tertiary flex-wrap mb-4 tabular-nums"
+          >
             <span class="inline-flex items-center gap-1">
               <HeartOutline class="w-3.5 h-3.5" />
-              赞 {{ formatCount(item.likeCount) }}
+              赞 {{ displayMetric(item.likeCount, item.likeCountFmt) }}
             </span>
             <span class="inline-flex items-center gap-1">
               <ChatbubbleOutline class="w-3.5 h-3.5" />
-              评 {{ formatCount(item.commentCount) }}
+              评 {{ displayMetric(item.commentCount, item.commentCountFmt) }}
             </span>
             <span class="inline-flex items-center gap-1">
               <StarOutline class="w-3.5 h-3.5" />
-              藏 {{ formatCount(item.favCount) }}
+              藏 {{ displayMetric(item.favCount, item.favCountFmt) }}
             </span>
             <span class="inline-flex items-center gap-1">
               <ShareSocialOutline class="w-3.5 h-3.5" />
-              转 {{ formatCount(item.forwardCount) }}
+              转 {{ displayMetric(item.forwardCount, item.forwardCountFmt) }}
             </span>
           </div>
 
@@ -378,13 +408,19 @@ async function downloadBgm() {
                 v-model:value="selectedVideoOptionId"
                 :options="videoSelectOptions"
                 size="small"
-                style="width: 260px"
+                style="width: 300px"
               />
               <span
                 v-if="selectedVideo"
                 class="ed-pill font-mono tabular-nums"
               >
                 {{ formatCodec(selectedVideo.codec) }}
+              </span>
+              <span
+                v-if="selectedVideo && selectedVideo.width > 0 && selectedVideo.height > 0"
+                class="ed-pill font-mono tabular-nums"
+              >
+                {{ selectedVideo.width }}×{{ selectedVideo.height }}
               </span>
             </div>
 

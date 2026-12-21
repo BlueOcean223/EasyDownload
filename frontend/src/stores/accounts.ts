@@ -14,6 +14,7 @@ export const useAccountsStore = defineStore('accounts', () => {
   const hasBilibiliSessData = ref(false)
   const douyinStatus = ref<DouyinCLIStatus | null>(null)
   const yuanbaoStatus = ref<YuanbaoAccountStatus | null>(null)
+  const yuanbaoLoginRevision = ref(0)
   const initialized = ref(false)
 
   const bilibiliLoggedIn = computed(() => Boolean(bilibiliUser.value?.isLogin))
@@ -124,6 +125,9 @@ export const useAccountsStore = defineStore('accounts', () => {
   function setYuanbaoStatus(status: YuanbaoAccountStatus | null) {
     yuanbaoRefreshSeq++
     yuanbaoStatus.value = status
+    if (status?.loggedIn) {
+      yuanbaoLoginRevision.value++
+    }
   }
 
   function clearYuanbao() {
@@ -133,6 +137,7 @@ export const useAccountsStore = defineStore('accounts', () => {
         ...yuanbaoStatus.value,
         loggedIn: false,
         hasCookie: false,
+        maskedUserId: '',
       }
     }
   }
@@ -142,6 +147,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     hasBilibiliSessData,
     douyinStatus,
     yuanbaoStatus,
+    yuanbaoLoginRevision,
     initialized,
     bilibiliLoggedIn,
     douyinReady,

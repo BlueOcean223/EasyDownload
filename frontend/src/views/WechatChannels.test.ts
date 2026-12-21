@@ -114,6 +114,7 @@ describe('WechatChannels.vue on-demand MITM onboarding, diagnostics, and offline
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     vi.useRealTimers()
   })
 
@@ -144,13 +145,14 @@ describe('WechatChannels.vue on-demand MITM onboarding, diagnostics, and offline
     wrapper.unmount()
   })
 
-  it('offers OpenCertDir and copy manual command buttons when cert install fails', async () => {
+  it('offers OpenCertDir and copy manual command buttons when cert install fails on macOS', async () => {
+    vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('MacIntel')
     mocks.app.InstallCert.mockRejectedValueOnce(new Error('user canceled keychain prompt'))
     mocks.app.GetCertStatus.mockResolvedValueOnce({
       installed: false,
       hasOrphan: true,
       trustDomain: '',
-      certPath: '/Users/alice/Library/Application Support/EasyDownload/certs/ca.crt',
+      certPath: '/Users/alice/.easydownload/certs/ca.crt',
     })
 
     const { wrapper } = mountWechat({ certInstalled: false, dontRemindCertWizard: false })
@@ -170,8 +172,56 @@ describe('WechatChannels.vue on-demand MITM onboarding, diagnostics, and offline
     await copyCmdBtn!.trigger('click')
     await flushPromises()
     expect(mocks.runtime.ClipboardSetText).toHaveBeenCalledWith(
-      'security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "/Users/alice/Library/Application Support/EasyDownload/certs/ca.crt"'
+      'security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "/Users/alice/.easydownload/certs/ca.crt"'
     )
+    wrapper.unmount()
+  })
+
+  it('uses ~/.easydownload/certs/ca.crt fallback path when certPath is empty on macOS', async () => {
+    vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('MacIntel')
+    mocks.app.InstallCert.mockRejectedValueOnce(new Error('keychain denied'))
+    mocks.app.GetCertStatus.mockResolvedValueOnce({
+      installed: false,
+      hasOrphan: false,
+      trustDomain: '',
+      certPath: '',
+    })
+    mocks.app.GetCertPath.mockResolvedValueOnce('')
+
+    const { wrapper } = mountWechat({ certInstalled: false, dontRemindCertWizard: false })
+    const installBtn = wrapper.findAll('button').find((b) => b.text().includes('安装 CA 证书'))
+    await installBtn!.trigger('click')
+    await flushPromises()
+
+    const copyCmdBtn = wrapper.findAll('button').find((b) => b.text().includes('复制手动安装命令'))
+    expect(copyCmdBtn).toBeDefined()
+    await copyCmdBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.runtime.ClipboardSetText).toHaveBeenCalledWith(
+      'security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "~/.easydownload/certs/ca.crt"'
+    )
+    wrapper.unmount()
+  })
+
+  it('hides macOS-only copy manual install command button on non-macOS platforms', async () => {
+    vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue('Win32')
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+    mocks.app.InstallCert.mockRejectedValueOnce(new Error('certutil failed'))
+    mocks.app.GetCertStatus.mockResolvedValueOnce({
+      installed: false,
+      hasOrphan: false,
+      trustDomain: '',
+      certPath: 'C:/Users/alice/.easydownload/certs/ca.crt',
+    })
+
+    const { wrapper } = mountWechat({ certInstalled: false, dontRemindCertWizard: false })
+    const installBtn = wrapper.findAll('button').find((b) => b.text().includes('安装 CA 证书'))
+    await installBtn!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.findAll('button').find((b) => b.text().includes('打开证书目录'))).toBeDefined()
+    expect(wrapper.findAll('button').find((b) => b.text().includes('复制手动安装命令'))).toBeUndefined()
     wrapper.unmount()
   })
 

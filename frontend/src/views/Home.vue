@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onDeactivated, ref } from 'vue'
+import { computed, nextTick, onDeactivated, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { NAlert, NButton, NModal, NSpin, NTooltip, useMessage } from 'naive-ui'
 import {
@@ -262,6 +262,23 @@ function handleYuanbaoLogin(status: YuanbaoAccountStatus) {
     void parseInput()
   }
 }
+
+watch(
+  [() => accounts.yuanbaoLoggedIn, () => accounts.yuanbaoLoginRevision],
+  ([loggedIn, revision], [prevLoggedIn, prevRevision]) => {
+    const newlyLoggedIn = loggedIn && !prevLoggedIn
+    const reloggedIn = loggedIn && revision !== prevRevision
+    if (
+      (newlyLoggedIn || reloggedIn) &&
+      activePlatform.value === 'wechat' &&
+      wechatItem.value?.requiresLogin &&
+      !loading.value &&
+      inputText.value.trim()
+    ) {
+      void parseInput()
+    }
+  }
+)
 
 function goToWechat() {
   showSupportedModal.value = false
@@ -611,6 +628,7 @@ function handleKeydown(e: KeyboardEvent) {
     <YuanbaoLogin
       v-if="WECHAT_YUANBAO_LINK_ENABLED"
       v-model:show="showYuanbaoLogin"
+      :force-relogin="Boolean(wechatItem?.authExpired)"
       @login="handleYuanbaoLogin"
       @logout="accounts.clearYuanbao()"
     />

@@ -86,7 +86,11 @@ const accountSummaryLabel = computed(() => {
   if (DOUYIN_CLI_COMMENTS_ENABLED && accounts.douyinReady) active.push('抖音')
   if (active.length > 1) return active.join(' · ')
   if (accounts.bilibiliLoggedIn) return accounts.bilibiliUser?.username || 'B站已连'
-  if (WECHAT_YUANBAO_LINK_ENABLED && accounts.yuanbaoLoggedIn) return '元宝已连'
+  if (WECHAT_YUANBAO_LINK_ENABLED && accounts.yuanbaoLoggedIn) {
+    return accounts.yuanbaoStatus?.maskedUserId
+      ? `元宝 ${accounts.yuanbaoStatus.maskedUserId}`
+      : '元宝已连'
+  }
   if (DOUYIN_CLI_COMMENTS_ENABLED && accounts.douyinReady) return accounts.douyinStatus?.nickname || '抖音已连'
   return '平台账号'
 })
