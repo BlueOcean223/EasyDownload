@@ -34,16 +34,18 @@ import {
   GetLogDir,
   GetLogSize,
   IsAdmin,
+  OpenCertDir,
   OpenLogDir,
   RestartAsAdmin,
   SetBilibiliSessData,
 } from '../../wailsjs/go/main/App'
 import { Environment } from '../../wailsjs/runtime/runtime'
-import type { BilibiliUserInfo, DouyinCLIStatus } from '@/types'
-import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
+import type { BilibiliUserInfo, DouyinCLIStatus, ProxyMode, YuanbaoAccountStatus } from '@/types'
+import { DOUYIN_CLI_COMMENTS_ENABLED, WECHAT_YUANBAO_LINK_ENABLED } from '@/utils/features'
 import { getErrorMessage, isPermissionError } from '@/utils/errors'
 import BilibiliLogin from '@/components/BilibiliLogin.vue'
 import DouyinLogin from '@/components/DouyinLogin.vue'
+import YuanbaoLogin from '@/components/YuanbaoLogin.vue'
 
 type SettingsSection = 'general' | 'accounts' | 'proxy' | 'system'
 
@@ -60,6 +62,7 @@ const installingFFmpeg = ref(false)
 const installingDouyinCLI = ref(false)
 const showBilibiliLogin = ref(false)
 const showDouyinLogin = ref(false)
+const showYuanbaoLogin = ref(false)
 const sessData = ref('')
 const savingSessData = ref(false)
 const resettingSessData = ref(false)
@@ -67,6 +70,7 @@ const logDir = ref('')
 const logSize = ref(0)
 const clearingLogs = ref(false)
 const upstreamProxyInput = ref('')
+const proxyModeValue = ref<ProxyMode>('global')
 const proxyDebug = ref(false)
 const closeAction = ref<'' | 'exit' | 'minimize'>('')
 const showAdminDialog = ref(false)
@@ -98,6 +102,7 @@ watch(
       upstreamProxyInput.value = snapshot.upstreamProxy || ''
     }
     lastSyncedUpstreamProxy = snapshot.upstreamProxy || ''
+    proxyModeValue.value = snapshot.proxyMode
     proxyDebug.value = snapshot.proxyDebug
     closeAction.value = snapshot.closeAction
   },
@@ -110,6 +115,33 @@ const closeActionOptions = [
   { label: '退出应用', value: 'exit' },
 ]
 
+const proxyModeOptions: { label: string; value: ProxyMode }[] = [
+  { label: '全局代理（自动继承已有上游代理）', value: 'global' },
+  { label: 'PAC 分流（仅代理视频号域名，兼容 TUN）', value: 'pac' },
+  { label: '仅监听本地端口（不改系统代理，零弹窗）', value: 'manual' },
+]
+
+const hasOrphanCert = computed(
+  () => !store.certInstalled && Boolean(store.certStatus?.hasOrphan)
+)
+
+const certTrustDomainLabel = computed(() => {
+  const domain = store.certStatus?.trustDomain
+  if (domain === 'user') return '用户钥匙串'
+  if (domain === 'admin' || domain === 'system') return '系统钥匙串'
+  return ''
+})
+
+const canUninstallOrCleanupCert = computed(
+  () => (store.certInstalled || hasOrphanCert.value) && !store.proxyRunning
+)
+
+watch(activeSection, (section) => {
+  if (section === 'proxy') {
+    void store.refreshCertStatus()
+  }
+})
+
 onMounted(async () => {
   try {
     platform.value = (await Environment()).platform
@@ -118,6 +150,7 @@ onMounted(async () => {
   }
 
   void accounts.refreshAll()
+  void store.refreshCertStatus()
 
   try {
     logDir.value = await GetLogDir()
@@ -174,10 +207,11 @@ async function uninstallCert() {
     message.warning('请先停止代理服务再卸载 CA 证书')
     return
   }
+  const wasOrphanCleanup = hasOrphanCert.value
   uninstalling.value = true
   try {
     await store.uninstallCertificate()
-    message.success('证书卸载成功')
+    message.success(wasOrphanCleanup ? '残留证书已清理' : '证书卸载成功')
   } catch (e) {
     const errorMsg = getErrorMessage(e, '证书卸载失败')
     const permissionError = isPermissionError(errorMsg)
@@ -251,6 +285,37 @@ function handleDouyinLogin(status: DouyinCLIStatus) {
 
 function handleDouyinLogout() {
   accounts.clearDouyinAuth()
+}
+
+function handleYuanbaoLogin(status: YuanbaoAccountStatus) {
+  accounts.setYuanbaoStatus(status)
+  showYuanbaoLogin.value = false
+}
+
+function handleYuanbaoLogout() {
+  accounts.clearYuanbao()
+}
+
+async function openCertDirectory() {
+  try {
+    await OpenCertDir()
+  } catch (e) {
+    message.error(getErrorMessage(e, '打开证书目录失败'))
+  }
+}
+
+async function handleProxyModeChange(mode: ProxyMode) {
+  try {
+    await store.updateSettings({ proxyMode: mode })
+    proxyModeValue.value = mode
+    message.success(
+      store.proxyRunning
+        ? '代理模式已保存，重启代理后生效'
+        : '代理接管模式已更新'
+    )
+  } catch (e) {
+    message.error(getErrorMessage(e, '更新代理模式失败'))
+  }
 }
 
 async function restartAsAdmin() {
@@ -706,6 +771,33 @@ async function clearLogs() {
                 </NButton>
               </div>
             </div>
+
+            <!-- Tencent Yuanbao Account Card -->
+            <div v-if="WECHAT_YUANBAO_LINK_ENABLED" class="ed-card p-5 space-y-3">
+              <div class="flex items-center justify-between gap-4 flex-wrap">
+                <div>
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-semibold">腾讯元宝（视频号免证书直下）</span>
+                    <NTag v-if="accounts.yuanbaoLoggedIn" type="success" size="tiny">已登录</NTag>
+                    <NTag v-else size="tiny">未登录</NTag>
+                  </div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    {{
+                      accounts.yuanbaoLoggedIn
+                        ? '已保存个人腾讯元宝凭据，支持首页粘贴 weixin.qq.com/sph/... 短链免证书直下'
+                        : '登录个人腾讯元宝账号（建议小号）后，可在首页直接下载视频号明文 MP4 / 图集 / BGM'
+                    }}
+                  </div>
+                </div>
+                <NButton
+                  size="small"
+                  :type="accounts.yuanbaoLoggedIn ? 'default' : 'primary'"
+                  @click="showYuanbaoLogin = true"
+                >
+                  {{ accounts.yuanbaoLoggedIn ? '管理元宝账号' : '登录腾讯元宝' }}
+                </NButton>
+              </div>
+            </div>
           </template>
 
           <!-- 3. WeChat Proxy & CA Certificate -->
@@ -714,20 +806,33 @@ async function clearLogs() {
             <div class="ed-card p-5 space-y-4">
               <div class="flex items-center justify-between gap-4 flex-wrap">
                 <div class="min-w-0">
-                  <div class="flex items-center gap-2">
+                  <div class="flex items-center gap-2 flex-wrap">
                     <span class="text-sm font-semibold">CA 根证书管理</span>
-                    <NTag :type="store.certInstalled ? 'success' : 'warning'" size="tiny">
-                      {{ store.certInstalled ? '已信任' : '未安装' }}
+                    <NTag v-if="store.certInstalled" type="success" size="tiny">已信任</NTag>
+                    <NTag v-if="store.certInstalled && certTrustDomainLabel" type="info" size="tiny">
+                      {{ certTrustDomainLabel }}
+                    </NTag>
+                    <NTag v-if="hasOrphanCert" type="warning" size="tiny">
+                      检测到未信任残留证书
+                    </NTag>
+                    <NTag v-else-if="!store.certInstalled" type="warning" size="tiny">
+                      未安装
                     </NTag>
                   </div>
                   <div
                     class="text-xs text-text-tertiary font-mono truncate mt-1"
-                    :title="store.appInfo?.certPath"
+                    :title="store.certStatus?.certPath || store.appInfo?.certPath"
                   >
-                    {{ store.appInfo?.certPath || '按需生成' }}
+                    {{ store.certStatus?.certPath || store.appInfo?.certPath || '按需生成' }}
                   </div>
                 </div>
                 <NSpace>
+                  <NButton size="small" quaternary @click="openCertDirectory">
+                    <template #icon>
+                      <FolderOpenOutline class="w-4 h-4" />
+                    </template>
+                    打开证书目录
+                  </NButton>
                   <NButton
                     type="primary"
                     size="small"
@@ -742,10 +847,10 @@ async function clearLogs() {
                     secondary
                     size="small"
                     :loading="uninstalling"
-                    :disabled="!store.certInstalled || store.proxyRunning"
+                    :disabled="!canUninstallOrCleanupCert"
                     @click="uninstallCert"
                   >
-                    卸载证书
+                    {{ hasOrphanCert ? '清理残留证书' : '卸载证书' }}
                   </NButton>
                 </NSpace>
               </div>
@@ -754,12 +859,28 @@ async function clearLogs() {
                 <template #icon>
                   <ShieldCheckmarkOutline class="w-4 h-4" />
                 </template>
-                仅用于「视频号」嗅探微信 HTTPS 流量。Windows 下需管理员权限；macOS 下会弹出系统授权框。
+                仅用于「视频号」嗅探微信 HTTPS 流量。Windows 下需管理员权限；macOS 下将弹出系统 Touch ID / 密码框以写入当前用户钥匙串信任（单次授权）。
               </NAlert>
             </div>
 
             <!-- Proxy Service Card -->
             <div class="ed-card divide-y divide-border">
+              <div class="p-5 flex items-center justify-between gap-4 flex-wrap">
+                <div>
+                  <div class="text-sm font-semibold">代理接管模式</div>
+                  <div class="text-xs text-text-secondary mt-0.5">
+                    选择启动视频号代理时对系统代理的接管方式
+                  </div>
+                </div>
+                <NSelect
+                  :value="proxyModeValue"
+                  :options="proxyModeOptions"
+                  size="small"
+                  style="width: 310px"
+                  @update:value="handleProxyModeChange"
+                />
+              </div>
+
               <div class="p-5 flex items-center justify-between gap-4">
                 <div>
                   <div class="text-sm font-semibold">代理监听端口</div>
@@ -969,6 +1090,13 @@ async function clearLogs() {
       v-model:show="showBilibiliLogin"
       @login="handleBilibiliLogin"
       @logout="handleBilibiliLogout"
+    />
+
+    <YuanbaoLogin
+      v-if="WECHAT_YUANBAO_LINK_ENABLED"
+      v-model:show="showYuanbaoLogin"
+      @login="handleYuanbaoLogin"
+      @logout="handleYuanbaoLogout"
     />
 
     <!-- 临时短路（有待观察）：douyin-open-cli 暂时移除了评论与用户资料命令，保留组件暂不挂载 -->

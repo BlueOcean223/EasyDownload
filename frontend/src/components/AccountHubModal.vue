@@ -6,13 +6,15 @@ import {
   LogInOutline,
   LogoTiktok,
   PersonCircleOutline,
+  SparklesOutline,
 } from '@vicons/ionicons5'
 import { useAccountsStore } from '@/stores/accounts'
-import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
-import type { BilibiliUserInfo, DouyinCLIStatus } from '@/types'
+import { DOUYIN_CLI_COMMENTS_ENABLED, WECHAT_YUANBAO_LINK_ENABLED } from '@/utils/features'
+import type { BilibiliUserInfo, DouyinCLIStatus, YuanbaoAccountStatus } from '@/types'
 import BilibiliIcon from '@/components/BilibiliIcon.vue'
 import BilibiliLogin from '@/components/BilibiliLogin.vue'
 import DouyinLogin from '@/components/DouyinLogin.vue'
+import YuanbaoLogin from '@/components/YuanbaoLogin.vue'
 import ProxiedImage from '@/components/ProxiedImage.vue'
 
 const props = defineProps<{
@@ -23,6 +25,7 @@ const emit = defineEmits<{
   (e: 'update:show', value: boolean): void
   (e: 'bilibili-login', info: BilibiliUserInfo): void
   (e: 'douyin-login', status: DouyinCLIStatus): void
+  (e: 'yuanbao-login', status: YuanbaoAccountStatus): void
 }>()
 
 const accounts = useAccountsStore()
@@ -30,6 +33,7 @@ const message = useMessage()
 
 const showBilibiliModal = ref(false)
 const showDouyinModal = ref(false)
+const showYuanbaoModal = ref(false)
 
 watch(
   () => props.show,
@@ -39,6 +43,7 @@ watch(
     } else {
       showBilibiliModal.value = false
       showDouyinModal.value = false
+      showYuanbaoModal.value = false
     }
   }
 )
@@ -62,6 +67,16 @@ function handleDouyinLogin(status: DouyinCLIStatus) {
 
 function handleDouyinLogout() {
   accounts.clearDouyinAuth()
+}
+
+function handleYuanbaoLogin(status: YuanbaoAccountStatus) {
+  accounts.setYuanbaoStatus(status)
+  showYuanbaoModal.value = false
+  emit('yuanbao-login', status)
+}
+
+function handleYuanbaoLogout() {
+  accounts.clearYuanbao()
 }
 </script>
 
@@ -129,6 +144,50 @@ function handleDouyinLogout() {
               <LogInOutline class="w-4 h-4" />
             </template>
             {{ accounts.bilibiliLoggedIn ? '管理' : '扫码登录' }}
+          </NButton>
+        </div>
+      </div>
+
+      <!-- Tencent Yuanbao Account Card (Zero-cert WeChat Channels Share Link) -->
+      <div v-if="WECHAT_YUANBAO_LINK_ENABLED" class="ed-inset p-4 flex flex-col gap-3">
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <div class="w-10 h-10 rounded-full overflow-hidden flex-shrink-0 flex items-center justify-center bg-[var(--plat-wechat-soft)] text-[var(--plat-wechat)]">
+              <SparklesOutline class="w-5 h-5" />
+            </div>
+
+            <div class="min-w-0">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-sm font-semibold truncate">
+                  腾讯元宝（视频号免证书直下）
+                </span>
+                <NTag v-if="accounts.yuanbaoLoggedIn" type="success" size="tiny">
+                  <template #icon>
+                    <CheckmarkCircleOutline class="w-3 h-3" />
+                  </template>
+                  已登录
+                </NTag>
+                <NTag v-else size="tiny">未登录</NTag>
+              </div>
+              <p class="text-xs text-text-secondary mt-0.5 truncate">
+                {{
+                  accounts.yuanbaoLoggedIn
+                    ? '凭据已存于系统凭据库，首页粘贴视频号短链即可免证书直下'
+                    : '登录个人腾讯元宝账号，免装 CA 证书直下视频号明文 MP4 / 图集 / BGM'
+                }}
+              </p>
+            </div>
+          </div>
+
+          <NButton
+            size="small"
+            :type="accounts.yuanbaoLoggedIn ? 'default' : 'primary'"
+            @click="showYuanbaoModal = true"
+          >
+            <template v-if="!accounts.yuanbaoLoggedIn" #icon>
+              <LogInOutline class="w-4 h-4" />
+            </template>
+            {{ accounts.yuanbaoLoggedIn ? '管理' : '登录' }}
           </NButton>
         </div>
       </div>
@@ -213,6 +272,13 @@ function handleDouyinLogout() {
       v-model:show="showBilibiliModal"
       @login="handleBilibiliLogin"
       @logout="handleBilibiliLogout"
+    />
+
+    <YuanbaoLogin
+      v-if="WECHAT_YUANBAO_LINK_ENABLED"
+      v-model:show="showYuanbaoModal"
+      @login="handleYuanbaoLogin"
+      @logout="handleYuanbaoLogout"
     />
 
     <!-- 临时短路（有待观察）：douyin-open-cli 暂时移除了评论与用户资料命令，保留组件暂不挂载 -->

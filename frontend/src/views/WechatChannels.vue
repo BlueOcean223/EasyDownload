@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
@@ -12,30 +13,50 @@ import {
   useMessage,
 } from 'naive-ui'
 import {
+  ArrowForwardOutline,
   CheckmarkCircleOutline,
+  CloseOutline,
   CloudDownloadOutline,
+  CopyOutline,
+  FolderOpenOutline,
+  KeyOutline,
   LockClosedOutline,
+  OpenOutline,
   PlayCircleOutline,
   PlayOutline,
   RadioOutline,
   SearchOutline,
   ShieldCheckmarkOutline,
+  SparklesOutline,
   StarOutline,
   StopOutline,
   TrashOutline,
 } from '@vicons/ionicons5'
 import { useAppStore } from '@/stores/app'
-import type { DetectedVideo } from '@/types'
-import { CanRestartAsAdmin, IsAdmin, RestartAsAdmin } from '../../wailsjs/go/main/App'
+import type { DetectedVideo, ProxyMode } from '@/types'
+import {
+  CanRestartAsAdmin,
+  DecryptWechatVideoFile,
+  GetCertPath,
+  IsAdmin,
+  OpenCertDir,
+  OpenFile,
+  RestartAsAdmin,
+  SelectEncryptedVideoFile,
+} from '../../wailsjs/go/main/App'
+import { ClipboardSetText } from '../../wailsjs/runtime/runtime'
 import ProxiedImage from '@/components/ProxiedImage.vue'
+import { WECHAT_YUANBAO_LINK_ENABLED } from '@/utils/features'
 import { getErrorMessage, isPermissionError } from '@/utils/errors'
 
+const router = useRouter()
 const store = useAppStore()
 const message = useMessage()
 
 const searchQuery = ref('')
 const downloading = ref<Set<string>>(new Set())
 const selectedQualities = reactive<Record<string, string>>({})
+const dismissCompanionBanner = ref(false)
 
 // On-demand MITM setup state (only shown when visiting WeChat Channels).
 // Latch onboarding open once shown so completing Step 1 (CA install) keeps Step 2
@@ -54,6 +75,19 @@ const togglingProxy = ref(false)
 const showAdminDialog = ref(false)
 const restartingAdmin = ref(false)
 
+// Proxy diagnostics polling state
+let diagTimer: number | null = null
+const proxyStartedAtMs = ref<number | null>(null)
+const proxyElapsedSec = ref(0)
+
+// Offline video decryption modal state
+const showDecryptModal = ref(false)
+const decryptFilePath = ref('')
+const decryptDecodeKey = ref('')
+const decrypting = ref(false)
+const decryptError = ref('')
+const decryptedOutputPath = ref('')
+
 const showMitmOnboarding = computed(() => {
   if (forceShowGuide.value) return true
   if (store.proxyRunning || store.detectedVideos.length > 0) return false
@@ -61,7 +95,134 @@ const showMitmOnboarding = computed(() => {
   return onboardingLatched.value || !store.certInstalled
 })
 
-const proxyPort = computed(() => store.settings?.proxyPort || 8899)
+const proxyPort = computed(() => store.proxyDiagnostics?.proxyPort || store.settings?.proxyPort || 8899)
+
+const activeProxyMode = computed<ProxyMode>(
+  () => store.proxyDiagnostics?.proxyMode || store.proxyMode || 'global'
+)
+
+const activeProxyModeLabel = computed(() => {
+  switch (activeProxyMode.value) {
+    case 'pac':
+      return 'PAC 分流'
+    case 'manual':
+      return '仅监听'
+    default:
+      return '全局代理'
+  }
+})
+
+const diagConnectTotal = computed(() => store.proxyDiagnostics?.connectTotal ?? 0)
+const diagPingsReceived = computed(() => store.proxyDiagnostics?.pingsReceived ?? 0)
+const diagJsInjected = computed(() => store.proxyDiagnostics?.jsInjected ?? 0)
+const diagTlsErrors = computed(() => store.proxyDiagnostics?.tlsHandshakeErrors ?? 0)
+const diagLiveSkipped = computed(() => store.proxyDiagnostics?.liveSkippedCount ?? 0)
+const diagAutoUpstream = computed(() => store.proxyDiagnostics?.autoChainedUpstream || '')
+
+const stepTrafficOk = computed(() => diagConnectTotal.value > 0)
+const stepInjectOk = computed(() => diagPingsReceived.value > 0 || diagJsInjected.value > 0)
+const stepCapturedOk = computed(() => store.detectedVideos.length > 0)
+
+const contextualDiagnostic = computed<{
+  type: 'warning' | 'info'
+  text: string
+  showHomeJump?: boolean
+} | null>(() => {
+  if (!store.proxyRunning) return null
+  if (diagConnectTotal.value > 0 && diagTlsErrors.value > 0) {
+    return {
+      type: 'warning',
+      text: `检测到 ${diagTlsErrors.value} 次 TLS 握手失败，请确认本地 CA 根证书已信任，或完全退出并重启微信 PC 端后再试。`,
+    }
+  }
+  if (proxyElapsedSec.value >= 10 && diagConnectTotal.value === 0) {
+    return {
+      type: 'warning',
+      text: `代理已运行超过 10 秒但尚未收到流量。如开启了 Clash TUN 模式、Windows PAC 冲突或处于「仅监听」模式，请确认微信流量已路由至 127.0.0.1:${proxyPort.value}，或切换代理模式。`,
+      showHomeJump: WECHAT_YUANBAO_LINK_ENABLED,
+    }
+  }
+  if (
+    proxyElapsedSec.value >= 10 &&
+    diagConnectTotal.value > 0 &&
+    diagPingsReceived.value === 0 &&
+    store.detectedVideos.length === 0
+  ) {
+    return {
+      type: 'warning',
+      text: '已收到微信流量但未检测到页面注入回传。可尝试清理微信视频号缓存后重进，或因微信 4.2 LiteApp 灰度暂不支持注入——建议直接复制分享链接去「首页」免证书直下！',
+      showHomeJump: WECHAT_YUANBAO_LINK_ENABLED,
+    }
+  }
+  return null
+})
+
+function startDiagnosticsPolling() {
+  stopDiagnosticsPolling()
+  if (!store.proxyRunning) return
+  if (proxyStartedAtMs.value === null) {
+    proxyStartedAtMs.value = Date.now()
+    proxyElapsedSec.value = 0
+  }
+  void store.refreshProxyDiagnostics()
+  diagTimer = window.setInterval(() => {
+    if (!store.proxyRunning) {
+      stopDiagnosticsPolling()
+      return
+    }
+    if (proxyStartedAtMs.value !== null) {
+      proxyElapsedSec.value = Math.floor((Date.now() - proxyStartedAtMs.value) / 1000)
+    }
+    void store.refreshProxyDiagnostics()
+  }, 2000)
+}
+
+function stopDiagnosticsPolling() {
+  if (diagTimer !== null) {
+    window.clearInterval(diagTimer)
+    diagTimer = null
+  }
+}
+
+watch(
+  () => store.proxyRunning,
+  (running) => {
+    if (running) {
+      proxyStartedAtMs.value = Date.now()
+      proxyElapsedSec.value = 0
+      startDiagnosticsPolling()
+    } else {
+      stopDiagnosticsPolling()
+      proxyStartedAtMs.value = null
+      proxyElapsedSec.value = 0
+    }
+  },
+  { immediate: true }
+)
+
+onMounted(() => {
+  if (store.proxyRunning) {
+    startDiagnosticsPolling()
+  }
+})
+
+onActivated(() => {
+  if (store.proxyRunning) {
+    startDiagnosticsPolling()
+  }
+})
+
+onDeactivated(() => {
+  stopDiagnosticsPolling()
+})
+
+onUnmounted(() => {
+  stopDiagnosticsPolling()
+})
+
+function goToHomeLinkMode() {
+  void router?.push({ name: 'Home' })
+}
 
 function getQualityOptions(video: DetectedVideo) {
   return video.candidates.map((candidate) => ({
@@ -147,6 +308,42 @@ function formatDuration(ms?: number) {
   return `${minutes}:${seconds.toString().padStart(2, '0')}`
 }
 
+async function openCertDirectory() {
+  try {
+    await OpenCertDir()
+  } catch (e) {
+    message.error(getErrorMessage(e, '打开证书目录失败'))
+  }
+}
+
+async function copyManualInstallCommand() {
+  let certPath = store.certStatus?.certPath || store.appInfo?.certPath || ''
+  if (!certPath) {
+    try {
+      certPath = await GetCertPath()
+    } catch {
+      certPath = ''
+    }
+  }
+  const safePath = certPath || '~/Library/Application Support/EasyDownload/certs/ca.crt'
+  const cmd = `security add-trusted-cert -r trustRoot -k ~/Library/Keychains/login.keychain-db "${safePath}"`
+  try {
+    await ClipboardSetText(cmd)
+    message.success('已复制手动安装命令到剪贴板')
+  } catch {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cmd)
+        message.success('已复制手动安装命令到剪贴板')
+        return
+      }
+    } catch {
+      // Fall through to error message
+    }
+    message.error('复制失败，请手动查看证书目录')
+  }
+}
+
 async function installCertificate() {
   installingCert.value = true
   certError.value = ''
@@ -154,7 +351,7 @@ async function installCertificate() {
     await store.installCertificate()
     // Keep onboarding open so the user can proceed directly to Step 2 (Start Proxy).
     onboardingLatched.value = true
-    message.success('CA 证书安装成功')
+    message.success('CA 证书安装成功；如微信客户端已打开且未捕获，请重启微信使证书生效')
   } catch (e) {
     const errorMsg = getErrorMessage(e, '证书安装失败')
     const permissionError = isPermissionError(errorMsg)
@@ -268,10 +465,93 @@ async function clearAll() {
     message.error(getErrorMessage(e, '清空列表失败'))
   }
 }
+
+// Offline decryptor handlers
+function openDecryptModal() {
+  decryptError.value = ''
+  decryptedOutputPath.value = ''
+  showDecryptModal.value = true
+}
+
+async function chooseEncryptedFile() {
+  decryptError.value = ''
+  try {
+    const selected = await SelectEncryptedVideoFile()
+    if (selected) {
+      decryptFilePath.value = selected
+      decryptedOutputPath.value = ''
+    }
+  } catch (e) {
+    decryptError.value = getErrorMessage(e, '选择文件失败')
+  }
+}
+
+async function startOfflineDecrypt() {
+  const filePath = decryptFilePath.value.trim()
+  const key = decryptDecodeKey.value.trim()
+  if (!filePath || !key) {
+    decryptError.value = '请选择加密视频文件并填写 decodeKey'
+    return
+  }
+  decrypting.value = true
+  decryptError.value = ''
+  decryptedOutputPath.value = ''
+  try {
+    const outputPath = await DecryptWechatVideoFile(filePath, key)
+    decryptedOutputPath.value = outputPath
+    message.success('视频解密完成')
+  } catch (e) {
+    decryptError.value = getErrorMessage(e, '视频解密失败')
+  } finally {
+    decrypting.value = false
+  }
+}
+
+async function openDecryptedFile() {
+  if (!decryptedOutputPath.value) return
+  try {
+    await OpenFile(decryptedOutputPath.value)
+  } catch (e) {
+    message.error(getErrorMessage(e, '打开解密文件失败'))
+  }
+}
 </script>
 
 <template>
   <div class="wechat-page h-full flex flex-col overflow-hidden">
+    <!-- Companion Share-Link Banner (Dismissible for Session) -->
+    <div
+      v-if="WECHAT_YUANBAO_LINK_ENABLED && !dismissCompanionBanner"
+      class="flex-shrink-0 px-6 py-2.5 bg-[var(--plat-wechat-soft)] border-b border-border"
+    >
+      <div class="max-w-[1040px] mx-auto flex items-center justify-between gap-3 flex-wrap">
+        <div class="flex items-center gap-2 text-xs text-text-primary min-w-0">
+          <SparklesOutline class="w-4 h-4 flex-shrink-0 text-[var(--plat-wechat)]" />
+          <span>
+            不想安装证书、与代理冲突，或微信 4.2 捕获不到？可复制
+            <code class="font-mono font-semibold">weixin.qq.com/sph/...</code>
+            分享链接直接在「首页」免证书直下
+          </span>
+        </div>
+        <div class="flex items-center gap-1.5 flex-shrink-0">
+          <NButton size="tiny" type="primary" @click="goToHomeLinkMode">
+            去首页粘贴链接
+            <template #icon>
+              <ArrowForwardOutline class="w-3.5 h-3.5" />
+            </template>
+          </NButton>
+          <button
+            type="button"
+            class="w-6 h-6 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-black/10 border-0 bg-transparent cursor-pointer"
+            aria-label="关闭提示"
+            @click="dismissCompanionBanner = true"
+          >
+            <CloseOutline class="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- First-Visit On-Demand MITM Onboarding View -->
     <div v-if="showMitmOnboarding" class="flex-1 min-h-0 overflow-y-auto px-6 py-8">
       <div class="max-w-[780px] mx-auto space-y-5">
@@ -302,7 +582,23 @@ async function clearAll() {
           </div>
 
           <NAlert v-if="certError" type="error" :show-icon="true" :bordered="false">
-            {{ certError }}
+            <div class="space-y-2.5">
+              <div>{{ certError }}</div>
+              <div class="flex items-center gap-2 flex-wrap">
+                <NButton size="tiny" @click="openCertDirectory">
+                  <template #icon>
+                    <FolderOpenOutline class="w-3.5 h-3.5" />
+                  </template>
+                  打开证书目录
+                </NButton>
+                <NButton size="tiny" @click="copyManualInstallCommand">
+                  <template #icon>
+                    <CopyOutline class="w-3.5 h-3.5" />
+                  </template>
+                  复制手动安装命令
+                </NButton>
+              </div>
+            </div>
           </NAlert>
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -321,7 +617,10 @@ async function clearAll() {
                 </div>
                 <h3 class="text-sm font-semibold mb-1">安装本地 CA 根证书</h3>
                 <p class="text-xs text-text-secondary leading-relaxed">
-                  Windows 下需管理员授权（支持一键提权重启）；macOS 下会弹出系统密码框以写入钥匙串信任。
+                  Windows 下需管理员授权（支持一键提权重启）；macOS 下将弹出系统 Touch ID / 密码框以写入当前用户钥匙串信任（单次授权）。
+                </p>
+                <p v-if="store.certInstalled" class="text-xs text-[var(--plat-wechat)] mt-2">
+                  如微信客户端已打开且未捕获，请重启微信使证书生效。
                 </p>
               </div>
 
@@ -369,7 +668,7 @@ async function clearAll() {
           </div>
 
           <div class="pt-4 border-t border-border flex items-center justify-between gap-3 flex-wrap text-xs text-text-tertiary">
-            <span>也可随时在「设置 → 视频号代理与证书」中卸载证书或配置上游代理链。</span>
+            <span>也可随时在「设置 → 视频号代理与证书」中卸载证书或切换代理模式。</span>
             <div class="flex items-center gap-2">
               <NButton size="small" quaternary @click="skipGuideForSession">
                 暂时跳过
@@ -387,88 +686,162 @@ async function clearAll() {
     <template v-else>
       <!-- Header Control Bar -->
       <div class="flex-shrink-0 px-6 py-4 bg-chrome/60 border-b border-border">
-        <div class="max-w-[1040px] mx-auto flex items-center justify-between gap-4 flex-wrap">
-          <div class="flex items-center gap-3 flex-wrap">
-            <div
-              class="w-9 h-9 rounded-[10px] flex items-center justify-center flex-shrink-0"
-              :class="store.proxyRunning ? 'bg-[var(--plat-wechat-soft)] text-[var(--plat-wechat)]' : 'bg-surface-2 text-text-secondary'"
-            >
-              <RadioOutline class="w-5 h-5" />
+        <div class="max-w-[1040px] mx-auto space-y-3">
+          <div class="flex items-center justify-between gap-4 flex-wrap">
+            <div class="flex items-center gap-3 flex-wrap">
+              <div
+                class="w-9 h-9 rounded-[10px] flex items-center justify-center flex-shrink-0"
+                :class="store.proxyRunning ? 'bg-[var(--plat-wechat-soft)] text-[var(--plat-wechat)]' : 'bg-surface-2 text-text-secondary'"
+              >
+                <RadioOutline class="w-5 h-5" />
+              </div>
+
+              <div>
+                <div class="flex items-center gap-2 flex-wrap">
+                  <h2 class="text-[15px] font-semibold">视频号嗅探</h2>
+                  <span
+                    class="ed-pill"
+                    :class="store.proxyRunning ? 'ed-pill-success' : ''"
+                  >
+                    <span v-if="store.proxyRunning" class="ed-pulse-dot" />
+                    {{ store.proxyRunning ? `监听 :${proxyPort}` : '代理未启动' }}
+                  </span>
+
+                  <button
+                    v-if="!store.certInstalled"
+                    type="button"
+                    class="ed-pill ed-pill-warning border-0 cursor-pointer hover:opacity-90"
+                    @click="forceShowGuide = true"
+                  >
+                    未安装证书 · 点击配置
+                  </button>
+                </div>
+                <p class="text-xs text-text-secondary mt-0.5">
+                  {{
+                    store.proxyRunning
+                      ? '正在监听微信 PC 端视频号流量，播放即自动捕获'
+                      : '启动本地代理后打开电脑版微信浏览视频号，用完可随时关闭'
+                  }}
+                </p>
+              </div>
             </div>
 
-            <div>
-              <div class="flex items-center gap-2 flex-wrap">
-                <h2 class="text-[15px] font-semibold">视频号嗅探</h2>
-                <span
-                  class="ed-pill"
-                  :class="store.proxyRunning ? 'ed-pill-success' : ''"
-                >
-                  <span v-if="store.proxyRunning" class="ed-pulse-dot" />
-                  {{ store.proxyRunning ? `监听 :${proxyPort}` : '代理未启动' }}
-                </span>
+            <div class="flex items-center gap-2 flex-wrap">
+              <NInput
+                v-model:value="searchQuery"
+                placeholder="搜索已捕获视频..."
+                clearable
+                size="small"
+                style="width: 184px"
+              >
+                <template #prefix>
+                  <SearchOutline class="w-4 h-4 text-text-tertiary" />
+                </template>
+              </NInput>
 
-                <button
-                  v-if="!store.certInstalled"
-                  type="button"
-                  class="ed-pill ed-pill-warning border-0 cursor-pointer hover:opacity-90"
-                  @click="forceShowGuide = true"
-                >
-                  未安装证书 · 点击配置
-                </button>
-              </div>
-              <p class="text-xs text-text-secondary mt-0.5">
-                {{
-                  store.proxyRunning
-                    ? '正在监听微信 PC 端视频号流量，播放即自动捕获'
-                    : '启动本地代理后打开电脑版微信浏览视频号，用完可随时关闭'
-                }}
-              </p>
+              <NButton size="small" quaternary @click="openDecryptModal">
+                <template #icon>
+                  <KeyOutline class="w-4 h-4" />
+                </template>
+                本地解密
+              </NButton>
+
+              <NTooltip>
+                <template #trigger>
+                  <NButton
+                    size="small"
+                    quaternary
+                    :disabled="store.detectedVideos.length === 0"
+                    @click="clearAll"
+                  >
+                    <template #icon>
+                      <TrashOutline class="w-4 h-4" />
+                    </template>
+                  </NButton>
+                </template>
+                清空列表
+              </NTooltip>
+
+              <NButton
+                size="small"
+                :type="store.proxyRunning ? 'error' : 'primary'"
+                :secondary="store.proxyRunning"
+                :loading="togglingProxy"
+                @click="toggleProxy"
+              >
+                <template #icon>
+                  <NSpin v-if="togglingProxy" :size="14" />
+                  <StopOutline v-else-if="store.proxyRunning" class="w-4 h-4" />
+                  <PlayOutline v-else class="w-4 h-4" />
+                </template>
+                {{ store.proxyRunning ? '停止代理' : '启动代理' }}
+              </NButton>
             </div>
           </div>
 
-          <div class="flex items-center gap-2.5 flex-wrap">
-            <NInput
-              v-model:value="searchQuery"
-              placeholder="搜索已捕获视频..."
-              clearable
-              size="small"
-              style="width: 196px"
-            >
-              <template #prefix>
-                <SearchOutline class="w-4 h-4 text-text-tertiary" />
-              </template>
-            </NInput>
+          <!-- Live 3-Step Proxy Health Diagnostics Strip -->
+          <div
+            v-if="store.proxyRunning"
+            class="ed-inset px-3.5 py-2.5 space-y-2.5"
+            data-testid="proxy-diagnostics-strip"
+          >
+            <div class="flex items-center justify-between gap-3 flex-wrap">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="ed-pill font-semibold">{{ activeProxyModeLabel }}</span>
+                <span v-if="diagAutoUpstream" class="ed-pill font-mono text-[11px]">
+                  自动上游: {{ diagAutoUpstream }}
+                </span>
+                <span v-if="diagLiveSkipped > 0" class="ed-pill text-[11px]">
+                  已跳过 {{ diagLiveSkipped }} 条直播流
+                </span>
+              </div>
 
-            <NTooltip>
-              <template #trigger>
-                <NButton
-                  size="small"
-                  quaternary
-                  :disabled="store.detectedVideos.length === 0"
-                  @click="clearAll"
+              <!-- 3-Step Health Pipeline -->
+              <div class="flex items-center gap-2 flex-wrap text-xs">
+                <span
+                  class="ed-pill tabular-nums"
+                  :class="stepTrafficOk ? 'ed-pill-success' : ''"
                 >
-                  <template #icon>
-                    <TrashOutline class="w-4 h-4" />
-                  </template>
-                </NButton>
-              </template>
-              清空列表
-            </NTooltip>
+                  <CheckmarkCircleOutline v-if="stepTrafficOk" class="w-3.5 h-3.5" />
+                  ① 代理收到流量{{ stepTrafficOk ? ` (${diagConnectTotal})` : '' }}
+                </span>
+                <span class="text-text-tertiary">→</span>
+                <span
+                  class="ed-pill tabular-nums"
+                  :class="stepInjectOk ? 'ed-pill-success' : ''"
+                >
+                  <CheckmarkCircleOutline v-if="stepInjectOk" class="w-3.5 h-3.5" />
+                  ② 页面注入成功{{ stepInjectOk ? ` (${diagPingsReceived || diagJsInjected})` : '' }}
+                </span>
+                <span class="text-text-tertiary">→</span>
+                <span
+                  class="ed-pill tabular-nums"
+                  :class="stepCapturedOk ? 'ed-pill-success' : ''"
+                >
+                  <CheckmarkCircleOutline v-if="stepCapturedOk" class="w-3.5 h-3.5" />
+                  ③ 已捕获视频{{ stepCapturedOk ? ` (${store.detectedVideos.length})` : '' }}
+                </span>
+              </div>
+            </div>
 
-            <NButton
-              size="small"
-              :type="store.proxyRunning ? 'error' : 'primary'"
-              :secondary="store.proxyRunning"
-              :loading="togglingProxy"
-              @click="toggleProxy"
+            <NAlert
+              v-if="contextualDiagnostic"
+              :type="contextualDiagnostic.type"
+              :bordered="false"
+              :show-icon="true"
             >
-              <template #icon>
-                <NSpin v-if="togglingProxy" :size="14" />
-                <StopOutline v-else-if="store.proxyRunning" class="w-4 h-4" />
-                <PlayOutline v-else class="w-4 h-4" />
-              </template>
-              {{ store.proxyRunning ? '停止代理' : '启动代理' }}
-            </NButton>
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <span class="text-xs leading-relaxed">{{ contextualDiagnostic.text }}</span>
+                <NButton
+                  v-if="contextualDiagnostic.showHomeJump"
+                  size="tiny"
+                  type="primary"
+                  @click="goToHomeLinkMode"
+                >
+                  去首页粘贴链接
+                </NButton>
+              </div>
+            </NAlert>
           </div>
         </div>
       </div>
@@ -641,6 +1014,88 @@ async function clearAll() {
         </div>
       </div>
     </template>
+
+    <!-- Offline Video Decryption Modal -->
+    <NModal
+      v-model:show="showDecryptModal"
+      preset="card"
+      style="width: 500px"
+      title="微信视频号本地解密工具"
+      :mask-closable="true"
+    >
+      <div class="space-y-4">
+        <p class="text-xs text-text-secondary leading-relaxed">
+          对已下载到本地但仍加密的视频号 MP4 文件执行离线解密，生成新的明文文件（不会覆盖原文件）。
+        </p>
+
+        <div class="space-y-2">
+          <div class="text-xs font-medium text-text-primary">加密视频文件</div>
+          <div class="flex gap-2">
+            <NInput
+              v-model:value="decryptFilePath"
+              size="small"
+              placeholder="点击右侧按钮选择加密视频文件..."
+              class="flex-1"
+            />
+            <NButton size="small" @click="chooseEncryptedFile">
+              <template #icon>
+                <FolderOpenOutline class="w-4 h-4" />
+              </template>
+              选择文件
+            </NButton>
+          </div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="text-xs font-medium text-text-primary">解密密钥 (decodeKey)</div>
+          <NInput
+            v-model:value="decryptDecodeKey"
+            size="small"
+            clearable
+            placeholder="请输入纯数字 decodeKey"
+          />
+        </div>
+
+        <NAlert v-if="decryptError" type="error" :bordered="false" :show-icon="true">
+          {{ decryptError }}
+        </NAlert>
+
+        <div v-if="decryptedOutputPath" class="ed-inset p-3.5 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <span class="ed-pill ed-pill-success">
+              <CheckmarkCircleOutline class="w-3.5 h-3.5" />
+              解密成功
+            </span>
+            <NButton size="tiny" type="primary" @click="openDecryptedFile">
+              <template #icon>
+                <OpenOutline class="w-3.5 h-3.5" />
+              </template>
+              打开文件
+            </NButton>
+          </div>
+          <div class="text-xs font-mono text-text-secondary break-all">
+            {{ decryptedOutputPath }}
+          </div>
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <NButton @click="showDecryptModal = false">关闭</NButton>
+          <NButton
+            type="primary"
+            :loading="decrypting"
+            :disabled="!decryptFilePath.trim() || !decryptDecodeKey.trim()"
+            @click="startOfflineDecrypt"
+          >
+            <template #icon>
+              <KeyOutline class="w-4 h-4" />
+            </template>
+            开始解密
+          </NButton>
+        </div>
+      </template>
+    </NModal>
 
     <!-- Windows Admin Restart Dialog -->
     <NModal

@@ -131,6 +131,7 @@ describe('useUpdaterStore', () => {
     mocks.app.UpdateSettings.mockResolvedValue({
       settings: {
         proxyPort: 8899,
+        proxyMode: 'global',
         apiPort: 18899,
         downloadDir: '/tmp/dl',
         maxConcurrent: 3,

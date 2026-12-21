@@ -27,7 +27,7 @@ import {
 import { useAppStore } from '@/stores/app'
 import { useAccountsStore } from '@/stores/accounts'
 import { useUpdaterStore } from '@/stores/updater'
-import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
+import { DOUYIN_CLI_COMMENTS_ENABLED, WECHAT_YUANBAO_LINK_ENABLED } from '@/utils/features'
 import { darkThemeOverrides, lightThemeOverrides } from '@/theme/naive'
 import AccountHubModal from '@/components/AccountHubModal.vue'
 import CloseConfirmDialog from '@/components/CloseConfirmDialog.vue'
@@ -80,9 +80,13 @@ const navItems = computed(() => [
 ])
 
 const accountSummaryLabel = computed(() => {
-  // 临时短路（有待观察）：douyin-open-cli 暂时移除了核心命令，顶栏账号摘要暂不显示抖音状态。
-  if (DOUYIN_CLI_COMMENTS_ENABLED && accounts.bilibiliLoggedIn && accounts.douyinReady) return 'B站 · 抖音'
+  const active: string[] = []
+  if (accounts.bilibiliLoggedIn) active.push('B站')
+  if (WECHAT_YUANBAO_LINK_ENABLED && accounts.yuanbaoLoggedIn) active.push('元宝')
+  if (DOUYIN_CLI_COMMENTS_ENABLED && accounts.douyinReady) active.push('抖音')
+  if (active.length > 1) return active.join(' · ')
   if (accounts.bilibiliLoggedIn) return accounts.bilibiliUser?.username || 'B站已连'
+  if (WECHAT_YUANBAO_LINK_ENABLED && accounts.yuanbaoLoggedIn) return '元宝已连'
   if (DOUYIN_CLI_COMMENTS_ENABLED && accounts.douyinReady) return accounts.douyinStatus?.nickname || '抖音已连'
   return '平台账号'
 })
@@ -456,6 +460,12 @@ onUnmounted(() => {
                         :class="accounts.bilibiliLoggedIn ? 'is-bili' : 'is-off'"
                         title="B站"
                       />
+                      <span
+                        v-if="WECHAT_YUANBAO_LINK_ENABLED"
+                        class="status-pip"
+                        :class="accounts.yuanbaoLoggedIn ? 'is-wechat' : 'is-off'"
+                        title="腾讯元宝（视频号直下）"
+                      />
                       <!-- 临时短路（有待观察）：抖音官方 douyin-open-cli 暂时移除了评论等命令，隐藏抖音状态点 -->
                       <span
                         v-if="DOUYIN_CLI_COMMENTS_ENABLED"
@@ -467,7 +477,13 @@ onUnmounted(() => {
                     <span class="max-w-[96px] truncate hidden sm:inline">{{ accountSummaryLabel }}</span>
                   </button>
                 </template>
-                {{ DOUYIN_CLI_COMMENTS_ENABLED ? '管理 B站账号 与 抖音 CLI 授权状态' : '管理 B站账号登录状态' }}
+                {{
+                  WECHAT_YUANBAO_LINK_ENABLED
+                    ? '管理 B站账号 与 腾讯元宝（视频号直下）登录状态'
+                    : DOUYIN_CLI_COMMENTS_ENABLED
+                      ? '管理 B站账号 与 抖音 CLI 授权状态'
+                      : '管理 B站账号登录状态'
+                }}
               </NTooltip>
 
               <NTooltip>
@@ -621,6 +637,11 @@ onUnmounted(() => {
 .status-pip.is-douyin {
   background: var(--plat-douyin);
   box-shadow: 0 0 6px var(--plat-douyin-soft);
+}
+
+.status-pip.is-wechat {
+  background: var(--plat-wechat);
+  box-shadow: 0 0 6px var(--plat-wechat-soft);
 }
 
 .status-pip.is-off {

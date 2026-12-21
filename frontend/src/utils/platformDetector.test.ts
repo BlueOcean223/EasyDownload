@@ -26,9 +26,36 @@ describe('detectLinkPlatform', () => {
     expect(detectLinkPlatform('66a9f1c2000000001e034b92').platform).toBe('xiaohongshu')
   })
 
-  it('returns null platform for empty or unsupported inputs', () => {
-    expect(detectLinkPlatform('').platform).toBeNull()
+  it('detects WeChat Channels share short links, preview URLs, share texts, and bare hostnames', () => {
+    const shortLink = detectLinkPlatform('https://weixin.qq.com/sph/AbCd1234Ef')
+    expect(shortLink.platform).toBe('wechat')
+    expect(shortLink.label).toBe('视频号')
+    expect(shortLink.hint).toContain('weixin.qq.com/sph/')
+
+    expect(
+      detectLinkPlatform('https://channels.weixin.qq.com/finder-preview/pages/sph?id=AbCd1234Ef').platform
+    ).toBe('wechat')
+    expect(
+      detectLinkPlatform('分享一个精彩视频号：https://weixin.qq.com/sph/AbCd1234Ef，快来观看！').platform
+    ).toBe('wechat')
+    expect(
+      detectLinkPlatform('点击观看https://weixin.qq.com/sph/AbCd1234Ef好精彩').platform
+    ).toBe('wechat')
+    expect(detectLinkPlatform('weixin.qq.com/sph/AbCd1234Ef').platform).toBe('wechat')
+    expect(detectLinkPlatform('channels.weixin.qq.com/finder-preview/pages/sph?id=AbCd1234Ef').platform).toBe('wechat')
+  })
+
+  it('returns null platform for empty, non-share weixin URLs, or unsupported inputs', () => {
+    const empty = detectLinkPlatform('')
+    expect(empty.platform).toBeNull()
+    expect(empty.hint).toContain('视频号')
+
     expect(detectLinkPlatform('   ').platform).toBeNull()
-    expect(detectLinkPlatform('https://example.com/hello').platform).toBeNull()
+    expect(detectLinkPlatform('https://weixin.qq.com/cgi-bin/readtemplate').platform).toBeNull()
+    expect(detectLinkPlatform('https://channels.weixin.qq.com/platform').platform).toBeNull()
+
+    const unknown = detectLinkPlatform('https://example.com/hello')
+    expect(unknown.platform).toBeNull()
+    expect(unknown.hint).toContain('视频号')
   })
 })

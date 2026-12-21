@@ -254,8 +254,103 @@ export interface AppRuntimeInfo {
   douyinCliAvailable: boolean
 }
 
+export type ProxyMode = 'global' | 'pac' | 'manual'
+
+export type CertTrustDomain = 'user' | 'admin' | 'system' | ''
+
+export interface CertStatus {
+  installed: boolean
+  hasOrphan: boolean
+  trustDomain: CertTrustDomain
+  certPath: string
+}
+
+export interface ProxyDiagnostics {
+  running: boolean
+  proxyMode: ProxyMode
+  proxyPort: number
+  effectiveUpstream: string
+  autoChainedUpstream: string
+  connectTotal: number
+  mitmDomainsSeen: number
+  tlsHandshakeErrors: number
+  htmlRewritten: number
+  jsInjected: number
+  pingsReceived: number
+  lastPingAt: string
+  liveSkippedCount: number
+}
+
+export interface YuanbaoAccountStatus {
+  loggedIn: boolean
+  hasCookie: boolean
+  chromeAvailable: boolean
+  chromePath: string
+}
+
+export type YuanbaoQRStatus = 'loading' | 'ready' | 'scanned' | 'confirmed' | 'expired' | 'error'
+
+export interface YuanbaoQRSession {
+  sessionId: string
+  status: YuanbaoQRStatus | string
+  qrDataUrl?: string
+  message?: string
+}
+
+export interface WechatShareVideoOption {
+  id: string
+  label: string
+  codec: string
+  url: string
+  width: number
+  height: number
+  durationMs: number
+  sizeBytes: number
+}
+
+export interface WechatShareImage {
+  index: number
+  url: string
+  width: number
+  height: number
+}
+
+export interface WechatShareBGM {
+  title: string
+  author: string
+  url: string
+}
+
+export interface WechatShareInfo {
+  shortId: string
+  exportId: string
+  title: string
+  author: string
+  authorAvatar: string
+  coverUrl: string
+  publishTime: number
+  likeCount: number
+  commentCount: number
+  favCount: number
+  forwardCount: number
+  mediaType: number
+  requiresLogin: boolean
+  authExpired: boolean
+  videos: WechatShareVideoOption[]
+  images: WechatShareImage[]
+  bgm?: WechatShareBGM
+}
+
+export interface WechatShareDownloadRequest {
+  shortId: string
+  mediaKind: 'video' | 'images' | 'audio'
+  videoOptionId?: string
+  imageIndices?: number[]
+}
+
 export interface SettingsSnapshot {
   proxyPort: number
+  proxyMode: ProxyMode
   apiPort: number
   downloadDir: string
   maxConcurrent: number
@@ -276,6 +371,7 @@ export interface SettingsSnapshot {
 
 export interface SettingsPatch {
   proxyPort?: number
+  proxyMode?: ProxyMode
   apiPort?: number
   downloadDir?: string
   maxConcurrent?: number

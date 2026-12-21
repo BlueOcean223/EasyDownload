@@ -4,7 +4,14 @@ import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import HomeView from './Home.vue'
-import type { BilibiliVideo, DouyinCLIStatus, DouyinCommentScanResult, DouyinItem, XHSItem } from '@/types'
+import type {
+  BilibiliVideo,
+  DouyinCLIStatus,
+  DouyinCommentScanResult,
+  DouyinItem,
+  WechatShareInfo,
+  XHSItem,
+} from '@/types'
 
 const mocks = vi.hoisted(() => {
   const listeners = new Map<string, Array<(...args: any[]) => void>>()
@@ -33,6 +40,9 @@ const mocks = vi.hoisted(() => {
       DownloadDouyinCommentImages: vi.fn(),
       GetXHSNoteInfo: vi.fn(),
       DownloadXHSNote: vi.fn(),
+      ParseWechatShareLink: vi.fn(),
+      DownloadWechatShareMedia: vi.fn(),
+      GetYuanbaoAccountStatus: vi.fn(),
     },
     runtime: {
       ClipboardGetText: vi.fn().mockResolvedValue(''),
@@ -104,6 +114,38 @@ const DouyinLoginStub = defineComponent({
   },
 })
 
+const YuanbaoLoginStub = defineComponent({
+  name: 'YuanbaoLogin',
+  props: ['show'],
+  emits: ['update:show', 'login', 'logout'],
+  setup(props, { emit }) {
+    return () =>
+      h(
+        'div',
+        {
+          class: 'yuanbao-login-stub',
+          'data-show': String(props.show),
+        },
+        [
+          h(
+            'button',
+            {
+              class: 'trigger-yuanbao-login',
+              onClick: () =>
+                emit('login', {
+                  loggedIn: true,
+                  hasCookie: true,
+                  chromeAvailable: true,
+                  chromePath: '/Applications/Google Chrome.app',
+                }),
+            },
+            'complete-yuanbao-login'
+          ),
+        ]
+      )
+  },
+})
+
 const ImageSelectorStub = defineComponent({
   name: 'ImageSelector',
   props: ['show', 'images', 'title'],
@@ -143,6 +185,7 @@ function mountHome() {
         ImageSelector: ImageSelectorStub,
         BilibiliLogin: true,
         DouyinLogin: DouyinLoginStub,
+        YuanbaoLogin: YuanbaoLoginStub,
       },
     },
   })
@@ -166,6 +209,13 @@ describe('Home.vue unified link downloader', () => {
     mocks.app.DownloadBilibiliPart.mockResolvedValue('task-2')
     mocks.app.DownloadDouyinCommentImages.mockResolvedValue('douyin_comments_task_1')
     mocks.app.DownloadXHSNote.mockResolvedValue('xhs_task_1')
+    mocks.app.DownloadWechatShareMedia.mockResolvedValue({ id: 'wechat_task_1' })
+    mocks.app.GetYuanbaoAccountStatus.mockResolvedValue({
+      loggedIn: false,
+      hasCookie: false,
+      chromeAvailable: true,
+      chromePath: '/Applications/Google Chrome.app',
+    })
   })
 
   it('auto-detects Bilibili gongfang order and downloads archive or selected file without quality', async () => {
@@ -476,5 +526,97 @@ describe('Home.vue unified link downloader', () => {
 
     expect(mocks.app.GetBilibiliVideoInfoWithAllParts).toHaveBeenCalledTimes(1)
     expect(wrapper.find('.part-selector-stub').attributes('data-show')).toBe('true')
+  })
+
+  it('auto-detects WeChat Channels share link, auto-reparses after Yuanbao login, and downloads media', async () => {
+    const previewInfo: WechatShareInfo = {
+      shortId: 'AbCd1234Ef',
+      exportId: 'exp-1',
+      title: '雪山日出航拍',
+      author: '风光摄影师',
+      authorAvatar: '',
+      coverUrl: 'https://mmbiz.qpic.cn/cover.jpg',
+      publishTime: 1700000000,
+      likeCount: 120,
+      commentCount: 15,
+      favCount: 30,
+      forwardCount: 10,
+      mediaType: 4,
+      requiresLogin: true,
+      authExpired: false,
+      videos: [],
+      images: [],
+    }
+    const fullInfo: WechatShareInfo = {
+      ...previewInfo,
+      requiresLogin: false,
+      videos: [
+        {
+          id: 'h265',
+          label: '超清 H.265',
+          codec: 'h265',
+          url: 'https://finder.video.qq.com/clear.mp4',
+          width: 1080,
+          height: 1920,
+          durationMs: 25000,
+          sizeBytes: 8 * 1024 * 1024,
+        },
+      ],
+      images: [
+        { index: 0, url: 'https://mmbiz.qpic.cn/1.jpg', width: 1080, height: 1440 },
+        { index: 1, url: 'https://mmbiz.qpic.cn/2.jpg', width: 1080, height: 1440 },
+      ],
+      bgm: {
+        title: '晨光序曲',
+        author: '原声作者',
+        url: 'https://finder.video.qq.com/bgm.m4a',
+      },
+    }
+    mocks.app.ParseWechatShareLink
+      .mockResolvedValueOnce(previewInfo)
+      .mockResolvedValueOnce(fullInfo)
+
+    const wrapper = mountHome()
+    await enterAndParse(wrapper, 'https://weixin.qq.com/sph/AbCd1234Ef')
+
+    expect(mocks.app.ParseWechatShareLink).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('雪山日出航拍')
+    expect(wrapper.text()).toContain('匿名预览模式')
+
+    const loginBtn = wrapper.findAll('button').find((b) => b.text().includes('登录腾讯元宝'))
+    expect(loginBtn).toBeDefined()
+    await loginBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.yuanbao-login-stub').attributes('data-show')).toBe('true')
+
+    await wrapper.find('.trigger-yuanbao-login').trigger('click')
+    await flushPromises()
+
+    expect(mocks.app.ParseWechatShareLink).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('免证书直下')
+    expect(wrapper.text()).toContain('晨光序曲')
+
+    const dlVideoBtn = wrapper.findAll('button').find((b) => b.text().includes('下载视频'))
+    expect(dlVideoBtn).toBeDefined()
+    await dlVideoBtn!.trigger('click')
+    await flushPromises()
+    expect(mocks.app.DownloadWechatShareMedia).toHaveBeenCalledWith(
+      expect.objectContaining({
+        shortId: 'AbCd1234Ef',
+        mediaKind: 'video',
+        videoOptionId: 'h265',
+      })
+    )
+
+    const dlBgmBtn = wrapper.findAll('button').find((b) => b.text().includes('下载 BGM'))
+    expect(dlBgmBtn).toBeDefined()
+    await dlBgmBtn!.trigger('click')
+    await flushPromises()
+    expect(mocks.app.DownloadWechatShareMedia).toHaveBeenCalledWith(
+      expect.objectContaining({
+        shortId: 'AbCd1234Ef',
+        mediaKind: 'audio',
+      })
+    )
   })
 })

@@ -16,6 +16,8 @@ const mocks = vi.hoisted(() => {
       StopProxy: vi.fn(),
       IsProxyRunning: vi.fn(),
       IsCertInstalled: vi.fn(),
+      GetCertStatus: vi.fn(),
+      GetProxyDiagnostics: vi.fn(),
       InstallCert: vi.fn(),
       UninstallCert: vi.fn(),
       GetDetectedVideos: vi.fn(),
@@ -55,6 +57,7 @@ vi.mock('../../wailsjs/runtime/runtime', () => mocks.runtime)
 const baseSettings: SettingsSnapshot = {
   downloadDir: 'D:/Downloads',
   proxyPort: 8899,
+  proxyMode: 'global',
   apiPort: 8898,
   maxConcurrent: 3,
   firstRunComplete: false,
@@ -145,6 +148,27 @@ describe('app store', () => {
     mocks.app.GetSettings.mockResolvedValue({ ...baseSettings })
     mocks.app.IsProxyRunning.mockResolvedValue(false)
     mocks.app.IsCertInstalled.mockResolvedValue(false)
+    mocks.app.GetCertStatus.mockResolvedValue({
+      installed: false,
+      hasOrphan: false,
+      trustDomain: '',
+      certPath: 'D:/cert.pem'
+    })
+    mocks.app.GetProxyDiagnostics.mockResolvedValue({
+      running: false,
+      proxyMode: 'global',
+      proxyPort: 8899,
+      effectiveUpstream: '',
+      autoChainedUpstream: '',
+      connectTotal: 0,
+      mitmDomainsSeen: 0,
+      tlsHandshakeErrors: 0,
+      htmlRewritten: 0,
+      jsInjected: 0,
+      pingsReceived: 0,
+      lastPingAt: '',
+      liveSkippedCount: 0
+    })
     mocks.app.IsFFmpegAvailable.mockResolvedValue(false)
     mocks.app.GetDetectedVideos.mockResolvedValue({ revision: 0, videos: [] })
     mocks.app.GetDownloads.mockResolvedValue([])
@@ -813,5 +837,90 @@ describe('app store', () => {
     // A stale active progress snapshot with higher revision in the same generation must not reopen completed.
     emit('download:progress', downloadTask('t-term-prog', 'running', 95, 1, 6, 1))
     expect(store.downloads.find(t => t.id === 't-term-prog')?.status).toBe('completed')
+  })
+
+  it('normalizes proxyMode settings and rejects invalid proxy modes', async () => {
+    const store = useAppStore()
+    await store.initApp()
+    expect(store.proxyMode).toBe('global')
+
+    mocks.app.UpdateSettings.mockResolvedValueOnce({
+      settings: { ...baseSettings, proxyMode: 'pac' },
+      restartRequired: false
+    } satisfies SettingsUpdateResult)
+
+    await store.updateSettings({ proxyMode: 'pac' })
+    expect(mocks.app.UpdateSettings).toHaveBeenCalledWith({ proxyMode: 'pac' })
+    expect(store.proxyMode).toBe('pac')
+
+    mocks.app.UpdateSettings.mockResolvedValueOnce({
+      settings: { ...baseSettings, proxyMode: 'invalid_mode' } as unknown as SettingsSnapshot,
+      restartRequired: false
+    })
+    await expect(store.updateSettings({ proxyMode: 'manual' })).rejects.toThrow('Unsupported proxy mode')
+  })
+
+  it('refreshes certStatus with orphan detection during init, install, and uninstall', async () => {
+    mocks.app.GetCertStatus.mockResolvedValueOnce({
+      installed: false,
+      hasOrphan: true,
+      trustDomain: '',
+      certPath: '/Users/test/Library/Application Support/EasyDownload/certs/ca.crt'
+    })
+    const store = useAppStore()
+    await store.initApp()
+
+    expect(store.certInstalled).toBe(false)
+    expect(store.certStatus?.hasOrphan).toBe(true)
+
+    mocks.app.InstallCert.mockResolvedValueOnce(undefined)
+    mocks.app.GetCertStatus.mockResolvedValueOnce({
+      installed: true,
+      hasOrphan: false,
+      trustDomain: 'user',
+      certPath: '/Users/test/Library/Application Support/EasyDownload/certs/ca.crt'
+    })
+    await store.installCertificate()
+    expect(store.certInstalled).toBe(true)
+    expect(store.certStatus?.trustDomain).toBe('user')
+    expect(store.certStatus?.hasOrphan).toBe(false)
+
+    mocks.app.UninstallCert.mockResolvedValueOnce(undefined)
+    mocks.app.GetCertStatus.mockResolvedValueOnce({
+      installed: false,
+      hasOrphan: false,
+      trustDomain: '',
+      certPath: '/Users/test/Library/Application Support/EasyDownload/certs/ca.crt'
+    })
+    await store.uninstallCertificate()
+    expect(store.certInstalled).toBe(false)
+    expect(store.certStatus?.hasOrphan).toBe(false)
+  })
+
+  it('normalizes proxy diagnostics snapshots via refreshProxyDiagnostics', async () => {
+    const store = useAppStore()
+    await store.initApp()
+
+    mocks.app.GetProxyDiagnostics.mockResolvedValueOnce({
+      running: true,
+      proxyMode: 'pac',
+      proxyPort: 8899,
+      effectiveUpstream: 'http://127.0.0.1:7890',
+      autoChainedUpstream: 'http://127.0.0.1:7890',
+      connectTotal: 12,
+      mitmDomainsSeen: 3,
+      tlsHandshakeErrors: 0,
+      htmlRewritten: 2,
+      jsInjected: 5,
+      pingsReceived: 4,
+      lastPingAt: '2026-12-21T10:00:00Z',
+      liveSkippedCount: 1
+    })
+
+    const diag = await store.refreshProxyDiagnostics()
+    expect(diag?.proxyMode).toBe('pac')
+    expect(store.proxyDiagnostics?.autoChainedUpstream).toBe('http://127.0.0.1:7890')
+    expect(store.proxyDiagnostics?.pingsReceived).toBe(4)
+    expect(store.proxyDiagnostics?.liveSkippedCount).toBe(1)
   })
 })

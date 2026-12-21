@@ -1,10 +1,11 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import type { BilibiliUserInfo, DouyinCLIStatus } from '@/types'
-import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
+import type { BilibiliUserInfo, DouyinCLIStatus, YuanbaoAccountStatus } from '@/types'
+import { DOUYIN_CLI_COMMENTS_ENABLED, WECHAT_YUANBAO_LINK_ENABLED } from '@/utils/features'
 import {
   GetBilibiliUserInfo,
   GetDouyinCLIStatus,
+  GetYuanbaoAccountStatus,
   HasBilibiliSessData,
 } from '../../wailsjs/go/main/App'
 
@@ -12,15 +13,20 @@ export const useAccountsStore = defineStore('accounts', () => {
   const bilibiliUser = ref<BilibiliUserInfo | null>(null)
   const hasBilibiliSessData = ref(false)
   const douyinStatus = ref<DouyinCLIStatus | null>(null)
+  const yuanbaoStatus = ref<YuanbaoAccountStatus | null>(null)
   const initialized = ref(false)
 
   const bilibiliLoggedIn = computed(() => Boolean(bilibiliUser.value?.isLogin))
   // 临时短路（有待观察）：抖音官方 douyin-open-cli 暂时移除了评论与用户资料命令，前端暂停展示该状态。
   const douyinReady = computed(() => DOUYIN_CLI_COMMENTS_ENABLED && Boolean(douyinStatus.value?.commentsReady))
-  const connectedCount = computed(() => (bilibiliLoggedIn.value ? 1 : 0) + (douyinReady.value ? 1 : 0))
+  const yuanbaoLoggedIn = computed(() => WECHAT_YUANBAO_LINK_ENABLED && Boolean(yuanbaoStatus.value?.loggedIn))
+  const connectedCount = computed(
+    () => (bilibiliLoggedIn.value ? 1 : 0) + (douyinReady.value ? 1 : 0) + (yuanbaoLoggedIn.value ? 1 : 0)
+  )
 
   let bilibiliRefreshSeq = 0
   let douyinRefreshSeq = 0
+  let yuanbaoRefreshSeq = 0
 
   async function refreshBilibili() {
     const seq = ++bilibiliRefreshSeq
@@ -59,8 +65,24 @@ export const useAccountsStore = defineStore('accounts', () => {
     return douyinStatus.value
   }
 
+  async function refreshYuanbao() {
+    if (!WECHAT_YUANBAO_LINK_ENABLED) {
+      yuanbaoStatus.value = null
+      return null
+    }
+    const seq = ++yuanbaoRefreshSeq
+    try {
+      const status = await GetYuanbaoAccountStatus()
+      if (seq !== yuanbaoRefreshSeq) return yuanbaoStatus.value
+      yuanbaoStatus.value = status
+    } catch (e) {
+      console.error('Failed to refresh Yuanbao account status:', e)
+    }
+    return yuanbaoStatus.value
+  }
+
   async function refreshAll() {
-    await Promise.all([refreshBilibili(), refreshDouyin()])
+    await Promise.all([refreshBilibili(), refreshDouyin(), refreshYuanbao()])
     initialized.value = true
   }
 
@@ -99,20 +121,41 @@ export const useAccountsStore = defineStore('accounts', () => {
     }
   }
 
+  function setYuanbaoStatus(status: YuanbaoAccountStatus | null) {
+    yuanbaoRefreshSeq++
+    yuanbaoStatus.value = status
+  }
+
+  function clearYuanbao() {
+    yuanbaoRefreshSeq++
+    if (yuanbaoStatus.value) {
+      yuanbaoStatus.value = {
+        ...yuanbaoStatus.value,
+        loggedIn: false,
+        hasCookie: false,
+      }
+    }
+  }
+
   return {
     bilibiliUser,
     hasBilibiliSessData,
     douyinStatus,
+    yuanbaoStatus,
     initialized,
     bilibiliLoggedIn,
     douyinReady,
+    yuanbaoLoggedIn,
     connectedCount,
     refreshBilibili,
     refreshDouyin,
+    refreshYuanbao,
     refreshAll,
     setBilibiliUser,
     clearBilibili,
     setDouyinStatus,
     clearDouyinAuth,
+    setYuanbaoStatus,
+    clearYuanbao,
   }
 })

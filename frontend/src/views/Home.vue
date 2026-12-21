@@ -9,25 +9,34 @@ import {
   CloseOutline,
   SparklesOutline,
 } from '@vicons/ionicons5'
-import type { BilibiliVideo, DouyinItem, XHSItem } from '@/types'
+import type {
+  BilibiliVideo,
+  DouyinItem,
+  WechatShareInfo,
+  XHSItem,
+  YuanbaoAccountStatus,
+} from '@/types'
 import { useAccountsStore } from '@/stores/accounts'
 import {
   GetBilibiliVideoInfo,
   GetDouyinVideoInfo,
   GetXHSNoteInfo,
+  ParseWechatShareLink,
 } from '../../wailsjs/go/main/App'
 import { ClipboardGetText } from '../../wailsjs/runtime/runtime'
 import {
   detectLinkPlatform,
   type SupportedLinkPlatform,
 } from '@/utils/platformDetector'
-import { DOUYIN_CLI_COMMENTS_ENABLED } from '@/utils/features'
+import { DOUYIN_CLI_COMMENTS_ENABLED, WECHAT_YUANBAO_LINK_ENABLED } from '@/utils/features'
 import { getErrorMessage } from '@/utils/errors'
 import BilibiliResult from '@/components/platform/BilibiliResult.vue'
 import DouyinResult from '@/components/platform/DouyinResult.vue'
 import XiaohongshuResult from '@/components/platform/XiaohongshuResult.vue'
+import WechatResult from '@/components/platform/WechatResult.vue'
 import BilibiliLogin from '@/components/BilibiliLogin.vue'
 import DouyinLogin from '@/components/DouyinLogin.vue'
+import YuanbaoLogin from '@/components/YuanbaoLogin.vue'
 
 defineOptions({ name: 'Home' })
 
@@ -44,12 +53,14 @@ const activePlatform = ref<SupportedLinkPlatform | null>(null)
 const bilibiliItem = ref<BilibiliVideo | null>(null)
 const douyinItem = ref<DouyinItem | null>(null)
 const xhsItem = ref<XHSItem | null>(null)
+const wechatItem = ref<WechatShareInfo | null>(null)
 const douyinResultRef = ref<InstanceType<typeof DouyinResult> | null>(null)
 const douyinScanning = ref(false)
 
 const showSupportedModal = ref(false)
 const showBiliLogin = ref(false)
 const showDouyinLogin = ref(false)
+const showYuanbaoLogin = ref(false)
 
 let parseRequestId = 0
 
@@ -71,6 +82,7 @@ const hasWorkspaceContent = computed(
     Boolean(bilibiliItem.value) ||
     Boolean(douyinItem.value) ||
     Boolean(xhsItem.value) ||
+    Boolean(wechatItem.value) ||
     (DOUYIN_CLI_COMMENTS_ENABLED && activePlatform.value === 'douyin')
 )
 
@@ -82,6 +94,8 @@ const omniboxAccentClass = computed(() => {
       return 'focus-douyin'
     case 'xiaohongshu':
       return 'focus-xhs'
+    case 'wechat':
+      return 'focus-wechat'
     default:
       return ''
   }
@@ -95,6 +109,8 @@ const platformPillClass = computed(() => {
       return 'ed-pill-douyin font-semibold'
     case 'xiaohongshu':
       return 'ed-pill-xhs font-semibold'
+    case 'wechat':
+      return 'ed-pill-wechat font-semibold'
     default:
       return ''
   }
@@ -105,6 +121,7 @@ function clearResults() {
   bilibiliItem.value = null
   douyinItem.value = null
   xhsItem.value = null
+  wechatItem.value = null
   activePlatform.value = null
   parsedUrl.value = ''
 }
@@ -164,6 +181,7 @@ async function parseInput() {
   bilibiliItem.value = null
   douyinItem.value = null
   xhsItem.value = null
+  wechatItem.value = null
   activePlatform.value = info.platform
   parsedUrl.value = raw
 
@@ -180,6 +198,14 @@ async function parseInput() {
       const res = (await GetXHSNoteInfo(raw)) as XHSItem
       if (requestId !== parseRequestId) return
       xhsItem.value = res
+    } else if (info.platform === 'wechat') {
+      const res = await ParseWechatShareLink(raw)
+      if (requestId !== parseRequestId) return
+      wechatItem.value = {
+        ...res,
+        videos: res.videos || [],
+        images: res.images || [],
+      }
     }
   } catch (e) {
     if (requestId !== parseRequestId) return
@@ -211,6 +237,7 @@ async function triggerDouyinCommentScan() {
   errorText.value = ''
   bilibiliItem.value = null
   xhsItem.value = null
+  wechatItem.value = null
   if (parsedUrl.value !== raw) {
     douyinItem.value = null
     parsedUrl.value = raw
@@ -225,7 +252,16 @@ onDeactivated(() => {
   showSupportedModal.value = false
   showBiliLogin.value = false
   showDouyinLogin.value = false
+  showYuanbaoLogin.value = false
 })
+
+function handleYuanbaoLogin(status: YuanbaoAccountStatus) {
+  accounts.setYuanbaoStatus(status)
+  showYuanbaoLogin.value = false
+  if (activePlatform.value === 'wechat' && inputText.value.trim()) {
+    void parseInput()
+  }
+}
 
 function goToWechat() {
   showSupportedModal.value = false
@@ -334,9 +370,16 @@ function handleKeydown(e: KeyboardEvent) {
         v-if="!hasWorkspaceContent"
         class="h-full min-h-[420px] max-w-[660px] mx-auto flex flex-col justify-center pb-14"
       >
-        <h1 class="text-center text-[22px] font-semibold tracking-tight text-text-primary mb-6">
+        <h1 class="text-center text-[22px] font-semibold tracking-tight text-text-primary mb-2">
           粘贴链接，开始解析
         </h1>
+        <p class="text-center text-xs text-text-secondary mb-6">
+          {{
+            WECHAT_YUANBAO_LINK_ENABLED
+              ? '支持 B站、抖音、小红书以及微信视频号分享短链（免证书直下）'
+              : '支持 B站、抖音与小红书链接与分享口令'
+          }}
+        </p>
 
         <!-- Spotlight Omnibox -->
         <div class="omnibox omnibox-hero flex items-center gap-2 pl-3.5 pr-2 py-2" :class="omniboxAccentClass">
@@ -439,6 +482,12 @@ function handleKeydown(e: KeyboardEvent) {
           v-else-if="activePlatform === 'xiaohongshu' && xhsItem"
           :xhs-item="xhsItem"
         />
+
+        <WechatResult
+          v-else-if="activePlatform === 'wechat' && wechatItem"
+          :item="wechatItem"
+          @request-login="showYuanbaoLogin = true"
+        />
       </div>
     </div>
 
@@ -517,20 +566,38 @@ function handleKeydown(e: KeyboardEvent) {
           </p>
         </div>
 
-        <!-- WeChat Channels pointer -->
-        <div class="ed-inset p-4 flex items-center justify-between gap-3">
-          <div>
-            <div class="flex items-center gap-2 mb-1">
+        <!-- WeChat Channels -->
+        <div class="ed-inset p-4 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
               <span class="ed-pill ed-pill-wechat font-semibold">微信视频号</span>
-              <span class="text-xs font-medium text-text-primary">本地嗅探解密</span>
+              <span class="text-xs font-medium text-text-primary">
+                {{ WECHAT_YUANBAO_LINK_ENABLED ? '分享短链免证书直下 · 本地嗅探' : '本地嗅探解密' }}
+              </span>
             </div>
-            <p class="text-xs text-text-secondary">
-              视频号需通过微信 PC 端按需本地嗅探，点击右侧可前往视频号页面。
-            </p>
+            <button
+              v-if="WECHAT_YUANBAO_LINK_ENABLED"
+              type="button"
+              class="text-xs font-medium bg-transparent border-0 p-0 cursor-pointer"
+              :class="accounts.yuanbaoLoggedIn ? 'text-success' : 'text-accent hover:underline'"
+              @click="showSupportedModal = false; showYuanbaoLogin = true"
+            >
+              {{ accounts.yuanbaoLoggedIn ? '元宝已连' : '登录元宝直下' }}
+            </button>
           </div>
-          <NButton size="small" @click="goToWechat">
-            前往视频号
-          </NButton>
+          <div class="flex items-center justify-between gap-3">
+            <p class="text-xs text-text-secondary leading-relaxed">
+              <template v-if="WECHAT_YUANBAO_LINK_ENABLED">
+                支持直接粘贴 <code class="font-mono">weixin.qq.com/sph/...</code> 视频号分享短链免证书直下视频/图集/BGM，也可前往视频号页使用微信 PC 端本地嗅探。
+              </template>
+              <template v-else>
+                视频号需通过微信 PC 端按需本地嗅探，点击右侧可前往视频号页面。
+              </template>
+            </p>
+            <NButton size="small" class="flex-shrink-0" @click="goToWechat">
+              前往视频号
+            </NButton>
+          </div>
         </div>
       </div>
     </NModal>
@@ -539,6 +606,13 @@ function handleKeydown(e: KeyboardEvent) {
       v-model:show="showBiliLogin"
       @login="(info) => { accounts.setBilibiliUser(info); showBiliLogin = false }"
       @logout="accounts.clearBilibili()"
+    />
+
+    <YuanbaoLogin
+      v-if="WECHAT_YUANBAO_LINK_ENABLED"
+      v-model:show="showYuanbaoLogin"
+      @login="handleYuanbaoLogin"
+      @logout="accounts.clearYuanbao()"
     />
 
     <!-- 临时短路（有待观察）：douyin-open-cli 暂时移除了评论与用户资料命令，保留组件暂不挂载 -->
@@ -582,6 +656,11 @@ function handleKeydown(e: KeyboardEvent) {
 .omnibox.focus-xhs:focus-within {
   border-color: var(--plat-xhs);
   box-shadow: 0 0 0 3px var(--plat-xhs-soft);
+}
+
+.omnibox.focus-wechat:focus-within {
+  border-color: var(--plat-wechat);
+  box-shadow: 0 0 0 3px var(--plat-wechat-soft);
 }
 
 .supported-btn {

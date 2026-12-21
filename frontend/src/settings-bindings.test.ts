@@ -68,7 +68,8 @@ describe('settings Wails boundary', () => {
     for (const binding of [
       'GetSettings', 'UpdateSettings', 'GetDetectedVideos', 'ClearDetectedVideos',
       'StartDetectedDownload', 'GetDownloads', 'TakeLegacyDownloadNotice',
-      'PauseDownload', 'CancelDownload', 'RemoveDownload'
+      'PauseDownload', 'CancelDownload', 'RemoveDownload',
+      'GetCertStatus', 'GetProxyDiagnostics'
     ]) {
       expect(store, `${binding} results must be normalized without a type assertion`).not.toMatch(
         new RegExp(`${binding}\\([^)]*\\)\\s+as\\b`)
@@ -84,6 +85,7 @@ describe('settings Wails boundary', () => {
 
     expect(generatedClassFields(models, 'SettingsSnapshot')).toEqual({
       proxyPort: required('number'),
+      proxyMode: required('string'),
       apiPort: required('number'),
       downloadDir: required('string'),
       maxConcurrent: required('number'),
@@ -103,6 +105,7 @@ describe('settings Wails boundary', () => {
     })
     expect(generatedClassFields(models, 'SettingsPatch')).toEqual({
       proxyPort: optional('number'),
+      proxyMode: optional('string'),
       apiPort: optional('number'),
       downloadDir: optional('string'),
       maxConcurrent: optional('number'),
@@ -224,5 +227,114 @@ describe('settings Wails boundary', () => {
     expect(declarations).toContain('CancelUpdateDownload():Promise<updater.State>')
     expect(declarations).toContain('ApplyUpdate():Promise<void>')
     expect(declarations).toContain('OpenDownloadedUpdate():Promise<void>')
+  })
+
+  it('locks generated cert status, proxy diagnostics, offline decryptor, and Yuanbao share-link contracts', () => {
+    const models = read(resolve(frontendRoot, 'wailsjs/go/models.ts'))
+    const declarations = read(resolve(frontendRoot, 'wailsjs/go/main/App.d.ts'))
+    const required = (type: string) => ({ optional: false, type })
+    const optional = (type: string) => ({ optional: true, type })
+
+    expect(generatedClassFields(models, 'CertStatus')).toEqual({
+      installed: required('boolean'),
+      hasOrphan: required('boolean'),
+      trustDomain: required('string'),
+      certPath: required('string')
+    })
+
+    expect(generatedClassFields(models, 'ProxyDiagnostics')).toEqual({
+      running: required('boolean'),
+      proxyMode: required('string'),
+      proxyPort: required('number'),
+      effectiveUpstream: required('string'),
+      autoChainedUpstream: required('string'),
+      connectTotal: required('number'),
+      mitmDomainsSeen: required('number'),
+      tlsHandshakeErrors: required('number'),
+      htmlRewritten: required('number'),
+      jsInjected: required('number'),
+      pingsReceived: required('number'),
+      lastPingAt: required('string'),
+      liveSkippedCount: required('number')
+    })
+
+    expect(generatedClassFields(models, 'YuanbaoAccountStatus')).toEqual({
+      loggedIn: required('boolean'),
+      hasCookie: required('boolean'),
+      chromeAvailable: required('boolean'),
+      chromePath: required('string')
+    })
+
+    expect(generatedClassFields(models, 'YuanbaoQRSession')).toEqual({
+      sessionId: required('string'),
+      status: required('string'),
+      qrDataUrl: optional('string'),
+      message: optional('string')
+    })
+
+    expect(generatedClassFields(models, 'WechatShareVideoOption')).toEqual({
+      id: required('string'),
+      label: required('string'),
+      codec: required('string'),
+      url: required('string'),
+      width: required('number'),
+      height: required('number'),
+      durationMs: required('number'),
+      sizeBytes: required('number')
+    })
+
+    expect(generatedClassFields(models, 'WechatShareImage')).toEqual({
+      index: required('number'),
+      url: required('string'),
+      width: required('number'),
+      height: required('number')
+    })
+
+    expect(generatedClassFields(models, 'WechatShareBGM')).toEqual({
+      title: required('string'),
+      author: required('string'),
+      url: required('string')
+    })
+
+    expect(generatedClassFields(models, 'WechatShareInfo')).toEqual({
+      shortId: required('string'),
+      exportId: required('string'),
+      title: required('string'),
+      author: required('string'),
+      authorAvatar: required('string'),
+      coverUrl: required('string'),
+      publishTime: required('number'),
+      likeCount: required('number'),
+      commentCount: required('number'),
+      favCount: required('number'),
+      forwardCount: required('number'),
+      mediaType: required('number'),
+      requiresLogin: required('boolean'),
+      authExpired: required('boolean'),
+      videos: required('WechatShareVideoOption[]'),
+      images: required('WechatShareImage[]'),
+      bgm: optional('WechatShareBGM')
+    })
+
+    expect(generatedClassFields(models, 'WechatShareDownloadRequest')).toEqual({
+      shortId: required('string'),
+      mediaKind: required('string'),
+      videoOptionId: optional('string'),
+      imageIndices: optional('number[]')
+    })
+
+    expect(declarations).toContain('GetCertStatus():Promise<proxy.CertStatus>')
+    expect(declarations).toContain('OpenCertDir():Promise<void>')
+    expect(declarations).toContain('GetProxyDiagnostics():Promise<proxy.ProxyDiagnostics>')
+    expect(declarations).toContain('SelectEncryptedVideoFile():Promise<string>')
+    expect(declarations).toContain('DecryptWechatVideoFile(arg1:string,arg2:string):Promise<string>')
+    expect(declarations).toContain('GetYuanbaoAccountStatus():Promise<wechat.YuanbaoAccountStatus>')
+    expect(declarations).toContain('SaveYuanbaoCookie(arg1:string):Promise<void>')
+    expect(declarations).toContain('LogoutYuanbao():Promise<void>')
+    expect(declarations).toContain('StartYuanbaoQRLogin():Promise<wechat.YuanbaoQRSession>')
+    expect(declarations).toContain('PollYuanbaoQRLogin(arg1:string):Promise<wechat.YuanbaoQRSession>')
+    expect(declarations).toContain('CancelYuanbaoQRLogin(arg1:string):Promise<void>')
+    expect(declarations).toContain('ParseWechatShareLink(arg1:string):Promise<wechat.WechatShareInfo>')
+    expect(declarations).toContain('DownloadWechatShareMedia(arg1:main.WechatShareDownloadRequest):Promise<downloader.PublicDownloadTask>')
   })
 })

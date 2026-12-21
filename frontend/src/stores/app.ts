@@ -2,6 +2,8 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type {
   AppRuntimeInfo,
+  CertStatus,
+  CertTrustDomain,
   DetectionChange,
   DetectionSnapshot,
   DetectedVideo,
@@ -10,6 +12,8 @@ import type {
   DownloadStopReason,
   DownloadTask,
   LegacyDownloadNotice,
+  ProxyDiagnostics,
+  ProxyMode,
   RestartRequirement,
   SettingsDiagnostic,
   SettingsPatch,
@@ -23,6 +27,8 @@ import {
   StopProxy,
   IsProxyRunning,
   IsCertInstalled,
+  GetCertStatus,
+  GetProxyDiagnostics,
   InstallCert,
   UninstallCert,
   GetDetectedVideos,
@@ -51,6 +57,8 @@ export const useAppStore = defineStore('app', () => {
   // State
   const proxyRunning = ref(false)
   const certInstalled = ref(false)
+  const certStatus = ref<CertStatus | null>(null)
+  const proxyDiagnostics = ref<ProxyDiagnostics | null>(null)
   const ffmpegAvailable = ref(false)
   const douyinCliAvailable = ref(false)
   const detectedVideos = ref<DetectedVideo[]>([])
@@ -97,8 +105,9 @@ export const useAppStore = defineStore('app', () => {
   const theme = ref<'dark' | 'light'>('dark')
   const language = ref<'zh-CN' | 'en-US'>('zh-CN')
 
-  // Proxy chain state
+  // Proxy chain & mode state
   const useUpstreamProxy = ref(false)
+  const proxyMode = ref<ProxyMode>('global')
 
   // Close behavior state
   const closeAction = ref<'' | 'exit' | 'minimize'>('')
@@ -132,6 +141,7 @@ export const useAppStore = defineStore('app', () => {
     firstRunComplete.value = snapshot.firstRunComplete
     theme.value = snapshot.theme
     language.value = snapshot.language
+    proxyMode.value = snapshot.proxyMode
     useUpstreamProxy.value = snapshot.useUpstreamProxy
     closeAction.value = snapshot.closeAction
     dontAskOnClose.value = snapshot.dontAskOnClose
@@ -144,6 +154,10 @@ export const useAppStore = defineStore('app', () => {
   function normalizeSettingsSnapshot(
     snapshot: Awaited<ReturnType<typeof GetSettings>>
   ): SettingsSnapshot {
+    const proxyModeValue = snapshot.proxyMode
+    if (proxyModeValue !== 'global' && proxyModeValue !== 'pac' && proxyModeValue !== 'manual') {
+      throw new Error(`Unsupported proxy mode from settings binding: ${proxyModeValue}`)
+    }
     const closeAction = snapshot.closeAction
     if (closeAction !== '' && closeAction !== 'exit' && closeAction !== 'minimize') {
       throw new Error(`Unsupported close action from settings binding: ${closeAction}`)
@@ -158,6 +172,7 @@ export const useAppStore = defineStore('app', () => {
     }
     return {
       proxyPort: snapshot.proxyPort,
+      proxyMode: proxyModeValue,
       apiPort: snapshot.apiPort,
       downloadDir: snapshot.downloadDir,
       maxConcurrent: snapshot.maxConcurrent,
@@ -234,6 +249,8 @@ export const useAppStore = defineStore('app', () => {
   const downloadStopReasons = [
     'pause', 'cancel', 'shutdown', 'failure', 'task_removal'
   ] satisfies DownloadStopReason[]
+  const proxyModes = ['global', 'pac', 'manual'] satisfies ProxyMode[]
+  const certTrustDomains = ['user', 'admin', 'system', ''] satisfies CertTrustDomain[]
 
   function normalizeStringMember<T extends string>(value: string, allowed: readonly T[], label: string): T {
     const normalized = allowed.find(candidate => candidate === value)
@@ -325,6 +342,38 @@ export const useAppStore = defineStore('app', () => {
   ): LegacyDownloadNotice | null {
     if (!notice) return null
     return { ...notice } satisfies LegacyDownloadNotice
+  }
+
+  function normalizeCertStatus(
+    status: Awaited<ReturnType<typeof GetCertStatus>>
+  ): CertStatus {
+    return {
+      installed: Boolean(status.installed),
+      hasOrphan: Boolean(status.hasOrphan),
+      trustDomain: normalizeStringMember(status.trustDomain ?? '', certTrustDomains, 'cert trust domain'),
+      certPath: status.certPath ?? ''
+    } satisfies CertStatus
+  }
+
+  function normalizeProxyDiagnostics(
+    diag: Awaited<ReturnType<typeof GetProxyDiagnostics>>
+  ): ProxyDiagnostics {
+    const rawMode = diag.proxyMode || 'global'
+    return {
+      running: Boolean(diag.running),
+      proxyMode: normalizeStringMember(rawMode, proxyModes, 'proxy mode'),
+      proxyPort: diag.proxyPort,
+      effectiveUpstream: diag.effectiveUpstream ?? '',
+      autoChainedUpstream: diag.autoChainedUpstream ?? '',
+      connectTotal: diag.connectTotal,
+      mitmDomainsSeen: diag.mitmDomainsSeen,
+      tlsHandshakeErrors: diag.tlsHandshakeErrors,
+      htmlRewritten: diag.htmlRewritten,
+      jsInjected: diag.jsInjected,
+      pingsReceived: diag.pingsReceived,
+      lastPingAt: diag.lastPingAt ?? '',
+      liveSkippedCount: diag.liveSkippedCount
+    } satisfies ProxyDiagnostics
   }
 
   function applyDetectionSnapshot(snapshot?: DetectionSnapshot) {
@@ -675,6 +724,7 @@ export const useAppStore = defineStore('app', () => {
       applyDetectionSnapshot(normalizedDetection)
       applyInitialDownloadSnapshot(normalizedDownloads)
       legacyDownloadNotice.value = legacyNotice
+      await refreshCertStatus()
       initialized = true
     } catch (error) {
       console.error('Failed to init app:', error)
@@ -780,15 +830,50 @@ export const useAppStore = defineStore('app', () => {
     detectionListenerReady = false
   }
 
+  async function refreshCertStatus(): Promise<CertStatus | null> {
+    try {
+      const raw = await GetCertStatus()
+      if (!raw) return certStatus.value
+      const status = normalizeCertStatus(raw)
+      certStatus.value = status
+      certInstalled.value = status.installed
+      if (appInfo.value) {
+        appInfo.value.certInstalled = status.installed
+        if (status.certPath) {
+          appInfo.value.certPath = status.certPath
+        }
+      }
+      return status
+    } catch (error) {
+      console.error('Failed to refresh cert status:', error)
+      return certStatus.value
+    }
+  }
+
+  async function refreshProxyDiagnostics(): Promise<ProxyDiagnostics | null> {
+    try {
+      const raw = await GetProxyDiagnostics()
+      if (!raw) return proxyDiagnostics.value
+      const diagnostics = normalizeProxyDiagnostics(raw)
+      proxyDiagnostics.value = diagnostics
+      return diagnostics
+    } catch (error) {
+      console.error('Failed to refresh proxy diagnostics:', error)
+      return proxyDiagnostics.value
+    }
+  }
+
   async function toggleProxy() {
     try {
       if (proxyRunning.value) {
         await StopProxy()
         proxyRunning.value = false
+        proxyDiagnostics.value = null
       } else {
         await StartProxy()
         proxyRunning.value = true
         restartRequirements.value = restartRequirements.value.filter(requirement => requirement.scope !== 'proxy')
+        void refreshProxyDiagnostics()
       }
     } catch (error) {
       console.error('Failed to toggle proxy:', error)
@@ -801,8 +886,10 @@ export const useAppStore = defineStore('app', () => {
       await InstallCert()
       certInstalled.value = true
       if (appInfo.value) appInfo.value.certInstalled = true
+      await refreshCertStatus()
     } catch (error) {
       console.error('Failed to install certificate:', error)
+      await refreshCertStatus()
       throw error
     }
   }
@@ -812,8 +899,10 @@ export const useAppStore = defineStore('app', () => {
       await UninstallCert()
       certInstalled.value = false
       if (appInfo.value) appInfo.value.certInstalled = false
+      await refreshCertStatus()
     } catch (error) {
       console.error('Failed to uninstall certificate:', error)
+      await refreshCertStatus()
       throw error
     }
   }
@@ -986,7 +1075,10 @@ export const useAppStore = defineStore('app', () => {
   return {
     // State
     proxyRunning,
+    proxyMode,
     certInstalled,
+    certStatus,
+    proxyDiagnostics,
     ffmpegAvailable,
     douyinCliAvailable,
     detectedVideos,
@@ -1021,6 +1113,8 @@ export const useAppStore = defineStore('app', () => {
     // Actions
     initApp,
     disposeListeners,
+    refreshCertStatus,
+    refreshProxyDiagnostics,
     toggleProxy,
     installCertificate,
     uninstallCertificate,
