@@ -55,10 +55,13 @@ func ParseVideoPayload(data []byte) (*VideoInfo, error) {
 		if spec.FileFormat != "" {
 			formats = append(formats, spec.FileFormat)
 			specs = append(specs, VideoSpec{
-				FileFormat: spec.FileFormat,
-				Width:      spec.Width,
-				Height:     spec.Height,
-				DurationMs: spec.DurationMs,
+				FileFormat:   spec.FileFormat,
+				Width:        spec.Width,
+				Height:       spec.Height,
+				DurationMs:   spec.DurationMs,
+				FileSize:     parseFlexInt64(spec.FileSize),
+				BitRate:      parseFlexInt64(spec.BitRate),
+				CodingFormat: strings.TrimSpace(spec.CodingFormat),
 			})
 		}
 		// Use first non-zero values for video metadata
@@ -72,6 +75,8 @@ func ParseVideoPayload(data []byte) (*VideoInfo, error) {
 			height = spec.Height
 		}
 	}
+
+	images := collectCarouselImages(payload.Media, media.MediaType)
 
 	// Title priority: description > title > domTitle (DOM document title)
 	title := strings.TrimSpace(payload.Description)
@@ -109,6 +114,7 @@ func ParseVideoPayload(data []byte) (*VideoInfo, error) {
 		FileSize:     fileSize,
 		DecodeKey:    media.DecodeKey,
 		MediaType:    media.MediaType,
+		Images:       images,
 		FileFormats:  formats,
 		Specs:        specs,
 		Author:       author,
@@ -153,10 +159,13 @@ func ParseWxProfile(data []byte) (*VideoInfo, error) {
 					formats = append(formats, sp.FileFormat)
 				}
 				specs = append(specs, VideoSpec{
-					FileFormat: sp.FileFormat,
-					Width:      sp.Width,
-					Height:     sp.Height,
-					DurationMs: sp.DurationMs,
+					FileFormat:   sp.FileFormat,
+					Width:        sp.Width,
+					Height:       sp.Height,
+					DurationMs:   sp.DurationMs,
+					FileSize:     parseFlexInt64(sp.FileSize),
+					BitRate:      parseFlexInt64(sp.BitRate),
+					CodingFormat: strings.TrimSpace(sp.CodingFormat),
 				})
 			}
 		}
@@ -200,8 +209,23 @@ func ParseWxProfile(data []byte) (*VideoInfo, error) {
 	}
 
 	mediaType := 4
+	var images []string
 	if strings.TrimSpace(p.Type) == "picture" {
 		mediaType = 9
+		seen := make(map[string]struct{})
+		for _, imgURL := range p.Images {
+			imgURL = strings.TrimSpace(imgURL)
+			if imgURL == "" || !IsValidVideoURL(imgURL) {
+				continue
+			}
+			if _, ok := seen[imgURL]; !ok {
+				seen[imgURL] = struct{}{}
+				images = append(images, imgURL)
+			}
+		}
+		if len(images) == 0 {
+			images = []string{strings.TrimSpace(p.URL)}
+		}
 	}
 
 	return &VideoInfo{
@@ -212,6 +236,7 @@ func ParseWxProfile(data []byte) (*VideoInfo, error) {
 		FileSize:     p.Size,
 		DecodeKey:    strings.TrimSpace(p.Key),
 		MediaType:    mediaType,
+		Images:       images,
 		FileFormats:  formats,
 		Specs:        specs,
 		Author:       author,
@@ -258,10 +283,13 @@ func ParseObjectDesc(data []byte) (*VideoInfo, error) {
 		if spec.FileFormat != "" {
 			formats = append(formats, spec.FileFormat)
 			specs = append(specs, VideoSpec{
-				FileFormat: spec.FileFormat,
-				Width:      spec.Width,
-				Height:     spec.Height,
-				DurationMs: spec.DurationMs,
+				FileFormat:   spec.FileFormat,
+				Width:        spec.Width,
+				Height:       spec.Height,
+				DurationMs:   spec.DurationMs,
+				FileSize:     parseFlexInt64(spec.FileSize),
+				BitRate:      parseFlexInt64(spec.BitRate),
+				CodingFormat: strings.TrimSpace(spec.CodingFormat),
 			})
 		}
 		if duration == 0 && spec.DurationMs > 0 {
@@ -274,6 +302,8 @@ func ParseObjectDesc(data []byte) (*VideoInfo, error) {
 			height = spec.Height
 		}
 	}
+
+	images := collectCarouselImages(desc.Media, media.MediaType)
 
 	title := desc.Description
 
@@ -294,6 +324,7 @@ func ParseObjectDesc(data []byte) (*VideoInfo, error) {
 		FileSize:     fileSize,
 		DecodeKey:    media.DecodeKey,
 		MediaType:    media.MediaType,
+		Images:       images,
 		FileFormats:  formats,
 		Specs:        specs,
 		Author:       author,
@@ -302,6 +333,31 @@ func ParseObjectDesc(data []byte) (*VideoInfo, error) {
 		Width:        width,
 		Height:       height,
 	}, nil
+}
+
+// collectCarouselImages preserves all valid image URLs across media[0..] for
+// WeChat Channels image/carousel posts (mediaType 9 or 2).
+func collectCarouselImages(items []objectDescMedia, primaryMediaType int) []string {
+	if primaryMediaType != 9 && primaryMediaType != 2 {
+		return nil
+	}
+	images := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		full := strings.TrimSpace(BuildFullURL(item.URL, item.URLToken))
+		if full == "" {
+			full = strings.TrimSpace(item.CoverURL)
+		}
+		if full == "" || !IsValidVideoURL(full) || IsLiveStreamURL(full) {
+			continue
+		}
+		if _, exists := seen[full]; exists {
+			continue
+		}
+		seen[full] = struct{}{}
+		images = append(images, full)
+	}
+	return images
 }
 
 // contains checks if a string slice contains the given item.

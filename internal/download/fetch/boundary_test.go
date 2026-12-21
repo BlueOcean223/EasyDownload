@@ -85,6 +85,8 @@ func TestProductionCompositionRootInjectsSharedFetcher(t *testing.T) {
 	require.NoError(t, err)
 	source := string(data)
 	require.Contains(t, source, `"EasyDownload/internal/download/fetch"`)
-	require.Contains(t, source, "SetExecutionCapabilities(fetch.New(nil)",
+	injectsSharedFetcher := strings.Contains(source, "SetExecutionCapabilities(fetch.New(") ||
+		strings.Contains(source, "SetExecutionCapabilities(fetch.NewWithProxyProvider(")
+	require.True(t, injectsSharedFetcher,
 		"production must inject one shared Fetcher at the composition root")
 }

@@ -71,3 +71,37 @@ func TestIsValidVODURL(t *testing.T) {
 		}
 	}
 }
+
+func TestIsValidDirectMediaURL(t *testing.T) {
+	cases := []struct {
+		name  string
+		in    string
+		valid bool
+	}{
+		{"finder preview direct mp4 without encfilekey", "https://finder.video.qq.com/251/20302/direct_video.mp4?token=abc", true},
+		{"findermp direct mp4", "https://findermp.video.qq.com/251/video.mp4", true},
+		{"wechat image cdn", "https://shmmsns.qpic.cn/mmsns/abcdef/0", true},
+		{"wechat bgm audio", "https://finder.video.qq.com/audio/bgm.m4a", true},
+		{"rejects empty", "", false},
+		{"rejects hls m3u8", "https://finder.video.qq.com/live/stream.m3u8", false},
+		{"rejects flv live", "https://finder.video.qq.com/live/stream.flv", false},
+		{"rejects dash mpd", "https://finder.video.qq.com/live/stream.mpd", false},
+		{"rejects chunked startIdx", "https://finder.video.qq.com/video.mp4?startIdx=0", false},
+		{"rejects non-http scheme", "file:///etc/passwd", false},
+		{"rejects userinfo", "https://user:pass@finder.video.qq.com/a.mp4", false},
+		{"rejects localhost", "http://localhost:8080/video.mp4", false},
+		{"rejects loopback ip", "http://127.0.0.1:8899/video.mp4", false},
+		{"rejects private rfc1918", "http://192.168.1.1/video.mp4", false},
+		{"rejects link-local metadata", "http://169.254.169.254/latest/meta-data/", false},
+		{"rejects cgnat", "http://100.64.0.1/video.mp4", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason := IsValidDirectMediaURL(tc.in)
+			if got != tc.valid {
+				t.Fatalf("IsValidDirectMediaURL(%q) = (%v, %q), expected %v", tc.in, got, reason, tc.valid)
+			}
+		})
+	}
+}

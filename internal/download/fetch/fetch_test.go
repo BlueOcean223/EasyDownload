@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1314,4 +1315,177 @@ func TestMultipartResumeResetsSafelyWhenValidatorOrPartSizeChanges(t *testing.T)
 			require.NoDirExists(t, partsDir)
 		})
 	}
+}
+
+func TestProxyAwareTransportBypassAndSchemes(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("ALL_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("all_proxy", "")
+
+	var mu sync.RWMutex
+	useUpstream := true
+	upstream := "http://127.0.0.1:7890"
+
+	tr := NewProxyAwareTransport(func() (bool, string) {
+		mu.RLock()
+		defer mu.RUnlock()
+		return useUpstream, upstream
+	})
+
+	mustReq := func(rawURL string) *http.Request {
+		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		require.NoError(t, err)
+		return req
+	}
+
+	// Loopback, .local, and RFC1918/link-local hosts must ALWAYS bypass upstream proxy.
+	bypassURLs := []string{
+		"http://localhost:8899/api",
+		"http://sub.localhost:8080/x",
+		"http://127.0.0.1:8899/api",
+		"http://127.0.1.5/test",
+		"http://[::1]:8899/api",
+		"http://printer.local/status",
+		"http://10.0.0.1/media.mp4",
+		"http://172.16.0.1/media.mp4",
+		"http://172.31.255.254/media.mp4",
+		"http://192.168.1.50/media.mp4",
+		"http://169.254.169.254/latest",
+		"http://[::ffff:127.0.0.1]/local",
+		"http://[::ffff:192.168.1.2]/lan",
+	}
+	for _, raw := range bypassURLs {
+		got, err := tr.Proxy(mustReq(raw))
+		require.NoError(t, err, raw)
+		require.Nil(t, got, "expected direct bypass for %s", raw)
+	}
+
+	// Public hosts and adjacent non-RFC1918 IPs route through configured schemes.
+	schemes := []string{
+		"http://127.0.0.1:7890",
+		"https://proxy.example:8443",
+		"socks5://127.0.0.1:1080",
+		"socks5h://127.0.0.1:1081",
+	}
+	for _, schemeProxy := range schemes {
+		mu.Lock()
+		upstream = schemeProxy
+		mu.Unlock()
+		for _, target := range []string{
+			"https://cdn.example.com/video.mp4",
+			"http://172.15.0.1/video.mp4",
+			"http://172.32.0.1/video.mp4",
+		} {
+			got, err := tr.Proxy(mustReq(target))
+			require.NoError(t, err, schemeProxy)
+			require.NotNil(t, got, schemeProxy)
+			require.Equal(t, schemeProxy, got.String())
+		}
+	}
+
+	// Dynamic disable falls back to fallbackProxyFromEnv (http.ProxyFromEnvironment by default).
+	origFallback := fallbackProxyFromEnv
+	t.Cleanup(func() { fallbackProxyFromEnv = origFallback })
+	fallbackProxyFromEnv = func(req *http.Request) (*url.URL, error) {
+		return &url.URL{Scheme: "http", Host: "127.0.0.1:9999"}, nil
+	}
+	mu.Lock()
+	useUpstream = false
+	mu.Unlock()
+	got, err := tr.Proxy(mustReq("http://cdn.example.com/video.mp4"))
+	require.NoError(t, err)
+	require.Equal(t, &url.URL{Scheme: "http", Host: "127.0.0.1:9999"}, got)
+
+	// Loopback still bypasses even when env fallback would return a proxy.
+	got, err = tr.Proxy(mustReq("http://127.0.0.1:8080/local"))
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
+
+func TestNewWithProxyProviderDynamicToggleWithoutRecreatingClient(t *testing.T) {
+	var proxy1Hits, proxy2Hits, directHits atomic.Int32
+
+	proxy1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy1Hits.Add(1)
+		w.Header().Set("ETag", `"p1"`)
+		_, _ = w.Write([]byte("from-proxy-1"))
+	}))
+	defer proxy1.Close()
+
+	proxy2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy2Hits.Add(1)
+		w.Header().Set("ETag", `"p2"`)
+		_, _ = w.Write([]byte("from-proxy-2"))
+	}))
+	defer proxy2.Close()
+
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHits.Add(1)
+		w.Header().Set("ETag", `"direct"`)
+		_, _ = w.Write([]byte("from-direct"))
+	}))
+	defer direct.Close()
+
+	var mu sync.RWMutex
+	useUpstream := true
+	upstream := proxy1.URL
+
+	client := NewWithProxyProvider(func() (bool, string) {
+		mu.RLock()
+		defer mu.RUnlock()
+		return useUpstream, upstream
+	})
+
+	// 1. Public URL routes through proxy1.
+	dest1 := testDestination(t)
+	res1, err := client.Download(context.Background(), Request{
+		URL: "http://media.example.invalid/a.bin",
+	}, dest1, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("from-proxy-1"), mustReadFile(t, res1.TemporaryPath))
+	require.Equal(t, int32(1), proxy1Hits.Load())
+
+	// 2. Dynamically switch upstream proxy to proxy2 on the SAME fetch.Client.
+	mu.Lock()
+	upstream = proxy2.URL
+	mu.Unlock()
+	dest2 := testDestination(t)
+	res2, err := client.Download(context.Background(), Request{
+		URL: "http://media.example.invalid/b.bin",
+	}, dest2, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("from-proxy-2"), mustReadFile(t, res2.TemporaryPath))
+	require.Equal(t, int32(1), proxy2Hits.Load())
+
+	// 3. Loopback target bypasses upstream proxy even while useUpstream=true.
+	dest3 := testDestination(t)
+	res3, err := client.Download(context.Background(), Request{
+		URL: direct.URL + "/local.bin",
+	}, dest3, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("from-direct"), mustReadFile(t, res3.TemporaryPath))
+	require.Equal(t, int32(1), directHits.Load())
+	require.Equal(t, int32(1), proxy2Hits.Load())
+
+	// 4. Disable upstream proxy dynamically and confirm env fallback works on SAME client.
+	origFallback := fallbackProxyFromEnv
+	t.Cleanup(func() { fallbackProxyFromEnv = origFallback })
+	proxy1URL, err := url.Parse(proxy1.URL)
+	require.NoError(t, err)
+	fallbackProxyFromEnv = func(req *http.Request) (*url.URL, error) {
+		return proxy1URL, nil
+	}
+	mu.Lock()
+	useUpstream = false
+	mu.Unlock()
+	dest4 := testDestination(t)
+	res4, err := client.Download(context.Background(), Request{
+		URL: "http://media.example.invalid/c.bin",
+	}, dest4, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("from-proxy-1"), mustReadFile(t, res4.TemporaryPath))
+	require.Equal(t, int32(2), proxy1Hits.Load())
 }

@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,24 +21,42 @@ import (
 	"EasyDownload/internal/download/fetch"
 	downloadtask "EasyDownload/internal/download/task"
 	"EasyDownload/internal/infra/logger"
+	"EasyDownload/internal/utils"
+)
+
+const (
+	MediaKindVideo  = "video"
+	MediaKindImage  = "image"
+	MediaKindImages = "images"
+	MediaKindAudio  = "audio"
 )
 
 // PlatformData is the complete persisted execution contract for a WeChat
 // download. Runtime execution never reads legacy top-level DecodeKey/Quality.
 type PlatformData struct {
-	URL        string            `json:"url"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	DecodeKey  string            `json:"decodeKey,omitempty"`
-	FileFormat string            `json:"fileFormat,omitempty"`
+	URL              string            `json:"url,omitempty"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	DecodeKey        string            `json:"decodeKey,omitempty"`
+	FileFormat       string            `json:"fileFormat,omitempty"`
+	MediaKind        string            `json:"mediaKind,omitempty"`        // "video" (default), "image", "images", "audio"
+	ImageURLs        []string          `json:"imageUrls,omitempty"`        // multi-image carousel URLs
+	ValidateMP4Magic bool              `json:"validateMp4Magic,omitempty"` // explicit MP4 magic validation hint
 }
 
 func MarshalPlatformData(rawURL string, headers map[string]string, decodeKey, fileFormat string) (json.RawMessage, error) {
-	data := PlatformData{
-		URL:        strings.TrimSpace(rawURL),
-		Headers:    cleanHeaders(headers),
-		DecodeKey:  strings.TrimSpace(decodeKey),
-		FileFormat: strings.TrimSpace(fileFormat),
-	}
+	return MarshalMediaPlatformData(PlatformData{
+		URL:        rawURL,
+		Headers:    headers,
+		DecodeKey:  decodeKey,
+		FileFormat: fileFormat,
+	})
+}
+
+// MarshalMediaPlatformData validates and marshals a complete WeChat PlatformData
+// payload supporting video (encrypted MITM or unencrypted Yuanbao direct MP4),
+// single image, multi-image carousel zip, and audio (BGM) downloads.
+func MarshalMediaPlatformData(data PlatformData) (json.RawMessage, error) {
+	data.normalize()
 	if err := data.Validate(); err != nil {
 		return nil, err
 	}
@@ -47,17 +67,97 @@ func MarshalPlatformData(rawURL string, headers map[string]string, decodeKey, fi
 	return encoded, nil
 }
 
-func (data PlatformData) Validate() error {
-	if strings.TrimSpace(data.URL) == "" {
-		return errors.New("wechat task url is required")
-	}
-	if ok, reason := IsValidVODURL(data.URL); !ok {
-		return fmt.Errorf("invalid wechat video url (%s)", reason)
-	}
-	if data.DecodeKey != "" {
-		if _, err := ParseDecodeKey(data.DecodeKey); err != nil {
-			return fmt.Errorf("invalid wechat decode key: %w", err)
+func (data *PlatformData) normalize() {
+	data.URL = strings.TrimSpace(data.URL)
+	data.DecodeKey = strings.TrimSpace(data.DecodeKey)
+	data.FileFormat = strings.TrimSpace(data.FileFormat)
+	data.MediaKind = strings.ToLower(strings.TrimSpace(data.MediaKind))
+	data.Headers = cleanHeaders(data.Headers)
+	if len(data.ImageURLs) > 0 {
+		cleaned := make([]string, 0, len(data.ImageURLs))
+		for _, u := range data.ImageURLs {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
 		}
+		data.ImageURLs = cleaned
+	}
+}
+
+func (data PlatformData) effectiveMediaKind() string {
+	kind := strings.ToLower(strings.TrimSpace(data.MediaKind))
+	if kind != "" {
+		return kind
+	}
+	if len(data.ImageURLs) > 1 {
+		return MediaKindImages
+	}
+	if len(data.ImageURLs) == 1 && strings.TrimSpace(data.URL) == "" {
+		return MediaKindImage
+	}
+	return MediaKindVideo
+}
+
+func (data PlatformData) Validate() error {
+	kind := data.effectiveMediaKind()
+	switch kind {
+	case MediaKindVideo:
+		if strings.TrimSpace(data.URL) == "" {
+			return errors.New("wechat task url is required")
+		}
+		if data.DecodeKey != "" {
+			if ok, reason := IsValidVODURL(data.URL); !ok {
+				return fmt.Errorf("invalid wechat video url (%s)", reason)
+			}
+			if _, err := ParseDecodeKey(data.DecodeKey); err != nil {
+				return fmt.Errorf("invalid wechat decode key: %w", err)
+			}
+		} else {
+			if ok, reason := IsValidDirectMediaURL(data.URL); !ok {
+				return fmt.Errorf("invalid wechat video url (%s)", reason)
+			}
+		}
+		return nil
+	case MediaKindImage, MediaKindAudio:
+		mediaURL := strings.TrimSpace(data.URL)
+		if mediaURL == "" && kind == MediaKindImage && len(data.ImageURLs) > 0 {
+			mediaURL = strings.TrimSpace(data.ImageURLs[0])
+		}
+		if mediaURL == "" {
+			return fmt.Errorf("wechat %s task url is required", kind)
+		}
+		if ok, reason := IsValidDirectMediaURL(mediaURL); !ok {
+			return fmt.Errorf("invalid wechat %s url (%s)", kind, reason)
+		}
+		return nil
+	case MediaKindImages:
+		urls := data.resolvedImageURLs()
+		if len(urls) == 0 {
+			return errors.New("wechat image album requires at least one image url")
+		}
+		for i, u := range urls {
+			if ok, reason := IsValidDirectMediaURL(u); !ok {
+				return fmt.Errorf("invalid wechat image[%d] url (%s)", i, reason)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported wechat mediaKind %q", kind)
+	}
+}
+
+func (data PlatformData) resolvedImageURLs() []string {
+	if len(data.ImageURLs) > 0 {
+		out := make([]string, 0, len(data.ImageURLs))
+		for _, u := range data.ImageURLs {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	}
+	if u := strings.TrimSpace(data.URL); u != "" {
+		return []string{u}
 	}
 	return nil
 }
@@ -108,6 +208,19 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 	}
 	targetPath := plannedPath(task)
 	temporaryPath := wechatTemporaryPath(task.ID, targetPath)
+	switch data.effectiveMediaKind() {
+	case MediaKindImages:
+		return a.runImageAlbumTask(ctx, task, data, execution, temporaryPath)
+	case MediaKindImage:
+		return a.runSingleAssetTask(ctx, data, execution, temporaryPath, MediaKindImage, "下载微信图片")
+	case MediaKindAudio:
+		return a.runSingleAssetTask(ctx, data, execution, temporaryPath, MediaKindAudio, "下载微信音频")
+	default:
+		return a.runVideoTask(ctx, data, execution, temporaryPath)
+	}
+}
+
+func (a Adapter) runVideoTask(ctx context.Context, data PlatformData, execution downloadtask.TaskExecutionContext, temporaryPath string) error {
 	fetchContext, cancelFetch := context.WithCancel(ctx)
 	defer cancelFetch()
 	var progressMu sync.Mutex
@@ -207,6 +320,18 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 		publishPath = decryptPath
 		publishHash = hashHex
 		publishSize = fileSize
+	} else if !IsValidMP4OrVideoFile(publishPath) {
+		// Unencrypted direct video URLs (such as short-lived Yuanbao / finder-preview
+		// links) may return an HTML/JSON error page with HTTP 200 upon expiry.
+		_ = os.Remove(result.TemporaryPath)
+		_ = os.Remove(result.ResumeStatePath)
+		return wechatPlatformError(
+			"wechat.invalid_video_format",
+			"下载到的文件不是有效的视频格式，链接可能已过期，请重新解析后再试",
+			false,
+			"refresh_source",
+			errors.New("downloaded video lacks valid MP4/video container magic bytes"),
+		)
 	}
 	if publishSize <= 0 {
 		info, err := os.Stat(publishPath)
@@ -236,6 +361,391 @@ func (a Adapter) RunTask(ctx context.Context, task downloadtask.TaskSnapshot, ex
 	return nil
 }
 
+func (a Adapter) runSingleAssetTask(ctx context.Context, data PlatformData, execution downloadtask.TaskExecutionContext, temporaryPath, kind, stageLabel string) error {
+	assetURL := strings.TrimSpace(data.URL)
+	if assetURL == "" && kind == MediaKindImage && len(data.ImageURLs) > 0 {
+		assetURL = strings.TrimSpace(data.ImageURLs[0])
+	}
+	fetchContext, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	var progressMu sync.Mutex
+	var progressErr error
+	reportProgress := func(progress fetch.Progress) {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		if progressErr != nil {
+			return
+		}
+		var stagePercent *float64
+		if progress.Kind == fetch.ProgressReset {
+			zero := 0.0
+			stagePercent = &zero
+		} else if progress.Total > 0 {
+			percent := float64(progress.Downloaded) * 100 / float64(progress.Total)
+			stagePercent = &percent
+		}
+		progressErr = execution.UpdateTaskProgress(downloadtask.TaskProgressUpdate{
+			StageID:      "download",
+			StageLabel:   stageLabel,
+			StagePercent: stagePercent,
+			BytesLoaded:  progress.Downloaded,
+			BytesTotal:   progress.Total,
+		})
+		if progressErr != nil {
+			cancelFetch()
+		}
+	}
+
+	result, err := execution.Fetcher().Download(fetchContext, fetch.FetchRequest{
+		URL:     assetURL,
+		Headers: wechatDownloadHeaders(data.Headers),
+		ResumePolicy: fetch.ResumePolicy{
+			Enabled:                 true,
+			RestartWhenRangeIgnored: true,
+		},
+		RetryPolicy: fetch.RetryPolicy{
+			MaxAttempts:    3,
+			InitialBackoff: 200 * time.Millisecond,
+			MaxBackoff:     2 * time.Second,
+		},
+	}, fetch.Destination{
+		TemporaryPath:   temporaryPath,
+		ResumeStatePath: temporaryPath + ".resume.json",
+	}, reportProgress)
+	progressMu.Lock()
+	reportErr := progressErr
+	progressMu.Unlock()
+	if reportErr != nil {
+		return reportErr
+	}
+	if err != nil {
+		return wechatExecutionError(err)
+	}
+
+	if looksLikeHTMLOrJSONErrorFile(result.TemporaryPath) {
+		_ = os.Remove(result.TemporaryPath)
+		_ = os.Remove(result.ResumeStatePath)
+		return wechatPlatformError(
+			"wechat.invalid_resource",
+			"下载到的媒体文件无效，链接可能已过期，请重新解析",
+			false,
+			"refresh_source",
+			errors.New("downloaded asset looks like HTML/JSON error payload"),
+		)
+	}
+
+	mediaType := detectWeChatAssetMediaType(result.TemporaryPath, assetURL, kind)
+	publishSize := result.Downloaded
+	if publishSize <= 0 {
+		info, statErr := os.Stat(result.TemporaryPath)
+		if statErr != nil {
+			return statErr
+		}
+		publishSize = info.Size()
+	}
+
+	if _, err := execution.PublishFinal(ctx, result.TemporaryPath, downloadtask.TaskArtifactDraft{
+		MediaType: mediaType,
+		Size:      publishSize,
+		SHA256:    result.SHA256,
+		Primary:   true,
+	}); err != nil {
+		return err
+	}
+	bestEffortRemoveWeChatTemporary(execution, result.ResumeStatePath, "resume-sidecar")
+	return nil
+}
+
+func (a Adapter) runImageAlbumTask(ctx context.Context, _ downloadtask.TaskSnapshot, data PlatformData, execution downloadtask.TaskExecutionContext, temporaryPath string) error {
+	urls := data.resolvedImageURLs()
+	total := len(urls)
+	if total == 0 {
+		return wechatPlatformError("wechat.invalid_resource", "微信图集缺少图片地址", false, "refresh_source", errors.New("empty image urls"))
+	}
+
+	tempDir := utils.AlbumTempDir(temporaryPath)
+	state, err := utils.LoadAlbumState(tempDir)
+	if err != nil || state == nil || state.Total != total || state.DestPath != temporaryPath {
+		_ = os.RemoveAll(tempDir)
+		state = &utils.AlbumState{
+			Total:    total,
+			DestPath: temporaryPath,
+			TempDir:  tempDir,
+		}
+		if err := utils.SaveAlbumState(state); err != nil {
+			return err
+		}
+	}
+
+	completed := make(map[int]struct{}, len(state.Completed))
+	var downloadedBytes int64
+	for _, idx := range state.Completed {
+		if idx < 0 || idx >= total {
+			continue
+		}
+		imgPath := utils.AlbumImageTempPath(tempDir, idx)
+		if fi, statErr := os.Stat(imgPath); statErr == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+			completed[idx] = struct{}{}
+			downloadedBytes += fi.Size()
+		}
+	}
+
+	reportAlbumProgress := func(done int, bytesLoaded int64) error {
+		percent := 0.0
+		if total > 0 {
+			percent = float64(done) * 100 / float64(total)
+		}
+		return execution.UpdateTaskProgress(downloadtask.TaskProgressUpdate{
+			StageID:      "album_download",
+			StageLabel:   "下载微信图集",
+			StagePercent: downloadtask.ProgressPercent(percent),
+			BytesLoaded:  bytesLoaded,
+			ItemsDone:    done,
+			ItemsTotal:   total,
+		})
+	}
+	if err := reportAlbumProgress(len(completed), downloadedBytes); err != nil {
+		return err
+	}
+
+	headers := wechatDownloadHeaders(data.Headers)
+	for i, imgURL := range urls {
+		if _, ok := completed[i]; ok {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			_ = saveSortedAlbumState(state, completed)
+			return err
+		}
+		imgTempPath := utils.AlbumImageTempPath(tempDir, i)
+		res, dlErr := execution.Fetcher().Download(ctx, fetch.FetchRequest{
+			URL:     imgURL,
+			Headers: headers,
+			ResumePolicy: fetch.ResumePolicy{
+				Enabled:                 true,
+				RestartWhenRangeIgnored: true,
+			},
+			RetryPolicy: fetch.RetryPolicy{
+				MaxAttempts:    3,
+				InitialBackoff: 200 * time.Millisecond,
+				MaxBackoff:     2 * time.Second,
+			},
+		}, fetch.Destination{
+			TemporaryPath:   imgTempPath,
+			ResumeStatePath: imgTempPath + ".resume.json",
+		}, nil)
+		if dlErr != nil {
+			_ = saveSortedAlbumState(state, completed)
+			return wechatExecutionError(dlErr)
+		}
+		_ = os.Remove(res.ResumeStatePath)
+		if looksLikeHTMLOrJSONErrorFile(res.TemporaryPath) {
+			_ = os.Remove(res.TemporaryPath)
+			_ = saveSortedAlbumState(state, completed)
+			return wechatPlatformError("wechat.invalid_resource", "下载到的图集图片无效，链接可能已过期", false, "refresh_source", errors.New("album image payload looks like HTML/JSON"))
+		}
+		downloadedBytes += res.Downloaded
+		completed[i] = struct{}{}
+		if err := saveSortedAlbumState(state, completed); err != nil {
+			return err
+		}
+		if err := reportAlbumProgress(len(completed), downloadedBytes); err != nil {
+			return err
+		}
+	}
+
+	zipFiles := make([]utils.ZipFile, 0, total)
+	for i, imgURL := range urls {
+		imgPath := utils.AlbumImageTempPath(tempDir, i)
+		ext := detectImageExtension(imgPath, imgURL)
+		zipFiles = append(zipFiles, utils.ZipFile{
+			Path: imgPath,
+			Name: fmt.Sprintf("%02d%s", i+1, ext),
+		})
+	}
+	if err := utils.WriteZipAtomicContext(ctx, temporaryPath, zipFiles, utils.WriteZipOptions{
+		BufferSize: 256 * 1024,
+		Overwrite:  true,
+		Store:      true,
+	}); err != nil {
+		return err
+	}
+
+	size, digest, err := inspectWeChatTempFile(temporaryPath)
+	if err != nil {
+		return err
+	}
+	if _, err := execution.PublishFinal(ctx, temporaryPath, downloadtask.TaskArtifactDraft{
+		MediaType: "application/zip",
+		Size:      size,
+		SHA256:    digest,
+		Primary:   true,
+	}); err != nil {
+		return err
+	}
+	bestEffortRemoveWeChatTempDir(execution, tempDir, "album-temp")
+	return nil
+}
+
+func saveSortedAlbumState(state *utils.AlbumState, completed map[int]struct{}) error {
+	state.Completed = state.Completed[:0]
+	for idx := range completed {
+		state.Completed = append(state.Completed, idx)
+	}
+	sort.Ints(state.Completed)
+	return utils.SaveAlbumState(state)
+}
+
+func inspectWeChatTempFile(filePath string) (int64, string, error) {
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return 0, "", err
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return 0, "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return 0, "", err
+	}
+	return info.Size(), hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func looksLikeHTMLOrJSONErrorFile(filePath string) bool {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 64)
+	n, err := f.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false
+	}
+	sample := strings.ToLower(strings.TrimSpace(string(buf[:n])))
+	if sample == "" {
+		return true
+	}
+	return strings.HasPrefix(sample, "<!doctype html") ||
+		strings.HasPrefix(sample, "<html") ||
+		strings.HasPrefix(sample, "<?xml") ||
+		strings.HasPrefix(sample, "{\"err") ||
+		strings.HasPrefix(sample, "{\"code") ||
+		strings.HasPrefix(sample, "{\"ret")
+}
+
+func detectWeChatAssetMediaType(filePath, rawURL, kind string) string {
+	header := readFileHeaderPrefix(filePath, 16)
+	if kind == MediaKindAudio {
+		if len(header) >= 8 && string(header[4:8]) == "ftyp" {
+			return "audio/mp4"
+		}
+		if len(header) >= 3 && string(header[0:3]) == "ID3" {
+			return "audio/mpeg"
+		}
+		if len(header) >= 2 && header[0] == 0xFF && (header[1]&0xE0) == 0xE0 {
+			return "audio/mpeg"
+		}
+		if len(header) >= 4 && string(header[0:4]) == "OggS" {
+			return "audio/ogg"
+		}
+		if u, err := url.Parse(rawURL); err == nil {
+			switch strings.ToLower(path.Ext(u.Path)) {
+			case ".mp3":
+				return "audio/mpeg"
+			case ".aac":
+				return "audio/aac"
+			case ".ogg":
+				return "audio/ogg"
+			case ".wav":
+				return "audio/wav"
+			}
+		}
+		return "audio/mp4"
+	}
+
+	// Image MIME detection
+	if len(header) >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF {
+		return "image/jpeg"
+	}
+	if len(header) >= 8 && string(header[0:8]) == "\x89PNG\r\n\x1a\n" {
+		return "image/png"
+	}
+	if len(header) >= 12 && string(header[0:4]) == "RIFF" && string(header[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	if len(header) >= 6 && (string(header[0:6]) == "GIF87a" || string(header[0:6]) == "GIF89a") {
+		return "image/gif"
+	}
+	if len(header) >= 12 && string(header[4:8]) == "ftyp" {
+		brand := string(header[8:12])
+		if brand == "avif" || brand == "avis" {
+			return "image/avif"
+		}
+	}
+	if u, err := url.Parse(rawURL); err == nil {
+		switch strings.ToLower(path.Ext(u.Path)) {
+		case ".png":
+			return "image/png"
+		case ".webp":
+			return "image/webp"
+		case ".gif":
+			return "image/gif"
+		case ".avif":
+			return "image/avif"
+		}
+	}
+	return "image/jpeg"
+}
+
+func detectImageExtension(filePath, rawURL string) string {
+	switch detectWeChatAssetMediaType(filePath, rawURL, MediaKindImage) {
+	case "image/png":
+		return ".png"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	case "image/avif":
+		return ".avif"
+	default:
+		return ".jpg"
+	}
+}
+
+func readFileHeaderPrefix(filePath string, n int) []byte {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	readN, err := f.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil
+	}
+	return buf[:readN]
+}
+
+func bestEffortRemoveWeChatTempDir(execution downloadtask.TaskExecutionContext, dirPath, role string) {
+	if strings.TrimSpace(dirPath) == "" {
+		return
+	}
+	if err := os.RemoveAll(dirPath); err != nil && !os.IsNotExist(err) {
+		_ = execution.RecordPostPublishCleanupFailure(downloadtask.TaskArtifact{
+			Kind: downloadtask.TaskArtifactTemporary,
+			Path: dirPath,
+			Metadata: map[string]string{
+				"platform":     string(downloadtask.PlatformWeChat),
+				"role":         role,
+				"cleanupError": err.Error(),
+			},
+		})
+	}
+}
+
 func (Adapter) CleanupTask(_ context.Context, task downloadtask.TaskSnapshot, reason downloadtask.StopReason) error {
 	if reason != downloadtask.StopReasonCancel && reason != downloadtask.StopReasonTaskRemoval {
 		return nil
@@ -259,6 +769,9 @@ func (Adapter) CleanupTask(_ context.Context, task downloadtask.TaskSnapshot, re
 	if err := os.RemoveAll(temporaryPath + ".multipart"); err != nil && !os.IsNotExist(err) {
 		cleanupErr = errors.Join(cleanupErr, err)
 	}
+	if err := os.RemoveAll(utils.AlbumTempDir(temporaryPath)); err != nil && !os.IsNotExist(err) {
+		cleanupErr = errors.Join(cleanupErr, err)
+	}
 	return cleanupErr
 }
 
@@ -273,10 +786,7 @@ func taskPlatformData(task downloadtask.TaskSnapshot) (PlatformData, error) {
 	if err := json.Unmarshal(task.PlatformData, &data); err != nil {
 		return data, fmt.Errorf("invalid wechat platform data: %w", err)
 	}
-	data.URL = strings.TrimSpace(data.URL)
-	data.DecodeKey = strings.TrimSpace(data.DecodeKey)
-	data.FileFormat = strings.TrimSpace(data.FileFormat)
-	data.Headers = cleanHeaders(data.Headers)
+	data.normalize()
 	return data, nil
 }
 

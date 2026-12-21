@@ -1,6 +1,7 @@
 package wechat
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -59,8 +60,9 @@ func (*preservingEncryptedFetcher) Probe(context.Context, fetch.ProbeRequest) (f
 }
 
 type wechatTestExecution struct {
-	fetcher fetch.Fetcher
-	final   string
+	fetcher   fetch.Fetcher
+	final     string
+	lastDraft downloadtask.TaskArtifactDraft
 }
 
 func (e *wechatTestExecution) Fetcher() fetch.Fetcher                  { return e.fetcher }
@@ -77,10 +79,11 @@ func (*wechatTestExecution) RecordCheckpoint(downloadtask.PlatformCheckpointEnve
 	return nil
 }
 func (e *wechatTestExecution) PublishFinal(_ context.Context, temporaryPath string, draft downloadtask.TaskArtifactDraft) (downloadtask.TaskArtifact, error) {
+	e.lastDraft = draft
 	if err := os.Rename(temporaryPath, e.final); err != nil {
 		return downloadtask.TaskArtifact{}, err
 	}
-	return downloadtask.TaskArtifact{Kind: downloadtask.TaskArtifactFinal, Path: e.final, Size: draft.Size, Primary: true}, nil
+	return downloadtask.TaskArtifact{Kind: downloadtask.TaskArtifactFinal, Path: e.final, MediaType: draft.MediaType, Size: draft.Size, Primary: true}, nil
 }
 
 func TestWechatDecryptFailurePreservesTrustedEncryptedFetchForRetry(t *testing.T) {
@@ -181,4 +184,139 @@ func TestDecryptPrefixValidatesWithoutFileCopy(t *testing.T) {
 
 	_, _, err = decryptor.DecryptPrefix(encPath, "987654321")
 	require.Error(t, err)
+}
+
+type mapURLFetcher struct {
+	payloads map[string][]byte
+}
+
+func (f *mapURLFetcher) Download(_ context.Context, req fetch.FetchRequest, destination fetch.Destination, _ fetch.ProgressReporter) (fetch.FetchResult, error) {
+	data, ok := f.payloads[req.URL]
+	if !ok {
+		return fetch.FetchResult{}, &fetch.Error{Kind: fetch.ErrorStatusCode, URL: req.URL, StatusCode: 404}
+	}
+	if err := os.MkdirAll(filepath.Dir(destination.TemporaryPath), 0o755); err != nil {
+		return fetch.FetchResult{}, err
+	}
+	if err := os.WriteFile(destination.TemporaryPath, data, 0o600); err != nil {
+		return fetch.FetchResult{}, err
+	}
+	sum := sha256.Sum256(data)
+	return fetch.FetchResult{
+		TemporaryPath:   destination.TemporaryPath,
+		ResumeStatePath: destination.ResumeStatePath,
+		Downloaded:      int64(len(data)),
+		Total:           int64(len(data)),
+		SHA256:          hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+func (*mapURLFetcher) Probe(context.Context, fetch.ProbeRequest) (fetch.ProbeResult, error) {
+	return fetch.ProbeResult{}, nil
+}
+
+func TestWechatAdapter_UnencryptedDirectMP4ValidatesMagicBytes(t *testing.T) {
+	directURL := "https://finder.video.qq.com/251/direct_yuanbao.mp4"
+
+	// 1. Valid unencrypted MP4 succeeds without DecodeKey.
+	dir := t.TempDir()
+	finalMP4 := filepath.Join(dir, "ok.mp4")
+	validExec := &wechatTestExecution{
+		fetcher: &mapURLFetcher{payloads: map[string][]byte{directURL: testMP4Payload()}},
+		final:   finalMP4,
+	}
+	platformData, err := MarshalPlatformData(directURL, nil, "", "")
+	require.NoError(t, err)
+	err = NewAdapter().RunTask(context.Background(), downloadtask.TaskSnapshot{
+		PlatformDataVersion: downloadtask.CurrentPlatformDataVersion,
+		ID:                  "wechat-direct-mp4-ok",
+		OutputPolicy:        downloadtask.OutputPolicy{PlannedFinalPath: finalMP4},
+		PlatformData:        platformData,
+	}, validExec)
+	require.NoError(t, err)
+	require.Equal(t, "video/mp4", validExec.lastDraft.MediaType)
+	require.Equal(t, testMP4Payload(), mustReadWechatFile(t, finalMP4))
+
+	// 2. Expired direct URL returning HTML fails with wechat.invalid_video_format.
+	badFinal := filepath.Join(dir, "bad.mp4")
+	badExec := &wechatTestExecution{
+		fetcher: &mapURLFetcher{payloads: map[string][]byte{directURL: []byte("<html>403 Forbidden</html>")}},
+		final:   badFinal,
+	}
+	err = NewAdapter().RunTask(context.Background(), downloadtask.TaskSnapshot{
+		PlatformDataVersion: downloadtask.CurrentPlatformDataVersion,
+		ID:                  "wechat-direct-mp4-html",
+		OutputPolicy:        downloadtask.OutputPolicy{PlannedFinalPath: badFinal},
+		PlatformData:        platformData,
+	}, badExec)
+	var taskErr *downloadtask.TaskError
+	require.ErrorAs(t, err, &taskErr)
+	require.Equal(t, "wechat.invalid_video_format", taskErr.Code)
+	require.NoFileExists(t, badFinal)
+}
+
+func TestWechatAdapter_SingleImageMultiImageAlbumAndAudio(t *testing.T) {
+	jpegBytes := append([]byte{0xFF, 0xD8, 0xFF, 0xE0}, []byte("fake-jpeg-data")...)
+	pngBytes := append([]byte("\x89PNG\r\n\x1a\n"), []byte("fake-png-data")...)
+	m4aBytes := testMP4Payload()
+
+	img1 := "https://shmmsns.qpic.cn/mmsns/img1"
+	img2 := "https://shmmsns.qpic.cn/mmsns/img2"
+	bgmURL := "https://finder.video.qq.com/bgm/song.m4a"
+	fetcher := &mapURLFetcher{payloads: map[string][]byte{
+		img1:   jpegBytes,
+		img2:   pngBytes,
+		bgmURL: m4aBytes,
+	}}
+
+	// Single image publishes with image/jpeg (NOT video/mp4) and skips ValidateVideoFormat.
+	dir := t.TempDir()
+	imgFinal := filepath.Join(dir, "photo.jpg")
+	imgExec := &wechatTestExecution{fetcher: fetcher, final: imgFinal}
+	imgData, err := MarshalMediaPlatformData(PlatformData{URL: img1, MediaKind: MediaKindImage})
+	require.NoError(t, err)
+	require.NoError(t, NewAdapter().RunTask(context.Background(), downloadtask.TaskSnapshot{
+		PlatformDataVersion: downloadtask.CurrentPlatformDataVersion,
+		ID:                  "wechat-single-img",
+		OutputPolicy:        downloadtask.OutputPolicy{PlannedFinalPath: imgFinal},
+		PlatformData:        imgData,
+	}, imgExec))
+	require.Equal(t, "image/jpeg", imgExec.lastDraft.MediaType)
+	require.Equal(t, jpegBytes, mustReadWechatFile(t, imgFinal))
+
+	// Multi-image carousel packs into atomic zip with sniffed extensions.
+	zipFinal := filepath.Join(dir, "carousel.zip")
+	zipExec := &wechatTestExecution{fetcher: fetcher, final: zipFinal}
+	albumData, err := MarshalMediaPlatformData(PlatformData{
+		MediaKind: MediaKindImages,
+		ImageURLs: []string{img1, img2},
+	})
+	require.NoError(t, err)
+	require.NoError(t, NewAdapter().RunTask(context.Background(), downloadtask.TaskSnapshot{
+		PlatformDataVersion: downloadtask.CurrentPlatformDataVersion,
+		ID:                  "wechat-album-zip",
+		OutputPolicy:        downloadtask.OutputPolicy{PlannedFinalPath: zipFinal},
+		PlatformData:        albumData,
+	}, zipExec))
+	require.Equal(t, "application/zip", zipExec.lastDraft.MediaType)
+	zr, err := zip.OpenReader(zipFinal)
+	require.NoError(t, err)
+	defer zr.Close()
+	require.Len(t, zr.File, 2)
+	require.Equal(t, "01.jpg", zr.File[0].Name)
+	require.Equal(t, "02.png", zr.File[1].Name)
+
+	// BGM audio publishes with audio/mp4 (NOT video/mp4).
+	bgmFinal := filepath.Join(dir, "bgm.m4a")
+	bgmExec := &wechatTestExecution{fetcher: fetcher, final: bgmFinal}
+	bgmData, err := MarshalMediaPlatformData(PlatformData{URL: bgmURL, MediaKind: MediaKindAudio})
+	require.NoError(t, err)
+	require.NoError(t, NewAdapter().RunTask(context.Background(), downloadtask.TaskSnapshot{
+		PlatformDataVersion: downloadtask.CurrentPlatformDataVersion,
+		ID:                  "wechat-bgm-audio",
+		OutputPolicy:        downloadtask.OutputPolicy{PlannedFinalPath: bgmFinal},
+		PlatformData:        bgmData,
+	}, bgmExec))
+	require.Equal(t, "audio/mp4", bgmExec.lastDraft.MediaType)
+	require.Equal(t, m4aBytes, mustReadWechatFile(t, bgmFinal))
 }

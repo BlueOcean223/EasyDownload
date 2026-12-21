@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -188,6 +189,119 @@ func (e *Error) Unwrap() error {
 type Client struct {
 	doer     HTTPDoer
 	sidecars sidecarStore
+}
+
+// ProxyConfigProvider dynamically supplies the current upstream proxy setting
+// per outbound request so runtime toggles take effect without recreating Client.
+type ProxyConfigProvider func() (useUpstream bool, upstreamProxy string)
+
+// fallbackProxyFromEnv defaults to http.ProxyFromEnvironment; tests may override
+// it to avoid poisoning net/http's process-wide envProxyOnce cache.
+var fallbackProxyFromEnv = http.ProxyFromEnvironment
+
+// NewProxyAwareTransport constructs an *http.Transport that:
+//   - Always bypasses proxies (DIRECT) for loopback hosts (localhost, 127.0.0.1,
+//     ::1, *.local) and RFC1918 / link-local private IP literals.
+//   - Routes requests through the provider's upstream proxy (http, https,
+//     socks5, socks5h) when enabled and non-empty.
+//   - Falls back to http.ProxyFromEnvironment otherwise.
+func NewProxyAwareTransport(provider ProxyConfigProvider) *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil {
+			return nil, nil
+		}
+		if shouldBypassProxyHost(req.URL.Hostname()) {
+			return nil, nil
+		}
+		if provider != nil {
+			useUpstream, rawProxy := provider()
+			rawProxy = strings.TrimSpace(rawProxy)
+			if useUpstream && rawProxy != "" {
+				parsed, err := parseUpstreamProxyURL(rawProxy)
+				if err != nil {
+					return nil, err
+				}
+				return parsed, nil
+			}
+		}
+		return fallbackProxyFromEnv(req)
+	}
+	return tr
+}
+
+// NewProxyAwareHTTPClient returns an *http.Client backed by NewProxyAwareTransport.
+func NewProxyAwareHTTPClient(provider ProxyConfigProvider, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: NewProxyAwareTransport(provider),
+		Timeout:   timeout,
+	}
+}
+
+// NewWithProxyProvider constructs a fetch Client using a dynamic proxy-aware
+// HTTP client. It relies on per-request no-progress watchdogs instead of a
+// global client timeout so large media transfers do not time out prematurely.
+func NewWithProxyProvider(provider ProxyConfigProvider) *Client {
+	return New(NewProxyAwareHTTPClient(provider, 0))
+}
+
+func shouldBypassProxyHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified()
+}
+
+func parseUpstreamProxyURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, errors.New("empty upstream proxy url")
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid upstream proxy url: %w", err)
+	}
+	parsed.Scheme = strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	switch parsed.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("unsupported upstream proxy scheme %q", parsed.Scheme)
+	}
+	if strings.TrimSpace(parsed.Hostname()) == "" {
+		return nil, errors.New("upstream proxy host is required")
+	}
+	return parsed, nil
 }
 
 func New(doer HTTPDoer) *Client {

@@ -47,3 +47,71 @@ func TestFromVideoInfoBuildsStablePrivateCandidates(t *testing.T) {
 		"known WeChat volatile query parameters must not split one detection",
 	)
 }
+
+func TestFromVideoInfoFormatsRichSpecLabelsAndImageMime(t *testing.T) {
+	observedAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+
+	videoInput := wechat.VideoInfo{
+		ID:        "vid-rich",
+		URL:       "https://finder.video.qq.com/251/stodownload?encfilekey=abc&m=1",
+		Title:     "Rich Spec Video",
+		MediaType: 4,
+		Width:     1080,
+		Height:    1920,
+		Specs: []wechat.VideoSpec{
+			{
+				FileFormat:   "xWT111",
+				Width:        1080,
+				Height:       1920,
+				DurationMs:   60000,
+				FileSize:     44354764, // ~42.3 MB
+				BitRate:      8000000,
+				CodingFormat: "h265",
+			},
+			{
+				FileFormat: "xWT112",
+				Width:      1280,
+				Height:     720,
+			},
+			{
+				FileFormat: "legacyFmt",
+			},
+		},
+	}
+
+	detected := FromVideoInfo(videoInput, observedAt)
+	require.Len(t, detected.Candidates, 4)
+	require.Equal(t, "video/mp4", detected.Candidates[0].MimeType)
+	require.Equal(t, "1080P · H.265 · 42.3 MB", detected.Candidates[1].Quality)
+	require.Equal(t, int64(44354764), detected.Candidates[1].SizeBytes)
+	require.Equal(t, "video/mp4", detected.Candidates[1].MimeType)
+	require.Equal(t, "720P", detected.Candidates[2].Quality)
+	require.Empty(t, detected.Candidates[3].Quality)
+
+	store := detection.NewMemoryStore(10)
+	change, err := store.Upsert(context.Background(), detected)
+	require.NoError(t, err)
+	cands := change.Public().Snapshot.Videos[0].Candidates
+	require.Equal(t, "原始画质", cands[0].Label)
+	require.Equal(t, "1080P · H.265 · 42.3 MB", cands[1].Label)
+	require.Equal(t, "720P", cands[2].Label)
+	require.Equal(t, "legacyFmt", cands[3].Label)
+
+	// Image carousel post sets image/jpeg MimeType and exposes all images.
+	imgInput := wechat.VideoInfo{
+		ID:        "img-post",
+		URL:       "https://shmmsns.qpic.cn/mmsns/p1",
+		Title:     "图文",
+		MediaType: 9,
+		Images: []string{
+			"https://shmmsns.qpic.cn/mmsns/p1",
+			"https://shmmsns.qpic.cn/mmsns/p2.png",
+		},
+	}
+	imgDetected := FromVideoInfo(imgInput, observedAt)
+	require.Len(t, imgDetected.Candidates, 3)
+	require.Equal(t, "image/jpeg", imgDetected.Candidates[0].MimeType)
+	require.Equal(t, "image/jpeg", imgDetected.Candidates[1].MimeType)
+	require.Equal(t, "image/png", imgDetected.Candidates[2].MimeType)
+	require.Equal(t, "图片 2/2", imgDetected.Candidates[2].Quality)
+}

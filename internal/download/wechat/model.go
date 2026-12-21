@@ -9,16 +9,17 @@ type VideoInfo struct {
 	CoverURL       string      `json:"coverUrl"`
 	Title          string      `json:"title"` // From description field
 	FileSize       float64     `json:"fileSize"`
-	DecodeKey      string      `json:"decodeKey"`      // Decryption key
-	MediaType      int         `json:"mediaType"`      // 9=image, others=video
-	FileFormats    []string    `json:"fileFormats"`    // Available quality formats (for backward compatibility)
-	Specs          []VideoSpec `json:"specs"`          // Detailed spec info for each quality
-	Author         string      `json:"author"`         // Author nickname from contact
-	AuthorAvatar   string      `json:"authorAvatar"`   // Author avatar URL from contact
-	Duration       int         `json:"duration"`       // Video duration in milliseconds
-	Width          int         `json:"width"`          // Video width
-	Height         int         `json:"height"`         // Video height
-	IsCurrentVideo bool        `json:"isCurrentVideo"` // Whether this is the current playing video
+	DecodeKey      string      `json:"decodeKey"`        // Decryption key
+	MediaType      int         `json:"mediaType"`        // 9/2=image, others=video
+	Images         []string    `json:"images,omitempty"` // Multi-image carousel URLs for image posts
+	FileFormats    []string    `json:"fileFormats"`      // Available quality formats (for backward compatibility)
+	Specs          []VideoSpec `json:"specs"`            // Detailed spec info for each quality
+	Author         string      `json:"author"`           // Author nickname from contact
+	AuthorAvatar   string      `json:"authorAvatar"`     // Author avatar URL from contact
+	Duration       int         `json:"duration"`         // Video duration in milliseconds
+	Width          int         `json:"width"`            // Video width
+	Height         int         `json:"height"`           // Video height
+	IsCurrentVideo bool        `json:"isCurrentVideo"`   // Whether this is the current playing video
 	// Diagnostics / context from injected JS (optional)
 	PageKey string `json:"pageKey,omitempty"`
 	Href    string `json:"href,omitempty"`
@@ -28,10 +29,13 @@ type VideoInfo struct {
 
 // VideoSpec represents video specification for a specific quality.
 type VideoSpec struct {
-	FileFormat string `json:"fileFormat"`
-	Width      int    `json:"width"`
-	Height     int    `json:"height"`
-	DurationMs int    `json:"durationMs"`
+	FileFormat   string `json:"fileFormat"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	DurationMs   int    `json:"durationMs"`
+	FileSize     int64  `json:"fileSize,omitempty"`
+	BitRate      int64  `json:"bitRate,omitempty"`
+	CodingFormat string `json:"codingFormat,omitempty"`
 }
 
 // objectDescMedia represents a single media item in objectDesc.
@@ -47,10 +51,13 @@ type objectDescMedia struct {
 
 // objectDescSpec represents video specification in objectDesc.
 type objectDescSpec struct {
-	FileFormat string `json:"fileFormat"`
-	DurationMs int    `json:"durationMs"`
-	Width      int    `json:"width"`
-	Height     int    `json:"height"`
+	FileFormat   string      `json:"fileFormat"`
+	DurationMs   int         `json:"durationMs"`
+	Width        int         `json:"width"`
+	Height       int         `json:"height"`
+	FileSize     interface{} `json:"fileSize"`     // Can be string or number
+	BitRate      interface{} `json:"bitRate"`      // Can be string or number
+	CodingFormat string      `json:"codingFormat"` // e.g. "h264", "h265"
 }
 
 // objectDescContact represents author contact information in objectDesc.
@@ -93,6 +100,7 @@ type wxProfilePayload struct {
 	Height     int                `json:"height"`
 	Spec       []objectDescSpec   `json:"spec"`
 	FileFormat []string           `json:"fileFormat"`
+	Images     []string           `json:"images,omitempty"`
 	Contact    *objectDescContact `json:"contact"`
 }
 

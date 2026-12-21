@@ -2,6 +2,7 @@ package wechat
 
 import (
 	"EasyDownload/internal/infra/logger"
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ const (
 
 // Handler handles WeChat Channels payloads for video detection and download triggers.
 type Handler struct {
+	httpClient        *http.Client
 	onVideoDetected   func(VideoInfo)
 	onDownloadRequest func(VideoInfo)
 	callbackMu        sync.RWMutex
@@ -37,7 +39,20 @@ type Handler struct {
 
 // NewHandler creates a new Handler instance.
 func NewHandler() *Handler {
-	return &Handler{}
+	return NewHandlerWithHTTPClient(nil)
+}
+
+// NewHandlerWithHTTPClient creates a Handler that routes outbound size probes
+// through client (using a per-request timeout context rather than mutating client).
+func NewHandlerWithHTTPClient(client *http.Client) *Handler {
+	return &Handler{httpClient: client}
+}
+
+func (h *Handler) probeHTTPClient() *http.Client {
+	if h != nil && h.httpClient != nil {
+		return h.httpClient
+	}
+	return &http.Client{}
 }
 
 // SetVideoCallback sets the callback function for detected videos.
@@ -150,7 +165,7 @@ func (h *Handler) maybeProbeAndUpdateFileSize(videoInfo *VideoInfo) {
 	urlToProbe := videoInfo.URL
 	base := *videoInfo
 	go func() {
-		size, err := probeContentLengthByRange(urlToProbe)
+		size, err := h.probeContentLengthByRange(urlToProbe)
 		if err != nil || size <= 0 {
 			h.probedSizes.Delete(probeKey)
 			return
@@ -185,9 +200,11 @@ func (h *Handler) maybeProbeAndUpdateFileSize(videoInfo *VideoInfo) {
 // probeContentLengthByRange determines the total file size by making an HTTP Range request.
 // It requests only the first byte (bytes=0-0) and parses the Content-Range header
 // to extract the total size. Falls back to Content-Length if Content-Range is unavailable.
-func probeContentLengthByRange(rawURL string) (int64, error) {
-	client := &http.Client{Timeout: 6 * time.Second}
-	req, err := http.NewRequest("GET", rawURL, nil)
+func (h *Handler) probeContentLengthByRange(rawURL string) (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -196,7 +213,7 @@ func probeContentLengthByRange(rawURL string) (int64, error) {
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36")
 	req.Header.Set("Referer", "https://channels.weixin.qq.com/")
 
-	resp, err := client.Do(req)
+	resp, err := h.probeHTTPClient().Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -327,6 +344,9 @@ func hasServerImprovement(prev, next VideoInfo) bool {
 		return true
 	}
 	if prev.Height == 0 && next.Height > 0 {
+		return true
+	}
+	if len(prev.Images) < len(next.Images) {
 		return true
 	}
 	return false
