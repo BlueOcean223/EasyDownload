@@ -6,6 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### 新增
+- **微信视频号零证书分享链接直下（腾讯元宝双步免证书模式，默认推荐）**：
+  - 首页聚合链接框（`Home.vue`、`platformDetector.ts`）自动识别 `weixin.qq.com/sph/...`、`channels.weixin.qq.com/finder-preview/pages/sph?id=...` 与中文分享文案，新增 `WechatResult.vue` 解析工作区（由 `WECHAT_YUANBAO_LINK_ENABLED` 开关控制）。
+  - 支持未登录匿名公开预览（作者、封面、发布时间、地点及中文格式化互动计数 `*CountFmt` 解析），以及绑定个人腾讯元宝账号后的双步直链解析：Step 1 携带 `X-Id` / `T-Userid` 请求 `yuanbao.tencent.com/api/weixin/get_parse_result` 换取短期 `generalToken`/`exportId`（强制 5 秒串行防风控限速），Step 2 严格剥离 Cookie 与用户头请求 `channels.weixin.qq.com/finder-preview/api/feed/get_feed_info`，直下无加密 H.264/H.265 MP4（含并发有界 `Range: bytes=0-0` 体积探测）、单图/多图轮播（`.zip`）与 BGM 音频（`.m4a`）。
+  - 新增应用内 Chrome / Edge / Chromium / Brave 无头 CDP 实时扫码登录（`YuanbaoLogin.vue`、`YuanbaoQRLoginManager`）：通过 `Fetch.enable` 直接拦截微信二维码 PNG 与 `long.open.weixin.qq.com` / `lp.open.weixin.qq.com` 长轮询状态码（`404` 已扫码、`405` 确认同步并加速至 `250ms` 轮询、`402`/`403` 过期取消），同时支持手动粘贴 Cookie 或 `Copy as cURL` 命令。
+- **代理接管三模式与三段式实时健康诊断条**：
+  - 设置页新增 `proxyMode` 配置项（`global` 全局代理 / `pac` 本地 PAC 分流 / `manual` 仅监听不改系统代理，纳入统一 Settings 事务并标记为 `FieldEffectDynamic`）。
+  - 「视频号」页面新增三段式代理健康诊断条（**代理收到流量 → 页面注入成功 → 已捕获视频**，由 `GetProxyDiagnostics` 驱动），实时展示自动级联上游、TLS 握手异常与已跳过直播计数，并给出上下文排障提示。
+- **本地视频极速离线解密工具**：
+  - 「视频号」页工具栏新增「本地解密」（`SelectEncryptedVideoFile`、`DecryptWechatVideoFile`），支持选择本地加密视频与 `decodeKey` 离线解密输出不覆盖原文件的 `<原文件名>_decrypted.mp4`；先在内存中执行 `DecryptPrefix` 校验密钥与容器前缀再单遍流式写出，错误密钥毫秒级快速失败，避免对大文件产生无效磁盘拷贝。
+
+### 修复
+- **根治 macOS CA 证书安装 `-60007` 错误与跨平台孤儿证书清理**：
+  - `internal/proxy/cert_darwin.go` 改为默认在当前 GUI 会话直接调用 `/usr/bin/security add-trusted-cert -r trustRoot -k <login.keychain-db>` 写入用户信任域（单次 Touch ID / 密码授权，不再通过 `osascript` 调用信任设置 API），安装后签发 7 天临时叶子证书校验真实 SSL 信任链；企业 MDM 禁用用户级信任时自动降级为「提权写入 `System.keychain` → 非 root 设置信任」两步方案，第二步失败或取消时自动提权回滚删除防止产生孤儿证书。
+  - 新增跨平台 `GetCertStatus()` / `CertStatus` 检测未信任孤儿证书与信任域（macOS `user`/`admin`、Windows `system`/`user`），完善 macOS 与 Windows `UninstallCert()` 以彻底清除历史或重新生成本地 `ca.crt` 后的残留 Root CA，并在设置页提供一键清理孤儿证书与打开证书目录入口。
+- **防止 `StopProxy` 取消授权导致系统断网**：
+  - 当关闭代理调用 `systemProxy.Disable()` 失败（如用户在 macOS 取消网络代理授权弹窗）时，保持本地代理继续监听并返回明确提示，避免系统代理仍指向已关闭端口造成全机断网。
+- **macOS 自然滚动捕获、多档 `spec[]` 保留与媒体形态识别修复**：
+  - 修复注入脚本 `02_pending_and_gating.js` 的滚动方向假设，改为方向无关的播放确认机制并将待展示队列窗口放宽至 60 秒，解决 macOS 自然滚动及向上回翻视频漏捕获的问题。
+  - 修复视频号 MITM 多档清晰度 `spec[]` 被后续 DOM 标题刷新覆盖的问题（`05_ui_and_video.js` 保留更丰富 `spec[]` 并触发改进重载，`handler.go` `hasServerImprovement` 评估有效规格与元数据评分，`parser.go` 按 `LevelOrder` / 有效码率 / 分辨率 / 体积排序择优），并在检测列表展示清晰度、编码、码率与文件大小标签。
+  - 严格区分 `mediaType == 9`（或含 `liveInfo`）直播流与 `mediaType == 2` 图文轮播，防止直播被误判为图集；JS 响应改写显式跳过 `wasm_video_decode` 解码器脚本。
+  - 修复未加密视频号直链（无 `decodeKey` 且无 `fileFormat`）被误剥离 `X-snsvideoflag` 参数的问题，并兼容 `finder-preview` 响应中 `data.errMsg` 为 JSON 对象（`{type, title, content}`）时的错误提取。
+
+### 优化
+- **ECDSA P-256 缓存叶子签发器与模块化嵌入式注入脚本**：
+  - 新增 `internal/proxy/cert_signer.go`，复用单份 ECDSA P-256 叶子私钥配合线程安全有界 LRU/TTL 缓存（64 主机 / 24h TTL），显著降低 MITM 握手延迟并强制 TLS 1.2+ 与 `http/1.1` ALPN；精简 MITM 白名单（移除冗余 `wxapp.tc.qq.com`）并剥离 `CSP` 及 `<script integrity>` SRI 属性。
+  - 将内联注入脚本拆分为 `internal/proxy/scripts/01_bootstrap.js` ~ `05_ui_and_video.js` 五个 `//go:embed` 模块；诊断 trace 严格受 `window.__easydownload_debug__` 门控，非 debug 模式下零 trace 请求洪峰。
+- **Clash / Mihomo 上游代理自动链式继承与 PAC 共存**：
+  - `StartProxy` 启动前通过 `DetectPreExistingProxy` 自动探测已运行的 Clash / Mihomo / Surge 系统代理并临时级联为 `autoUpstreamProxy`（显式 `upstreamProxy` 优先，停止时自动清空）；`pac` 模式生成的 `/proxy.pac` 自动将非白名单外部流量级联至有效上游代理，同时保持回环、`*.local` 与 RFC1918 私网 `DIRECT`。
+  - 通过共享 `fetch.NewProxyAwareTransport` / `fetch.NewProxyAwareHTTPClient` 为下载队列、微信探测、元宝解析与自动更新提供统一动态代理感知传输层。
+- **大视频 `moov` 感知流式解密与解析缓存 TTL**：
+  - `internal/download/wechat/decryptor.go` 新增 `validateMoovBox`（含跨候选 `encLen` 边界的 `trak` 子 box 校验），防止真实加密前缀大于 `128 KiB` 时仅因 `ftyp` + `moov` 头合法而被误判通过。
+  - 后端 `WechatShareInfo` 缓存增加 15 分钟 TTL 与 32 条容量淘汰；通过 `NormalizeSingleLineTitle` 清洗 HTML 标签、实体与多行控制符并规范日志转义。
+
+### 安全与可靠性
+- **`proxy_restore.json` 崩溃恢复与损坏兜底**：修改系统代理前以 `0600` 原子写入 `{appDataDir}/proxy_restore.json`（剥离自身端点并保护既有有效备份）；正常停止时比对第三方代理接管避免误覆盖，异常崩溃重启后由 `RecoverStaleProxy` 自动恢复网络（遇到损坏备份自动清理并回退残留端点检测）。
+- **代理凭据脱敏与防自循环**：新增 `RedactProxyURL` 对日志与 `ProxyDiagnostics` 中的上游代理 URL 密码字段全面脱敏（兼容无协议头及畸形输入）；上游代理与共享 `fetch` 传输层强制旁路回环与内网地址并阻断本机监听端口自循环。
+- **元宝凭据隔离与临时 CDP 浏览器进程树清理**：
+  - `credential.ParseYuanbaoCookieInput` 仅提取最小字段（`hy_user`/`hy_token`/`hy_source`）存入系统安全凭据库，绝不回传前端或写入日志；凭据与 `X-Id`/`T-Userid` 仅发往 `yuanbao.tencent.com`，绝不泄漏给微信域名或媒体 CDN；直链下载前预检 `Content-Type` 并校验 MP4 魔数，防止过期直链将 HTML/JSON 错误页保存为视频。
+  - CDP 无头浏览器仅绑定 `127.0.0.1` 随机端口并启用 `--use-mock-keychain`、`--password-store=basic`、`--no-proxy-server` 与 `--disable-extensions`；Unix 通过进程组（`Setpgid` + `SIGTERM`/`SIGKILL` `-pid`）、Windows 通过 `HideWindow` + `taskkill /T /F` 彻底回收浏览器进程树，并在应用启动与会话启动前自动清理超过 30 分钟的过期临时配置目录（`CleanupStaleCDPProfiles`）。
+
 ## [2.1.0] - 2026-12-09
 
 ### Added

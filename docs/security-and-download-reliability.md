@@ -65,9 +65,9 @@ CONNECT 处理采用严格白名单：只有 `MITMDomains()` 中的页面/脚本
 
 - 代理实例使用独立的 `okConnect` / `mitmConnect`，不修改 `goproxy` 包级全局状态；所有域名匹配正则均严格锚定主机边界。
 - 虚拟端点 `/res-downloader/wechat` 仅在 HTTPS `channels.weixin.qq.com` 主机上生效，常量时间校验每会话随机注入的 `X-EasyDownload-WeChat-Token` 反 CSRF 令牌并限制请求体大小为 `4 MiB`；注入脚本的诊断 trace 严格受 `window.__easydownload_debug__`（与 `proxyDebug` 联动）门控，非调试态零 trace 上报。
-- HTML 改写仅作用于白名单页面，剥离 `Alt-Svc`、`Content-Security-Policy` / `Content-Security-Policy-Report-Only` 响应头及 `<script integrity=...>` SRI 属性，下发 `Cache-Control: no-store`；标签查找使用纯 ASCII 大小写折叠避免多字节 Unicode 切片越界；HTML/JS 响应检查与解压均受 `32 MiB` 上限保护，超限或不支持编码直接完整透传原始流。
-- 本地代理通过 `NonproxyHandler` 在 `http://127.0.0.1:{proxyPort}/proxy.pac` 提供无缓存 PAC 脚本，仅将 `MITMDomains()` 路由至本机代理，其余主机返回 `DIRECT`。
-- 上游代理链同时支持 MITM HTTP 请求与透传 HTTPS `CONNECT` 隧道（HTTP/HTTPS `CONNECT` 与 SOCKS5/SOCKS5h）。`shouldBypassUpstreamHost` 对 `localhost`、`*.localhost`、`*.local`、回环、RFC1918 私网、链路本地及未指定 IP 强制直连；`isSelfProxyTarget` 与设置校验双重阻止指向本机 `proxyPort` 的自循环代理配置。
+- HTML 改写仅作用于白名单页面，剥离 `Alt-Svc`、`Content-Security-Policy` / `Content-Security-Policy-Report-Only` 响应头及 `<script integrity=...>` SRI 属性，下发 `Cache-Control: no-store`；标签查找使用纯 ASCII 大小写折叠避免多字节 Unicode 切片越界；JS 响应改写显式跳过 `wasm_video_decode` 解码器脚本；HTML/JS 响应检查与解压均受 `32 MiB` 上限保护，超限或不支持编码直接完整透传原始流。
+- 本地代理通过 `NonproxyHandler` 在 `http://127.0.0.1:{proxyPort}/proxy.pac` 提供无缓存 PAC 脚本：将 `MITMDomains()` 路由至 `PROXY 127.0.0.1:{proxyPort}`；当存在有效上游代理（显式 `upstreamProxy` 或自动级联 `autoUpstreamProxy`，且非自循环）时，保持短主机名、`localhost`、`*.localhost`、`*.local`、回环、RFC1918 私网与链路本地/ULA 地址 `DIRECT`，并将其余外部流量级联至 `<PROXY|SOCKS5> <upstream>; DIRECT`（无上游时其余主机返回 `DIRECT`）。
+- 上游代理链同时支持 MITM HTTP 请求与透传 HTTPS `CONNECT` 隧道（HTTP/HTTPS `CONNECT` 与 SOCKS5/SOCKS5h）。`shouldBypassUpstreamHost` 对 `localhost`、`*.localhost`、`*.local`、回环、RFC1918 私网、链路本地及未指定 IP 强制直连；`isSelfProxyTarget` 与设置校验双重阻止指向本机 `proxyPort` 的自循环代理配置；所有日志与 `ProxyDiagnostics` 输出的代理 URL 均经 `RedactProxyURL` 脱敏内嵌密码（兼容无协议头与畸形 URL）。
 
 ### 2.2 Root CA 与 ECDSA 叶子证书 TLS 卫生
 
@@ -80,18 +80,20 @@ CONNECT 处理采用严格白名单：只有 `MITMDomains()` 中的页面/脚本
 
 `internal/proxy/cert_darwin.go` 通过 Apple 规范路径彻底规避 `-60007`：
 
-- **默认用户信任域（`login.keychain-db`）**：安装前先探测 `security user-trust-settings-enable`；未禁用时直接从 GUI 会话调用 `/usr/bin/security add-trusted-cert -r trustRoot -k <login.keychain-db> <ca.crt>`（不使用 `-d`，不经 `osascript`），由系统弹出单次原生 Touch ID / 密码框写入用户信任域。安装后签发 7 天临时叶子证书执行 `security verify-cert -p ssl -n channels.weixin.qq.com -L -q` 校验真实 SSL 信任链（失败回退 basic 策略校验）。
+- **默认用户信任域（`login.keychain-db`）**：安装前先探测 `security user-trust-settings-enable`；未禁用时直接从 GUI 会话调用 `/usr/bin/security add-trusted-cert -r trustRoot -k <login.keychain-db> <ca.crt>`（不使用 `-d`，不经 `osascript`），由系统弹出单次原生 Touch ID / 密码框写入用户信任域。安装后签发 7 天临时 ECDSA P-256 叶子证书执行 `security verify-cert -p ssl -n channels.weixin.qq.com -L -q` 严格校验真实 SSL 信任链（仅当生成或写入临时叶子文件本身意外失败时才回退 basic 策略校验，显式 SSL 信任失败一律报错）。
 - **MDM 禁用用户信任时的两步管理员回退与回滚**：若企业 MDM 显式禁用了用户级信任设置，则自动拆分为两步：Step 1 仅提权写入证书对象（`security add-certificates -k /Library/Keychains/System.keychain <ca.crt>`，不调用信任设置 API）；Step 2 直接在 GUI 会话调用非 root 的 `security add-trusted-cert -d -r trustRoot <ca.crt>`。若 Step 2 被取消或失败，立即尝试提权回滚删除（`delete-certificate -Z <sha1>`），避免留下未信任孤儿证书。
-- **残留探测与双域清理（`CertStatus` / `UninstallCert`）**：`CertStatus()` 同时检查信任校验结果、`login.keychain-db` 与 `/Library/Keychains/System.keychain`，返回 `installed`、`hasOrphan`、`trustDomain`（`user`/`admin`/`system`/`""`）与 `certPath`。`UninstallCert()` 先直接清理用户域信任与证书，再对历史/残留系统域按安全顺序清理：先在 GUI 会话直接执行 `security remove-trusted-cert -d`（若本地 `ca.crt` 已丢失，则先导出匹配证书到临时文件再移除信任，绝不放进 `osascript`），最后仅提权执行 `security delete-certificate -Z <sha1>`。代理运行期间仍禁止卸载 CA 证书。
+- **跨平台孤儿探测与双域清理（`CertStatus` / `UninstallCert`）**：
+  - macOS：`CertStatus()` 同时检查信任校验结果、`login.keychain-db` 与 `/Library/Keychains/System.keychain`，返回 `installed`、`hasOrphan`、`trustDomain`（`user`/`admin`/`""`）与 `certPath`。`UninstallCert()` 先直接清理用户域信任与证书，再对历史/残留系统域按安全顺序清理：先在 GUI 会话直接执行 `security remove-trusted-cert -d`（`removeDarwinTrustCerts` 始终从钥匙串导出全部匹配 CN 证书再逐一移除信任，确保与本地 `ca.crt` SHA-1 不同的历史孤儿根证书也被彻底清除，绝不放进 `osascript`），最后仅提权执行 `security delete-certificate -Z <sha1>`。
+  - Windows：`CertStatus()` 与 `UninstallCert()` 同时检查 `LocalMachine` 与 `CurrentUser` 的 `ROOT` 存储（`trustDomain` 区分 `system` / `user`），同时匹配本地 `ca.crt` 精确 DER 与 `isEasyDownloadRootCA`（`CN="EasyDownload Root CA"`、`O=["EasyDownload"]`）孤儿证书，即使本地 `ca.crt` 已删除或重新生成也可干净清理。代理运行期间仍禁止卸载 CA 证书。
 
-### 2.4 系统代理共存与 `proxy_restore.json` 崩溃恢复
+### 2.4 系统代理共存、`StopProxy` 防断网与 `proxy_restore.json` 崩溃恢复
 
-- **持久恢复备份（`internal/proxy/sysproxy_restore.go`）**：在 `global` 或 `pac` 模式修改系统代理前，先将原系统代理快照原子写入 `{appDataDir}/proxy_restore.json`（权限 `0600`，含 schema 版本、平台标识、`selfProxy`/`selfPac` 及原状态）。写入前会剔除任何指向 EasyDownload 自身监听端口或 `/proxy.pac` 的记录，且若磁盘已存在未清理的备份文件则拒绝覆盖，防止重复启动损坏原始备份。
+- **持久恢复备份（`internal/proxy/sysproxy_restore.go`）**：在 `global` 或 `pac` 模式修改系统代理前，先将原系统代理快照原子写入 `{appDataDir}/proxy_restore.json`（权限 `0600`，含 schema 版本、平台标识、`selfProxy`/`selfPac` 及原状态）。写入前会剔除任何指向 EasyDownload 自身监听端口或 `/proxy.pac` 的记录；若磁盘已存在有效备份则保留其原始基线，若检测到损坏、版本不兼容或跨平台异常的备份文件则记告警并以当前净快照覆盖（或于崩溃恢复阶段删除并回退至残留端点直检）。
 - **平台精准接管与共存**：
   - macOS（`sysproxy_darwin.go`）通过 `scutil --nwi` 与 `networksetup -listnetworkserviceorder` 定位活跃网络服务（探测失败时回退全部服务），合并保留原有绕过域并补齐 `localhost`、`127.0.0.1`、`::1`、`*.local` 与 RFC1918 / 链路本地网段。
   - Windows（`sysproxy_windows.go`）完整快照并还原 `HKCU\...\Internet Settings` 下的 `ProxyEnable`、`ProxyServer`、`ProxyOverride` 与 `AutoConfigURL`，修改后即时通知 WinINet 与 WinHTTP。
-  - `StartProxy` 启动前调用 `DetectPreExistingProxy` 自动探测已存在的 Clash / Mihomo / Surge 系统代理并作为临时 `autoUpstreamProxy` 自动级联（用户显式 `upstreamProxy` 优先，`Stop()` 自动清空）；`manual` 模式完全不修改操作系统代理设置。
-- **无破坏停止与启动自愈**：`Disable()` 先检查当前 OS 代理是否仍指向 EasyDownload；若用户或第三方代理工具已接管，则直接清理本地状态与备份文件，零授权弹窗且绝不覆盖第三方代理。应用正常退出时先执行 `Disable()` 再停止本地代理监听；若发生崩溃或强杀，下次启动时 `RecoverStaleProxy()` 自动读取 `proxy_restore.json`（或清理残留的本机 `127.0.0.1:{proxyPort}` / `/proxy.pac` 指向）恢复网络。
+  - `StartProxy` 启动前调用 `DetectPreExistingProxy` 自动探测已存在的 Clash / Mihomo / Surge 系统代理并作为临时 `autoUpstreamProxy` 自动级联（用户显式 `upstreamProxy` 优先，`Stop()` 自动清空），在 `global` 与 `pac` 模式下均可无缝共存；`manual` 模式完全不修改操作系统代理设置。
+- **无破坏停止、防断网保护与启动自愈**：`Disable()` 先检查当前 OS 代理是否仍指向 EasyDownload；若用户或第三方代理工具已接管，则直接清理本地状态与备份文件，零授权弹窗且绝不覆盖第三方代理。当 `StopProxy()` 调用 `systemProxy.Disable()` 失败（例如用户取消 macOS 网络代理授权弹窗）时，刻意保持本地代理继续监听并返回错误，避免系统代理仍指向已关闭端口造成全机断网。应用正常退出时先执行 `Disable()` 再停止本地代理监听；若发生崩溃或强杀，下次启动时 `RecoverStaleProxy()` 自动读取 `proxy_restore.json`（或清理残留的本机 `127.0.0.1:{proxyPort}` / `/proxy.pac` 指向）恢复网络。
 
 ## 3. 下载队列与状态持久化
 
@@ -180,10 +182,10 @@ SESSDATA 只用于 Bilibili API/auth 请求和权限判断，不发送给媒体 
 
 视频号零证书分享链接模式采用严格自备个人账号（BYO Account）与最小权限隔离（`internal/infra/credential/credential.go`、`internal/download/wechat/yuanbao.go`、`yuanbao_cdp.go`）：
 
-- **凭据最小化提取与安全存储**：`ParseYuanbaoCookieInput` 仅从原始 Cookie、HTTP 请求头或 `Copy as cURL` 命令中提取并校验 `hy_user`、`hy_token` 与可选 `hy_source`（默认 `web`），剔除一切无关浏览器 Cookie 并拒绝控制字符/非法字符。归一化结果存入系统钥匙串（键 `yuanbao_cookie`；钥匙串不可用时降级至 `~/.easydownload/.credentials.enc`，目录 `0700`、文件 `0600`、AES-256-GCM 加密）。原始 Cookie 绝不写入日志，也不通过 `GetYuanbaoAccountStatus` 等 Wails DTO 回传前端。
-- **严格域隔离**：元宝凭据仅附加在 Step 1 请求 `POST https://yuanbao.tencent.com/api/weixin/get_parse_result` 上；匿名预览、Step 2 请求 `channels.weixin.qq.com/finder-preview/api/feed/get_feed_info` 以及后续媒体 CDN 下载均显式删除 `Cookie` 头（`req.Header.Del("Cookie")`），绝不向微信域名或第三方 CDN 发送元宝 Cookie。
-- **仅限回环的临时 Chrome/Edge CDP 扫码会话**：`YuanbaoQRLoginManager` 启动本地无头浏览器时强制绑定 `--remote-debugging-address=127.0.0.1` 与系统分配的随机回环端口，使用独立临时目录（`os.MkdirTemp("", "easydownload-yuanbao-cdp-*")`）并禁用扩展；CDP HTTP 与 WebSocket 客户端显式设置 `Proxy: nil` 仅直连本机回环。每次启动新会话都会先清理旧会话；确认登录、超时（3 分钟 TTL）、用户取消（`CancelYuanbaoQRLogin`）或应用退出（`App.shutdown`）时确定性调用 `Browser.close`、终止浏览器进程并删除临时配置目录（含 Windows 文件句柄释放重试）。
-- **防风控限速与直接媒体安全校验**：Step 1 通过单槽信号量强制串行与 `5s` 最小间隔；`DownloadWechatShareMedia` 仅从后端有界缓存（最多 32 条）解析媒体 URL，并由 `IsValidDirectMediaURL` 拦截 `localhost`、`*.local`、回环、私网、链路本地、多播、未指定与 CGNAT（`100.64.0.0/10`）主机、含 `userinfo` URL 及直播流清单。
+- **凭据最小化提取与安全存储**：`ParseYuanbaoCookieInput` 仅从原始 Cookie、HTTP 请求头或 `Copy as cURL` 命令中提取并校验 `hy_user`、`hy_token` 与可选 `hy_source`（默认 `web`），剔除一切无关浏览器 Cookie 并拒绝控制字符/非法字符。归一化结果存入系统钥匙串（键 `yuanbao_cookie`；钥匙串不可用时降级至 `~/.easydownload/.credentials.enc`，目录 `0700`、文件 `0600`、AES-256-GCM 加密）。原始 Cookie 绝不写入日志，也不通过 `GetYuanbaoAccountStatus` 等 Wails DTO 回传前端（仅返回脱敏后的 `maskedUserId`）。
+- **严格域隔离**：元宝凭据及由 `hy_user` 派生的 `X-Id` / `T-Userid` 请求头仅附加在 Step 1 请求 `POST https://yuanbao.tencent.com/api/weixin/get_parse_result` 上；匿名预览、Step 2 请求 `channels.weixin.qq.com/finder-preview/api/feed/get_feed_info`、有界 `Range: bytes=0-0` 体积探测以及后续媒体 CDN 下载均使用无 `Jar` 的 `cookieFreeClient()` 并显式删除 `Cookie`、`X-Id`、`T-Userid` 请求头，绝不向微信域名或第三方 CDN 泄漏元宝凭据。
+- **仅限回环的临时 Chrome/Edge CDP 扫码会话**：`YuanbaoQRLoginManager` 启动本地无头浏览器时强制绑定 `--remote-debugging-address=127.0.0.1` 与系统分配的随机回环端口，使用独立临时目录（`os.MkdirTemp("", "easydownload-yuanbao-cdp-*")`），并启用 `--disable-extensions`、`--use-mock-keychain`、`--password-store=basic` 与 `--no-proxy-server`；CDP HTTP 与 WebSocket 客户端显式设置 `Proxy: nil` 仅直连本机回环。`Fetch.enable` 响应拦截仅限定微信开放平台扫码与长轮询 URL，且在 `defer` 中始终放行响应防止浏览器卡死。`lifecycleMu` 串行化启动/取消/退出：确认登录、超时（3 分钟 TTL）、用户取消（`CancelYuanbaoQRLogin`）或应用退出（`App.shutdown`）时确定性执行进程树终止（Unix 通过 `Setpgid: true` 向 `-pid` 发送 `SIGTERM`/`SIGKILL`，Windows 使用 `HideWindow: true` + `taskkill /PID <pid> /T /F`）并删除临时配置目录（含 Windows 文件句柄释放重试）；应用启动与会话启动前调用 `CleanupStaleCDPProfiles()` 清理超过 30 分钟的残留临时目录。
+- **防风控限速、缓存边界与直接媒体安全校验**：Step 1 通过单槽信号量强制串行与 `5s` 最小间隔；`DownloadWechatShareMedia` 仅从后端有界缓存（最多 32 条、15 分钟 TTL、读写深拷贝）解析媒体 URL，由 `IsValidDirectMediaURL` 拦截 `localhost`、`*.local`、回环、私网、链路本地、多播、未指定与 CGNAT（`100.64.0.0/10`）主机、含 `userinfo` URL 及直播流清单，并在下载前预检 `Content-Type` 拒绝错误页；同时通过 `NormalizeSingleLineTitle` 与日志 `%q` 转义防止抓取的外部多行标题注入伪造日志行。
 
 ## 6. 检测列表边界
 
