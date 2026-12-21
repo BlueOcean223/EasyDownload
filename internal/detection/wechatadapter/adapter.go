@@ -77,7 +77,8 @@ func FromVideoInfo(video wechat.VideoInfo, observedAt time.Time) detection.Video
 	if !math.IsNaN(video.FileSize) && !math.IsInf(video.FileSize, 0) && video.FileSize > 0 && video.FileSize <= float64(math.MaxInt64) {
 		fileSize = int64(video.FileSize)
 	}
-	isImagePost := video.MediaType == 9 || video.MediaType == 2
+	// Only mediaType == 2 represents WeChat image/carousel posts (mediaType == 9 is live stream).
+	isImagePost := video.MediaType == 2
 	defaultMimeType := "video/mp4"
 	if isImagePost {
 		defaultMimeType = detectImageMimeFromURL(video.URL)
@@ -86,10 +87,20 @@ func FromVideoInfo(video wechat.VideoInfo, observedAt time.Time) detection.Video
 			"imageCount": fmt.Sprintf("%d", max(1, len(video.Images))),
 		}
 	}
+
+	sortedSpecs := wechat.NormalizeWechatSpecs(video.Specs)
+
+	origWidth, origHeight := video.Width, video.Height
+	if origWidth == 0 && origHeight == 0 && len(sortedSpecs) > 0 {
+		origWidth, origHeight = sortedSpecs[0].Width, sortedSpecs[0].Height
+	}
+	origLabel := formatOriginalCandidateLabel(isImagePost, len(video.Images), origWidth, origHeight, fileSize)
+
 	detected.Candidates = append(detected.Candidates, detection.Resource{
 		ID: "original", URL: video.URL, Headers: headers, DecodeKey: video.DecodeKey,
 		MimeType: defaultMimeType,
-		Width:    video.Width, Height: video.Height, DurationMS: video.Duration,
+		Label:    origLabel,
+		Width:    origWidth, Height: origHeight, DurationMS: video.Duration,
 		SizeBytes: fileSize, Default: true,
 	})
 	if isImagePost && len(video.Images) > 1 {
@@ -98,26 +109,30 @@ func FromVideoInfo(video wechat.VideoInfo, observedAt time.Time) detection.Video
 			if imgURL == "" {
 				continue
 			}
+			label := fmt.Sprintf("图片 %d/%d", idx+1, len(video.Images))
 			detected.Candidates = append(detected.Candidates, detection.Resource{
 				ID:       fmt.Sprintf("image:%d", idx+1),
 				URL:      imgURL,
 				Headers:  headers,
 				MimeType: detectImageMimeFromURL(imgURL),
-				Quality:  fmt.Sprintf("图片 %d/%d", idx+1, len(video.Images)),
+				Label:    label,
+				Quality:  label,
 			})
 		}
 	}
-	seenFormats := make(map[string]struct{}, len(video.Specs)+len(video.FileFormats))
-	for _, spec := range video.Specs {
+	seenFormats := make(map[string]struct{}, len(sortedSpecs)+len(video.FileFormats))
+	for _, spec := range sortedSpecs {
 		format := strings.TrimSpace(spec.FileFormat)
 		if format == "" {
 			continue
 		}
 		seenFormats[format] = struct{}{}
+		quality := formatSpecQualityLabel(spec)
 		detected.Candidates = append(detected.Candidates, detection.Resource{
 			ID: "format:" + format, URL: video.URL, Headers: headers, DecodeKey: video.DecodeKey,
 			FileFormat: format, MimeType: defaultMimeType,
-			Quality: formatSpecQualityLabel(spec),
+			Label:   quality,
+			Quality: quality,
 			Width:   spec.Width, Height: spec.Height,
 			DurationMS: spec.DurationMs, SizeBytes: spec.FileSize,
 		})
@@ -139,8 +154,25 @@ func FromVideoInfo(video wechat.VideoInfo, observedAt time.Time) detection.Video
 	return detected
 }
 
+func formatOriginalCandidateLabel(isImagePost bool, imageCount, width, height int, fileSize int64) string {
+	if isImagePost {
+		if imageCount > 1 {
+			return fmt.Sprintf("全部原图 (%d张)", imageCount)
+		}
+		return "原图"
+	}
+	parts := []string{"原始画质"}
+	if res := specResolutionEdge(width, height); res > 0 {
+		parts = append(parts, fmt.Sprintf("%dP", res))
+	}
+	if fileSize > 0 {
+		parts = append(parts, formatHumanSize(fileSize))
+	}
+	return strings.Join(parts, " · ")
+}
+
 func formatSpecQualityLabel(spec wechat.VideoSpec) string {
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 4)
 
 	res := specResolutionEdge(spec.Width, spec.Height)
 	if res > 0 {
@@ -149,10 +181,30 @@ func formatSpecQualityLabel(spec wechat.VideoSpec) string {
 	if codec := normalizeCodecLabel(spec.CodingFormat); codec != "" {
 		parts = append(parts, codec)
 	}
+	if mbps := wechat.EffectiveSpecBitrateMbps(spec); mbps > 0 {
+		parts = append(parts, formatBitrateMbps(mbps))
+	}
 	if spec.FileSize > 0 {
 		parts = append(parts, formatHumanSize(spec.FileSize))
 	}
+	if len(parts) == 0 && spec.LevelOrder > 0 {
+		switch {
+		case spec.LevelOrder <= 100:
+			parts = append(parts, "高画质")
+		case spec.LevelOrder <= 200:
+			parts = append(parts, "中画质")
+		default:
+			parts = append(parts, "低画质")
+		}
+	}
 	return strings.Join(parts, " · ")
+}
+
+func formatBitrateMbps(mbps float64) string {
+	if mbps >= 1.0 {
+		return fmt.Sprintf("%.1f Mbps", mbps)
+	}
+	return fmt.Sprintf("%.0f kbps", mbps*1000.0)
 }
 
 func specResolutionEdge(width, height int) int {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -364,23 +365,44 @@ func (l *Logger) ClearAllLogs() error {
 }
 
 // Global logger instance
-var globalLogger *Logger
-var globalLoggerOnce sync.Once
+var (
+	globalLoggerMu sync.RWMutex
+	globalLogger   *Logger
+)
 
-// GetGlobalLogger returns the global logger instance
+// GetGlobalLogger returns the global logger instance.
+// During `go test`, it skips opening ~/.easydownload/logs/easydownload.log so
+// unit tests never pollute the user's application log file.
 func GetGlobalLogger() *Logger {
-	globalLoggerOnce.Do(func() {
-		homeDir, _ := os.UserHomeDir()
-		logDir := filepath.Join(homeDir, ".easydownload", "logs")
-		globalLogger = NewLogger(logDir)
-		globalLogger.Init()
-	})
+	globalLoggerMu.RLock()
+	l := globalLogger
+	globalLoggerMu.RUnlock()
+	if l != nil {
+		return l
+	}
+
+	globalLoggerMu.Lock()
+	defer globalLoggerMu.Unlock()
+	if globalLogger != nil {
+		return globalLogger
+	}
+	if testing.Testing() {
+		globalLogger = NewLogger("")
+		return globalLogger
+	}
+	homeDir, _ := os.UserHomeDir()
+	logDir := filepath.Join(homeDir, ".easydownload", "logs")
+	l = NewLogger(logDir)
+	_ = l.Init()
+	globalLogger = l
 	return globalLogger
 }
 
-// SetGlobalLogger sets the global logger instance
-func SetGlobalLogger(logger *Logger) {
-	globalLogger = logger
+// SetGlobalLogger sets the global logger instance safely.
+func SetGlobalLogger(l *Logger) {
+	globalLoggerMu.Lock()
+	globalLogger = l
+	globalLoggerMu.Unlock()
 }
 
 // Info logs an informational message using the global logger

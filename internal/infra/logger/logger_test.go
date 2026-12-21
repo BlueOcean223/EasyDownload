@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -330,4 +331,45 @@ func TestLoggerCleanOldLogs(t *testing.T) {
 	if _, err := os.Stat(logger.GetLogPath()); os.IsNotExist(err) {
 		t.Error("Current log file should not be removed")
 	}
+}
+
+func TestGlobalLoggerTestHygieneAndSync(t *testing.T) {
+	t.Cleanup(func() {
+		SetGlobalLogger(nil)
+	})
+
+	// Under `go test`, default GetGlobalLogger must NOT open ~/.easydownload/logs/easydownload.log.
+	SetGlobalLogger(nil)
+	defaultLogger := GetGlobalLogger()
+	if defaultLogger == nil {
+		t.Fatal("expected non-nil default logger")
+	}
+	if _, err := defaultLogger.GetCurrentFileSize(); err == nil {
+		t.Fatal("expected test global logger not to open a disk log file")
+	}
+
+	// SetGlobalLogger before GetGlobalLogger must be preserved (never overwritten).
+	SetGlobalLogger(nil)
+	custom := NewLogger(t.TempDir())
+	SetGlobalLogger(custom)
+	if got := GetGlobalLogger(); got != custom {
+		t.Fatalf("expected custom global logger to be preserved, got %p vs %p", got, custom)
+	}
+
+	// Concurrent GetGlobalLogger / SetGlobalLogger / Info must be race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if j%3 == 0 {
+					SetGlobalLogger(NewLogger(""))
+				}
+				_ = GetGlobalLogger()
+				Info("concurrent log %d-%d", id, j)
+			}
+		}(i)
+	}
+	wg.Wait()
 }

@@ -287,6 +287,7 @@ func mergeResources(existing, incoming []Resource) []Resource {
 		current.DecodeKey = preferIncoming(current.DecodeKey, resource.DecodeKey)
 		current.FileFormat = preferIncoming(current.FileFormat, resource.FileFormat)
 		current.MimeType = preferIncoming(current.MimeType, resource.MimeType)
+		current.Label = preferIncoming(current.Label, resource.Label)
 		current.Quality = preferIncoming(current.Quality, resource.Quality)
 		if resource.Width > 0 {
 			current.Width = resource.Width

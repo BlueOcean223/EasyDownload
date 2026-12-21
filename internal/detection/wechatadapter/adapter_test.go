@@ -58,20 +58,28 @@ func TestFromVideoInfoFormatsRichSpecLabelsAndImageMime(t *testing.T) {
 		MediaType: 4,
 		Width:     1080,
 		Height:    1920,
+		FileSize:  10485760, // 10.0 MB
 		Specs: []wechat.VideoSpec{
+			{
+				FileFormat: "xWT112",
+				Width:      1280,
+				Height:     720,
+				LevelOrder: 200,
+			},
 			{
 				FileFormat:   "xWT111",
 				Width:        1080,
 				Height:       1920,
 				DurationMs:   60000,
 				FileSize:     44354764, // ~42.3 MB
-				BitRate:      8000000,
+				VideoBitrate: 4200,     // 4.2 Mbps
 				CodingFormat: "h265",
+				LevelOrder:   100,
 			},
 			{
-				FileFormat: "xWT112",
-				Width:      1280,
-				Height:     720,
+				FileFormat: "xWT111", // duplicate should be deduplicated
+				Width:      1080,
+				Height:     1920,
 			},
 			{
 				FileFormat: "legacyFmt",
@@ -82,7 +90,8 @@ func TestFromVideoInfoFormatsRichSpecLabelsAndImageMime(t *testing.T) {
 	detected := FromVideoInfo(videoInput, observedAt)
 	require.Len(t, detected.Candidates, 4)
 	require.Equal(t, "video/mp4", detected.Candidates[0].MimeType)
-	require.Equal(t, "1080P · H.265 · 42.3 MB", detected.Candidates[1].Quality)
+	require.Equal(t, "原始画质 · 1080P · 10.0 MB", detected.Candidates[0].Label)
+	require.Equal(t, "1080P · H.265 · 4.2 Mbps · 42.3 MB", detected.Candidates[1].Quality)
 	require.Equal(t, int64(44354764), detected.Candidates[1].SizeBytes)
 	require.Equal(t, "video/mp4", detected.Candidates[1].MimeType)
 	require.Equal(t, "720P", detected.Candidates[2].Quality)
@@ -92,17 +101,17 @@ func TestFromVideoInfoFormatsRichSpecLabelsAndImageMime(t *testing.T) {
 	change, err := store.Upsert(context.Background(), detected)
 	require.NoError(t, err)
 	cands := change.Public().Snapshot.Videos[0].Candidates
-	require.Equal(t, "原始画质", cands[0].Label)
-	require.Equal(t, "1080P · H.265 · 42.3 MB", cands[1].Label)
+	require.Equal(t, "原始画质 · 1080P · 10.0 MB", cands[0].Label)
+	require.Equal(t, "1080P · H.265 · 4.2 Mbps · 42.3 MB", cands[1].Label)
 	require.Equal(t, "720P", cands[2].Label)
 	require.Equal(t, "legacyFmt", cands[3].Label)
 
-	// Image carousel post sets image/jpeg MimeType and exposes all images.
+	// Image carousel post (mediaType == 2) sets image/jpeg MimeType and exposes all images.
 	imgInput := wechat.VideoInfo{
 		ID:        "img-post",
 		URL:       "https://shmmsns.qpic.cn/mmsns/p1",
 		Title:     "图文",
-		MediaType: 9,
+		MediaType: 2,
 		Images: []string{
 			"https://shmmsns.qpic.cn/mmsns/p1",
 			"https://shmmsns.qpic.cn/mmsns/p2.png",
@@ -111,7 +120,20 @@ func TestFromVideoInfoFormatsRichSpecLabelsAndImageMime(t *testing.T) {
 	imgDetected := FromVideoInfo(imgInput, observedAt)
 	require.Len(t, imgDetected.Candidates, 3)
 	require.Equal(t, "image/jpeg", imgDetected.Candidates[0].MimeType)
+	require.Equal(t, "全部原图 (2张)", imgDetected.Candidates[0].Label)
 	require.Equal(t, "image/jpeg", imgDetected.Candidates[1].MimeType)
 	require.Equal(t, "image/png", imgDetected.Candidates[2].MimeType)
 	require.Equal(t, "图片 2/2", imgDetected.Candidates[2].Quality)
+
+	// Live stream (mediaType == 9) must NOT be misclassified as an image post.
+	liveInput := wechat.VideoInfo{
+		ID:        "live-post",
+		URL:       "https://finder.video.qq.com/live/cover.jpg",
+		Title:     "直播",
+		MediaType: 9,
+	}
+	liveDetected := FromVideoInfo(liveInput, observedAt)
+	require.Len(t, liveDetected.Candidates, 1)
+	require.Equal(t, "video/mp4", liveDetected.Candidates[0].MimeType)
+	require.Empty(t, liveDetected.Metadata["mediaType"])
 }

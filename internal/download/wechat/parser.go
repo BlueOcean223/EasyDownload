@@ -1,9 +1,13 @@
 package wechat
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -38,63 +42,33 @@ func ParseVideoPayload(data []byte) (*VideoInfo, error) {
 		return nil, fmt.Errorf("live/stream url ignored: %s", fullURL)
 	}
 
-	// FileSize can be either number or string in JSON, handle both
-	var fileSize float64
-	switch v := media.FileSize.(type) {
-	case float64:
-		fileSize = v
-	case string:
-		fmt.Sscanf(v, "%f", &fileSize)
+	fileSize := parseFlexFloat64(firstNonNil(media.FileSize, media.FileSizeSnake))
+	specs, formats, specDuration, specWidth, specHeight := parseObjectDescSpecs(media.Spec)
+
+	duration := specDuration
+	if duration == 0 {
+		duration = parseMediaDurationMs(media)
+	}
+	width := specWidth
+	if width == 0 {
+		width = parseFlexInt(media.Width)
+	}
+	height := specHeight
+	if height == 0 {
+		height = parseFlexInt(media.Height)
 	}
 
-	// Extract video specs (quality variants) and use first available values for dimensions/duration
-	var formats []string
-	var specs []VideoSpec
-	var duration, width, height int
-	for _, spec := range media.Spec {
-		if spec.FileFormat != "" {
-			formats = append(formats, spec.FileFormat)
-			specs = append(specs, VideoSpec{
-				FileFormat:   spec.FileFormat,
-				Width:        spec.Width,
-				Height:       spec.Height,
-				DurationMs:   spec.DurationMs,
-				FileSize:     parseFlexInt64(spec.FileSize),
-				BitRate:      parseFlexInt64(spec.BitRate),
-				CodingFormat: strings.TrimSpace(spec.CodingFormat),
-			})
-		}
-		// Use first non-zero values for video metadata
-		if duration == 0 && spec.DurationMs > 0 {
-			duration = spec.DurationMs
-		}
-		if width == 0 && spec.Width > 0 {
-			width = spec.Width
-		}
-		if height == 0 && spec.Height > 0 {
-			height = spec.Height
-		}
-	}
+	mediaType, images := resolveMediaTypeAndImages(payload.MediaType, payload.LiveInfo, payload.Media)
 
-	images := collectCarouselImages(payload.Media, media.MediaType)
-
-	// Title priority: description > title > domTitle (DOM document title)
-	title := strings.TrimSpace(payload.Description)
-	if title == "" {
-		title = strings.TrimSpace(payload.Title)
-	}
-	if title == "" {
-		title = strings.TrimSpace(payload.DomTitle)
-	}
+	// Title priority: description > flowCardDesc.description > finderNewlifeDesc.richTextTitle > title > domTitle
+	title := extractPayloadTitle(payload.Description, payload.FlowCardDesc, payload.FinderNewlifeDesc, payload.Title, payload.DomTitle)
 
 	// Extract author info from contact object
 	author := ""
 	authorAvatar := ""
 	if payload.Contact != nil {
-		if payload.Contact.Nickname != "" {
-			author = payload.Contact.Nickname
-		}
-		authorAvatar = payload.Contact.HeadURL
+		author = NormalizeSingleLineTitle(payload.Contact.Nickname)
+		authorAvatar = payload.Contact.resolvedHeadURL()
 	}
 
 	// ID priority: explicit ID > pageKey > generated timestamp
@@ -109,12 +83,13 @@ func ParseVideoPayload(data []byte) (*VideoInfo, error) {
 	return &VideoInfo{
 		ID:           id,
 		URL:          fullURL,
-		CoverURL:     media.CoverURL,
+		CoverURL:     resolveMediaCoverURL(media),
 		Title:        title,
 		FileSize:     fileSize,
 		DecodeKey:    media.DecodeKey,
-		MediaType:    media.MediaType,
+		MediaType:    mediaType,
 		Images:       images,
+		BGMURL:       extractMITMBGMURL(payload.FollowPostInfo),
 		FileFormats:  formats,
 		Specs:        specs,
 		Author:       author,
@@ -145,59 +120,39 @@ func ParseWxProfile(data []byte) (*VideoInfo, error) {
 		return nil, fmt.Errorf("live/stream url ignored: %s", p.URL)
 	}
 
-	title := strings.TrimSpace(p.Title)
+	title := NormalizeSingleLineTitle(p.Title)
 
-	formats := make([]string, 0)
-	specs := make([]VideoSpec, 0)
-	if len(p.FileFormat) > 0 {
-		formats = append(formats, p.FileFormat...)
-	}
-	if len(p.Spec) > 0 {
-		for _, sp := range p.Spec {
-			if sp.FileFormat != "" {
-				if len(formats) == 0 || !contains(formats, sp.FileFormat) {
-					formats = append(formats, sp.FileFormat)
-				}
-				specs = append(specs, VideoSpec{
-					FileFormat:   sp.FileFormat,
-					Width:        sp.Width,
-					Height:       sp.Height,
-					DurationMs:   sp.DurationMs,
-					FileSize:     parseFlexInt64(sp.FileSize),
-					BitRate:      parseFlexInt64(sp.BitRate),
-					CodingFormat: strings.TrimSpace(sp.CodingFormat),
-				})
-			}
+	specs, formats, specDuration, specWidth, specHeight := parseObjectDescSpecs(p.Spec)
+	for _, rawFmt := range p.FileFormat {
+		ff := strings.TrimSpace(rawFmt)
+		if ff != "" && !contains(formats, ff) {
+			formats = append(formats, ff)
 		}
 	}
 
-	duration := p.Duration
+	duration := parseFlexInt(p.Duration)
 	if duration == 0 {
-		duration = p.DurationMs
+		duration = parseFlexInt(p.DurationMs)
 	}
-	width := p.Width
-	height := p.Height
-	if len(p.Spec) > 0 {
-		if duration == 0 && p.Spec[0].DurationMs > 0 {
-			duration = p.Spec[0].DurationMs
-		}
-		if width == 0 && p.Spec[0].Width > 0 {
-			width = p.Spec[0].Width
-		}
-		if height == 0 && p.Spec[0].Height > 0 {
-			height = p.Spec[0].Height
-		}
+	if duration == 0 {
+		duration = specDuration
+	}
+	width := parseFlexInt(p.Width)
+	if width == 0 {
+		width = specWidth
+	}
+	height := parseFlexInt(p.Height)
+	if height == 0 {
+		height = specHeight
 	}
 
 	author := ""
 	authorAvatar := ""
 	if p.Contact != nil {
-		if strings.TrimSpace(p.Contact.Nickname) != "" {
-			author = p.Contact.Nickname
-		}
-		authorAvatar = p.Contact.HeadURL
+		author = NormalizeSingleLineTitle(p.Contact.Nickname)
+		authorAvatar = p.Contact.resolvedHeadURL()
 	} else if strings.TrimSpace(p.Nickname) != "" {
-		author = p.Nickname
+		author = NormalizeSingleLineTitle(p.Nickname)
 	}
 
 	id := strings.TrimSpace(p.ID)
@@ -210,12 +165,12 @@ func ParseWxProfile(data []byte) (*VideoInfo, error) {
 
 	mediaType := 4
 	var images []string
-	if strings.TrimSpace(p.Type) == "picture" {
-		mediaType = 9
+	if strings.EqualFold(strings.TrimSpace(p.Type), "picture") {
+		mediaType = 2
 		seen := make(map[string]struct{})
 		for _, imgURL := range p.Images {
 			imgURL = strings.TrimSpace(imgURL)
-			if imgURL == "" || !IsValidVideoURL(imgURL) {
+			if imgURL == "" || !IsValidVideoURL(imgURL) || IsLiveStreamURL(imgURL) {
 				continue
 			}
 			if _, ok := seen[imgURL]; !ok {
@@ -268,63 +223,43 @@ func ParseObjectDesc(data []byte) (*VideoInfo, error) {
 		return nil, fmt.Errorf("live/stream url ignored: %s", fullURL)
 	}
 
-	var fileSize float64
-	switch v := media.FileSize.(type) {
-	case float64:
-		fileSize = v
-	case string:
-		fmt.Sscanf(v, "%f", &fileSize)
+	fileSize := parseFlexFloat64(firstNonNil(media.FileSize, media.FileSizeSnake))
+	specs, formats, specDuration, specWidth, specHeight := parseObjectDescSpecs(media.Spec)
+
+	duration := specDuration
+	if duration == 0 {
+		duration = parseMediaDurationMs(media)
+	}
+	width := specWidth
+	if width == 0 {
+		width = parseFlexInt(media.Width)
+	}
+	height := specHeight
+	if height == 0 {
+		height = parseFlexInt(media.Height)
 	}
 
-	var formats []string
-	var specs []VideoSpec
-	var duration, width, height int
-	for _, spec := range media.Spec {
-		if spec.FileFormat != "" {
-			formats = append(formats, spec.FileFormat)
-			specs = append(specs, VideoSpec{
-				FileFormat:   spec.FileFormat,
-				Width:        spec.Width,
-				Height:       spec.Height,
-				DurationMs:   spec.DurationMs,
-				FileSize:     parseFlexInt64(spec.FileSize),
-				BitRate:      parseFlexInt64(spec.BitRate),
-				CodingFormat: strings.TrimSpace(spec.CodingFormat),
-			})
-		}
-		if duration == 0 && spec.DurationMs > 0 {
-			duration = spec.DurationMs
-		}
-		if width == 0 && spec.Width > 0 {
-			width = spec.Width
-		}
-		if height == 0 && spec.Height > 0 {
-			height = spec.Height
-		}
-	}
+	mediaType, images := resolveMediaTypeAndImages(desc.MediaType, desc.LiveInfo, desc.Media)
 
-	images := collectCarouselImages(desc.Media, media.MediaType)
-
-	title := desc.Description
+	title := extractPayloadTitle(desc.Description, desc.FlowCardDesc, desc.FinderNewlifeDesc, "", "")
 
 	author := ""
 	authorAvatar := ""
 	if desc.Contact != nil {
-		if desc.Contact.Nickname != "" {
-			author = desc.Contact.Nickname
-		}
-		authorAvatar = desc.Contact.HeadURL
+		author = NormalizeSingleLineTitle(desc.Contact.Nickname)
+		authorAvatar = desc.Contact.resolvedHeadURL()
 	}
 
 	return &VideoInfo{
 		ID:           fmt.Sprintf("%d", time.Now().UnixNano()),
 		URL:          fullURL,
-		CoverURL:     media.CoverURL,
+		CoverURL:     resolveMediaCoverURL(media),
 		Title:        title,
 		FileSize:     fileSize,
 		DecodeKey:    media.DecodeKey,
-		MediaType:    media.MediaType,
+		MediaType:    mediaType,
 		Images:       images,
+		BGMURL:       extractMITMBGMURL(desc.FollowPostInfo),
 		FileFormats:  formats,
 		Specs:        specs,
 		Author:       author,
@@ -335,10 +270,256 @@ func ParseObjectDesc(data []byte) (*VideoInfo, error) {
 	}, nil
 }
 
+// EffectiveSpecBitrateMbps estimates the video bitrate in Mbps from a WeChat
+// VideoSpec. WeChat's API emits videoBitrate in kbps (or bps >= 100000 in some
+// shapes) and bitRate in KB/s ((bitRate*8)/1024 Mbps, or bps >= 100000 in some
+// shapes).
+func EffectiveSpecBitrateMbps(spec VideoSpec) float64 {
+	if spec.VideoBitrate > 0 {
+		if spec.VideoBitrate >= 100_000 {
+			return float64(spec.VideoBitrate) / 1_000_000.0
+		}
+		return float64(spec.VideoBitrate) / 1000.0
+	}
+	if spec.BitRate > 0 {
+		if spec.BitRate >= 100_000 {
+			return float64(spec.BitRate) / 1_000_000.0
+		}
+		return (float64(spec.BitRate) * 8.0) / 1024.0
+	}
+	return 0
+}
+
+// NormalizeWechatSpecs deduplicates specs by FileFormat (merging richer fields
+// when duplicates exist) and sorts them best-first: positive LevelOrder
+// ascending, then effective bitrate descending, then pixel area descending,
+// then file size descending.
+func NormalizeWechatSpecs(specs []VideoSpec) []VideoSpec {
+	if len(specs) == 0 {
+		return nil
+	}
+	deduped := make([]VideoSpec, 0, len(specs))
+	indexByFormat := make(map[string]int, len(specs))
+	for _, raw := range specs {
+		ff := strings.TrimSpace(raw.FileFormat)
+		if ff == "" {
+			continue
+		}
+		spec := raw
+		spec.FileFormat = ff
+		spec.CodingFormat = strings.TrimSpace(spec.CodingFormat)
+		if idx, exists := indexByFormat[ff]; exists {
+			deduped[idx] = mergeVideoSpecs(deduped[idx], spec)
+			continue
+		}
+		indexByFormat[ff] = len(deduped)
+		deduped = append(deduped, spec)
+	}
+	sort.SliceStable(deduped, func(i, j int) bool {
+		return isBetterWechatSpec(deduped[i], deduped[j])
+	})
+	return deduped
+}
+
+// PickBestWechatSpec returns the highest-ranked valid VideoSpec (or nil when no
+// valid FileFormat spec is present).
+func PickBestWechatSpec(specs []VideoSpec) *VideoSpec {
+	normalized := NormalizeWechatSpecs(specs)
+	if len(normalized) == 0 {
+		return nil
+	}
+	best := normalized[0]
+	return &best
+}
+
+func mergeVideoSpecs(existing, incoming VideoSpec) VideoSpec {
+	out := existing
+	if incoming.Width > 0 && (out.Width <= 0 || int64(incoming.Width)*int64(incoming.Height) > int64(out.Width)*int64(out.Height)) {
+		out.Width = incoming.Width
+		out.Height = incoming.Height
+	} else if out.Height <= 0 && incoming.Height > 0 {
+		out.Height = incoming.Height
+	}
+	if out.DurationMs <= 0 && incoming.DurationMs > 0 {
+		out.DurationMs = incoming.DurationMs
+	}
+	if incoming.FileSize > out.FileSize {
+		out.FileSize = incoming.FileSize
+	}
+	if incoming.BitRate > out.BitRate {
+		out.BitRate = incoming.BitRate
+	}
+	if incoming.VideoBitrate > out.VideoBitrate {
+		out.VideoBitrate = incoming.VideoBitrate
+	}
+	if incoming.AudioBitrate > out.AudioBitrate {
+		out.AudioBitrate = incoming.AudioBitrate
+	}
+	if incoming.LevelOrder > 0 && (out.LevelOrder <= 0 || incoming.LevelOrder < out.LevelOrder) {
+		out.LevelOrder = incoming.LevelOrder
+	}
+	if out.VFPS <= 0 && incoming.VFPS > 0 {
+		out.VFPS = incoming.VFPS
+	}
+	if out.DynamicRangeType <= 0 && incoming.DynamicRangeType > 0 {
+		out.DynamicRangeType = incoming.DynamicRangeType
+	}
+	if out.CodingFormat == "" && incoming.CodingFormat != "" {
+		out.CodingFormat = incoming.CodingFormat
+	}
+	return out
+}
+
+func isBetterWechatSpec(a, b VideoSpec) bool {
+	if a.LevelOrder > 0 && b.LevelOrder > 0 && a.LevelOrder != b.LevelOrder {
+		return a.LevelOrder < b.LevelOrder
+	}
+	aRate := EffectiveSpecBitrateMbps(a)
+	bRate := EffectiveSpecBitrateMbps(b)
+	if math.Abs(aRate-bRate) > 1e-6 {
+		return aRate > bRate
+	}
+	aPixels := int64(a.Width) * int64(a.Height)
+	bPixels := int64(b.Width) * int64(b.Height)
+	if aPixels != bPixels {
+		return aPixels > bPixels
+	}
+	if a.FileSize != b.FileSize {
+		return a.FileSize > b.FileSize
+	}
+	if a.LevelOrder > 0 && b.LevelOrder <= 0 {
+		return true
+	}
+	return false
+}
+
+func parseObjectDescSpecs(rawSpecs []objectDescSpec) (specs []VideoSpec, formats []string, duration, width, height int) {
+	converted := make([]VideoSpec, 0, len(rawSpecs))
+	for _, raw := range rawSpecs {
+		ff := firstNonEmpty(raw.FileFormat, raw.FileFormatSnake)
+		w := parseFlexInt(raw.Width)
+		h := parseFlexInt(raw.Height)
+		dur := parseFlexInt(firstNonNil(raw.DurationMs, raw.DurationMsSnake))
+		if duration == 0 && dur > 0 {
+			duration = dur
+		}
+		if width == 0 && w > 0 {
+			width = w
+		}
+		if height == 0 && h > 0 {
+			height = h
+		}
+		if ff == "" {
+			continue
+		}
+		converted = append(converted, VideoSpec{
+			FileFormat:       ff,
+			Width:            w,
+			Height:           h,
+			DurationMs:       dur,
+			FileSize:         parseFlexInt64(firstNonNil(raw.FileSize, raw.FileSizeSnake)),
+			BitRate:          parseFlexInt64(firstNonNil(raw.BitRate, raw.BitRateSnake)),
+			VideoBitrate:     parseFlexInt64(firstNonNil(raw.VideoBitrate, raw.VideoBitrateSnake)),
+			AudioBitrate:     parseFlexInt64(firstNonNil(raw.AudioBitrate, raw.AudioBitrateSnake)),
+			LevelOrder:       parseFlexInt(firstNonNil(raw.LevelOrder, raw.LevelOrderSnake)),
+			VFPS:             parseFlexInt(raw.VFPS),
+			DynamicRangeType: parseFlexInt(firstNonNil(raw.DynamicRangeType, raw.DynamicRangeSnake)),
+			CodingFormat:     firstNonEmpty(raw.CodingFormat, raw.CodingFormatSnake),
+		})
+	}
+	specs = NormalizeWechatSpecs(converted)
+	if len(specs) > 0 {
+		formats = make([]string, 0, len(specs))
+		for _, sp := range specs {
+			formats = append(formats, sp.FileFormat)
+		}
+		// Prefer best-ranked spec dimensions/duration when available.
+		if specs[0].DurationMs > 0 {
+			duration = specs[0].DurationMs
+		}
+		if specs[0].Width > 0 {
+			width = specs[0].Width
+		}
+		if specs[0].Height > 0 {
+			height = specs[0].Height
+		}
+	}
+	return specs, formats, duration, width, height
+}
+
+func resolveMediaCoverURL(media objectDescMedia) string {
+	return firstNonEmpty(media.CoverURL, media.CoverURLSnake, media.ThumbURL, media.ThumbURLSnake)
+}
+
+func parseMediaDurationMs(media objectDescMedia) int {
+	if ms := parseFlexInt(firstNonNil(media.DurationMs, media.DurationMsSnake)); ms > 0 {
+		return ms
+	}
+	if playSec := parseFlexFloat64(firstNonNil(media.VideoPlayLen, media.VideoPlayLenSnk)); playSec > 0 {
+		return int(math.Round(playSec * 1000))
+	}
+	return 0
+}
+
+func extractPayloadTitle(description string, flowCard *objectDescFlowCardDesc, newlife *objectDescFinderNewlifeDesc, title, domTitle string) string {
+	flowDesc := ""
+	if flowCard != nil {
+		flowDesc = flowCard.Description
+	}
+	newlifeTitle := ""
+	if newlife != nil {
+		newlifeTitle = newlife.RichTextTitle
+	}
+	for _, candidate := range []string{description, flowDesc, newlifeTitle, title, domTitle} {
+		if cleaned := NormalizeSingleLineTitle(candidate); cleaned != "" {
+			return cleaned
+		}
+	}
+	return ""
+}
+
+func extractMITMBGMURL(follow *objectDescFollowPostInfo) string {
+	if follow == nil || follow.MusicInfo == nil {
+		return ""
+	}
+	return firstNonEmpty(
+		follow.MusicInfo.MediaStreamingURL,
+		follow.MusicInfo.MusicURL,
+		follow.MusicInfo.AudioURL,
+	)
+}
+
+func hasNonNullLiveInfo(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// resolveMediaTypeAndImages normalizes WeChat mediaType and collects carousel
+// images strictly for image posts (mediaType == 2).
+// WeChat objectDesc.mediaType == 9 and entries carrying liveInfo represent
+// LIVE STREAMS and must NEVER be misclassified as image posts.
+func resolveMediaTypeAndImages(objectMediaType int, liveInfo json.RawMessage, items []objectDescMedia) (int, []string) {
+	primaryMediaType := 0
+	if len(items) > 0 {
+		primaryMediaType = items[0].MediaType
+	}
+	if objectMediaType == 9 || primaryMediaType == 9 || hasNonNullLiveInfo(liveInfo) {
+		return 9, nil
+	}
+	effectiveType := objectMediaType
+	if effectiveType == 0 {
+		effectiveType = primaryMediaType
+	}
+	if effectiveType == 2 {
+		return 2, collectCarouselImages(items, 2)
+	}
+	return effectiveType, nil
+}
+
 // collectCarouselImages preserves all valid image URLs across media[0..] for
-// WeChat Channels image/carousel posts (mediaType 9 or 2).
+// WeChat Channels image/carousel posts (mediaType == 2).
 func collectCarouselImages(items []objectDescMedia, primaryMediaType int) []string {
-	if primaryMediaType != 9 && primaryMediaType != 2 {
+	if primaryMediaType != 2 {
 		return nil
 	}
 	images := make([]string, 0, len(items))
@@ -346,7 +527,7 @@ func collectCarouselImages(items []objectDescMedia, primaryMediaType int) []stri
 	for _, item := range items {
 		full := strings.TrimSpace(BuildFullURL(item.URL, item.URLToken))
 		if full == "" {
-			full = strings.TrimSpace(item.CoverURL)
+			full = resolveMediaCoverURL(item)
 		}
 		if full == "" || !IsValidVideoURL(full) || IsLiveStreamURL(full) {
 			continue
@@ -358,6 +539,58 @@ func collectCarouselImages(items []objectDescMedia, primaryMediaType int) []stri
 		images = append(images, full)
 	}
 	return images
+}
+
+func parseFlexFloat64(v any) float64 {
+	f, _ := parseOptionalFloat64(v)
+	return f
+}
+
+func parseOptionalFloat64(v any) (float64, bool) {
+	switch val := v.(type) {
+	case nil:
+		return 0, false
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return 0, false
+		}
+		return val, true
+	case float32:
+		f := float64(val)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	case int64:
+		return float64(val), true
+	case int:
+		return float64(val), true
+	case json.Number:
+		f, err := val.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	case string:
+		s := strings.TrimSpace(val)
+		if s == "" {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	default:
+		return 0, false
+	}
+}
+
+func parseFlexInt(v any) int {
+	if f, ok := parseOptionalFloat64(v); ok {
+		return int(math.Round(f))
+	}
+	return 0
 }
 
 // contains checks if a string slice contains the given item.

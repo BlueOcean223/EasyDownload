@@ -149,6 +149,9 @@ func IsValidVODURL(raw string) (bool, string) {
 	if raw == "" {
 		return false, "empty url"
 	}
+	if strings.ContainsAny(raw, "\r\n\t ") {
+		return false, "invalid url characters"
+	}
 	if !IsValidVideoURL(raw) {
 		return false, "invalid video url"
 	}
@@ -159,6 +162,12 @@ func IsValidVODURL(raw string) (bool, string) {
 	pu, err := url.Parse(raw)
 	if err != nil {
 		return false, "invalid video url"
+	}
+	if pu.User != nil {
+		return false, "userinfo not allowed"
+	}
+	if isUnsafeDirectMediaHost(pu.Hostname()) {
+		return false, "unsafe host"
 	}
 	// Reject chunked/partial download URLs (exact query param names, case-insensitive)
 	for key := range pu.Query() {

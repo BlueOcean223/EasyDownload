@@ -124,7 +124,7 @@ func (h *Handler) HandleRequestWithType(body []byte, reqType string) error {
 	}
 	SanitizeVideo(videoInfo)
 	if h.shouldSkipDuplicate(videoInfo) {
-		logger.Debug("WeChat duplicate skipped: %s", videoInfo.Title)
+		logger.Debug("WeChat duplicate skipped: %q", shortenForLog(videoInfo.Title, 160))
 		return nil
 	}
 
@@ -366,7 +366,64 @@ func hasServerImprovement(prev, next VideoInfo) bool {
 	if len(prev.Images) < len(next.Images) {
 		return true
 	}
+	if countValidWechatSpecs(next.Specs) > countValidWechatSpecs(prev.Specs) {
+		return true
+	}
+	if countValidWechatFormats(next.FileFormats) > countValidWechatFormats(prev.FileFormats) {
+		return true
+	}
+	if wechatSpecsMetadataScore(next.Specs) > wechatSpecsMetadataScore(prev.Specs) {
+		return true
+	}
+	if strings.TrimSpace(prev.BGMURL) == "" && strings.TrimSpace(next.BGMURL) != "" {
+		return true
+	}
 	return false
+}
+
+func countValidWechatSpecs(specs []VideoSpec) int {
+	seen := make(map[string]struct{}, len(specs))
+	for _, sp := range specs {
+		if ff := strings.TrimSpace(sp.FileFormat); ff != "" {
+			seen[ff] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+func countValidWechatFormats(formats []string) int {
+	seen := make(map[string]struct{}, len(formats))
+	for _, raw := range formats {
+		if ff := strings.TrimSpace(raw); ff != "" {
+			seen[ff] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+func wechatSpecsMetadataScore(specs []VideoSpec) int {
+	score := 0
+	for _, sp := range specs {
+		if strings.TrimSpace(sp.FileFormat) == "" {
+			continue
+		}
+		if sp.Width > 0 && sp.Height > 0 {
+			score++
+		}
+		if sp.CodingFormat != "" {
+			score++
+		}
+		if sp.VideoBitrate > 0 || sp.BitRate > 0 {
+			score++
+		}
+		if sp.FileSize > 0 {
+			score++
+		}
+		if sp.LevelOrder > 0 {
+			score++
+		}
+	}
+	return score
 }
 
 // shouldSkipDuplicate checks if a video should be skipped as a duplicate.

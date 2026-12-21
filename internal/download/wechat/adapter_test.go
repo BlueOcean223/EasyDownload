@@ -320,3 +320,84 @@ func TestWechatAdapter_SingleImageMultiImageAlbumAndAudio(t *testing.T) {
 	require.Equal(t, "audio/mp4", bgmExec.lastDraft.MediaType)
 	require.Equal(t, m4aBytes, mustReadWechatFile(t, bgmFinal))
 }
+
+type inspectingFetcher struct {
+	lastDownloadReq fetch.FetchRequest
+	downloadCalls   int
+	probeResult     fetch.ProbeResult
+	payload         []byte
+}
+
+func (f *inspectingFetcher) Download(_ context.Context, req fetch.FetchRequest, destination fetch.Destination, _ fetch.ProgressReporter) (fetch.FetchResult, error) {
+	f.downloadCalls++
+	f.lastDownloadReq = req
+	if err := os.MkdirAll(filepath.Dir(destination.TemporaryPath), 0o755); err != nil {
+		return fetch.FetchResult{}, err
+	}
+	if err := os.WriteFile(destination.TemporaryPath, f.payload, 0o600); err != nil {
+		return fetch.FetchResult{}, err
+	}
+	sum := sha256.Sum256(f.payload)
+	return fetch.FetchResult{
+		TemporaryPath:   destination.TemporaryPath,
+		ResumeStatePath: destination.ResumeStatePath,
+		Downloaded:      int64(len(f.payload)),
+		Total:           int64(len(f.payload)),
+		SHA256:          hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+func (f *inspectingFetcher) Probe(context.Context, fetch.ProbeRequest) (fetch.ProbeResult, error) {
+	return f.probeResult, nil
+}
+
+func TestWechatAdapter_PreservesDirectURLVerbatimAndHardensHeadersAndContentType(t *testing.T) {
+	// Unencrypted Yuanbao direct MP4 URL with X-snsvideoflag & custom param order MUST NOT be mutated.
+	rawDirectURL := "https://finder.video.qq.com/251/direct.mp4?z=1&X-snsvideoflag=xWT111&a=2"
+	dir := t.TempDir()
+	finalPath := filepath.Join(dir, "direct.mp4")
+	fetcher := &inspectingFetcher{payload: testMP4Payload()}
+	execCtx := &wechatTestExecution{fetcher: fetcher, final: finalPath}
+
+	platformData, err := MarshalMediaPlatformData(PlatformData{
+		URL:       rawDirectURL,
+		MediaKind: MediaKindVideo,
+	})
+	require.NoError(t, err)
+	require.NoError(t, NewAdapter().RunTask(context.Background(), downloadtask.TaskSnapshot{
+		PlatformDataVersion: downloadtask.CurrentPlatformDataVersion,
+		ID:                  "wechat-direct-verbatim",
+		OutputPolicy:        downloadtask.OutputPolicy{PlannedFinalPath: finalPath},
+		PlatformData:        platformData,
+	}, execCtx))
+	require.Equal(t, rawDirectURL, fetcher.lastDownloadReq.URL, "unencrypted direct URL must remain verbatim")
+	require.Equal(t, "identity", fetcher.lastDownloadReq.Headers["Accept-Encoding"])
+	require.Equal(t, "*/*", fetcher.lastDownloadReq.Headers["Accept"])
+
+	// Early Content-Type rejection aborts before downloading body.
+	for _, badCT := range []string{
+		"text/html; charset=utf-8",
+		"application/json",
+		"application/xml",
+		"application/vnd.apple.mpegurl",
+		"application/x-mpegURL",
+	} {
+		t.Run("reject_"+badCT, func(t *testing.T) {
+			badFetcher := &inspectingFetcher{
+				probeResult: fetch.ProbeResult{StatusCode: 200, ContentType: badCT},
+				payload:     testMP4Payload(),
+			}
+			badFinal := filepath.Join(dir, "rejected.mp4")
+			err := NewAdapter().RunTask(context.Background(), downloadtask.TaskSnapshot{
+				PlatformDataVersion: downloadtask.CurrentPlatformDataVersion,
+				ID:                  "wechat-reject-ct",
+				OutputPolicy:        downloadtask.OutputPolicy{PlannedFinalPath: badFinal},
+				PlatformData:        platformData,
+			}, &wechatTestExecution{fetcher: badFetcher, final: badFinal})
+			var taskErr *downloadtask.TaskError
+			require.ErrorAs(t, err, &taskErr)
+			require.Equal(t, "wechat.invalid_video_format", taskErr.Code)
+			require.Equal(t, 0, badFetcher.downloadCalls, "download must not start when Content-Type is rejected")
+		})
+	}
+}

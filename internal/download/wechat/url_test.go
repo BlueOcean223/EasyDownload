@@ -62,6 +62,13 @@ func TestIsValidVODURL(t *testing.T) {
 		{"https://finder.video.qq.com/123/stodownload?m=mmm", false},
 		{"https://finder.video.qq.com/123/stodownload?encfilekey=key123&m=mmm", true},
 		{"https://finder.video.qq.com.evil.example/123/stodownload?m=mmm", true},
+		{"https://user:pass@finder.video.qq.com/123/stodownload?encfilekey=key123&m=mmm", false},
+		{"http://localhost:8080/stodownload?encfilekey=key123", false},
+		{"http://127.0.0.1:8899/stodownload?encfilekey=key123", false},
+		{"http://192.168.1.10/stodownload?encfilekey=key123", false},
+		{"http://169.254.169.254/stodownload?encfilekey=key123", false},
+		{"http://100.64.0.1/stodownload?encfilekey=key123", false},
+		{"https://finder.video.qq.com/123/stodownload?encfilekey=key123\nfoo=bar", false},
 	}
 
 	for _, tc := range cases {

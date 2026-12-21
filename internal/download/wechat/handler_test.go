@@ -106,3 +106,56 @@ func TestNewHandlerWithHTTPClient_UsesInjectedClientForProbe(t *testing.T) {
 		t.Fatal("expected probe request context to carry a timeout deadline")
 	}
 }
+
+func TestHandler_RichSpecsFollowUpNotDroppedAsDuplicate(t *testing.T) {
+	h := NewHandler()
+
+	var events []VideoInfo
+	h.SetVideoCallback(func(v VideoInfo) {
+		events = append(events, v)
+	})
+
+	// Earlier worker capture with empty fileFormat dummy spec (title/dims already filled by DOM).
+	workerPayload := []byte(`{
+		"id":"vid_spec_upgrade",
+		"media":[{
+			"url":"https://example.com/video.mp4",
+			"coverUrl":"https://example.com/cover.jpg",
+			"fileSize":10485760,
+			"mediaType":4,
+			"spec":[{"fileFormat":"","durationMs":30000,"width":1080,"height":1920}]
+		}],
+		"description":"精彩视频",
+		"contact":{"nickname":"作者"}
+	}`)
+	if err := h.HandleRequestWithType(workerPayload, "1"); err != nil {
+		t.Fatalf("worker capture failed: %v", err)
+	}
+
+	// Follow-up API payload within 12s window carries real xWT specs.
+	apiPayload := []byte(`{
+		"id":"vid_spec_upgrade",
+		"media":[{
+			"url":"https://example.com/video.mp4",
+			"coverUrl":"https://example.com/cover.jpg",
+			"fileSize":10485760,
+			"mediaType":4,
+			"spec":[
+				{"fileFormat":"xWT111","durationMs":30000,"width":1080,"height":1920,"codingFormat":"h265","videoBitrate":4200,"levelOrder":100},
+				{"fileFormat":"xWT112","durationMs":30000,"width":720,"height":1280,"codingFormat":"h264","videoBitrate":2000,"levelOrder":200}
+			]
+		}],
+		"description":"精彩视频",
+		"contact":{"nickname":"作者"}
+	}`)
+	if err := h.HandleRequestWithType(apiPayload, "1"); err != nil {
+		t.Fatalf("api payload failed: %v", err)
+	}
+
+	if len(events) != 2 {
+		t.Fatalf("expected rich spec follow-up to bypass duplicate skip, got %d callbacks", len(events))
+	}
+	if len(events[1].Specs) != 2 || events[1].Specs[0].FileFormat != "xWT111" {
+		t.Fatalf("expected updated rich specs on second callback, got %+v", events[1].Specs)
+	}
+}

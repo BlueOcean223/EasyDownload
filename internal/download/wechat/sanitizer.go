@@ -1,6 +1,7 @@
 package wechat
 
 import (
+	"html"
 	"regexp"
 	"strings"
 )
@@ -10,13 +11,50 @@ var (
 	badDurationPattern = regexp.MustCompile(`\d{1,2}:\d{2}\s*/\s*\d{1,2}:\d{2}`)
 	// badFriendsPattern matches WeChat social indicator like "5个朋友" (5 friends)
 	badFriendsPattern = regexp.MustCompile(`^\d+个朋友$`)
+	// blockHTMLTagPattern matches block/break HTML tags that should turn into whitespace.
+	blockHTMLTagPattern = regexp.MustCompile(`(?i)</?(?:br|p|div|li|tr|h[1-6])(?:\s[^>]*)?/?>`)
+	// htmlTagPattern matches generic HTML tags to strip from scraped titles / error messages.
+	htmlTagPattern = regexp.MustCompile(`</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s[^>]*)?/?>`)
 )
 
-// SanitizeVideo sanitizes a video info instance by clearing obviously-bad title/author values.
+// NormalizeSingleLineTitle strips HTML tags, decodes HTML entities, collapses
+// line breaks, tabs, and ASCII control characters into single spaces, and trims
+// surrounding whitespace so multi-line video descriptions never inject raw lines
+// into application logs or UI titles.
+func NormalizeSingleLineTitle(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	s := html.UnescapeString(raw)
+	s = blockHTMLTagPattern.ReplaceAllString(s, " ")
+	s = htmlTagPattern.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := true
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' || r == '\u00a0' || r == '\u2028' || r == '\u2029' || r < 0x20 || r == 0x7f || r == ' ' {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// SanitizeVideo sanitizes a video info instance by normalizing single-line
+// title/author fields and clearing obviously-bad player UI noise values.
 func SanitizeVideo(v *VideoInfo) {
 	if v == nil {
 		return
 	}
+	v.Title = NormalizeSingleLineTitle(v.Title)
+	v.Author = NormalizeSingleLineTitle(v.Author)
 	if IsBadTitle(v.Title) {
 		v.Title = ""
 	}

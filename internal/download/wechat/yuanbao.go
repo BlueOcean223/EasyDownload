@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,6 +23,7 @@ const (
 	defaultYuanbaoBaseURL    = "https://yuanbao.tencent.com"
 	defaultChannelsBaseURL   = "https://channels.weixin.qq.com"
 	defaultYuanbaoParseDelay = 5 * time.Second
+	defaultSizeProbeTimeout  = 2500 * time.Millisecond
 	yuanbaoUserAgent         = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	maxYuanbaoBodyBytes      = 4 * 1024 * 1024
 )
@@ -38,8 +41,51 @@ func IsAuthExpiredError(err error) bool {
 type YuanbaoAccountStatus struct {
 	LoggedIn        bool   `json:"loggedIn"`
 	HasCookie       bool   `json:"hasCookie"`
+	MaskedUserID    string `json:"maskedUserId,omitempty"`
 	ChromeAvailable bool   `json:"chromeAvailable"`
 	ChromePath      string `json:"chromePath"`
+}
+
+// MaskYuanbaoUserID extracts hy_user from a cookie header and returns a masked
+// identifier such as "***1234" (last 4 characters only). It never exposes the
+// full user ID or hy_token.
+func MaskYuanbaoUserID(cookieHeader string) string {
+	userID := strings.TrimSpace(extractCookieField(cookieHeader, "hy_user"))
+	if userID == "" {
+		return ""
+	}
+	runes := []rune(userID)
+	if len(runes) <= 4 {
+		return "***"
+	}
+	return "***" + string(runes[len(runes)-4:])
+}
+
+func extractCookieField(cookieHeader, key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" || strings.TrimSpace(cookieHeader) == "" {
+		return ""
+	}
+	for _, part := range strings.Split(cookieHeader, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		eq := strings.IndexByte(part, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(part[:eq])
+		if name != key {
+			continue
+		}
+		val := strings.TrimSpace(part[eq+1:])
+		val = strings.Trim(val, `"'`)
+		if val != "" {
+			return val
+		}
+	}
+	return ""
 }
 
 // WechatShareVideoOption represents one downloadable unencrypted MP4 variant
@@ -73,23 +119,28 @@ type WechatShareBGM struct {
 // WechatShareInfo is the Wails-friendly parsed representation of a WeChat
 // Channels share link (either anonymous preview or full authenticated parse).
 type WechatShareInfo struct {
-	ShortID       string                   `json:"shortId"`
-	ExportID      string                   `json:"exportId"`
-	Title         string                   `json:"title"`
-	Author        string                   `json:"author"`
-	AuthorAvatar  string                   `json:"authorAvatar"`
-	CoverURL      string                   `json:"coverUrl"`
-	PublishTime   int64                    `json:"publishTime"`
-	LikeCount     int64                    `json:"likeCount"`
-	CommentCount  int64                    `json:"commentCount"`
-	FavCount      int64                    `json:"favCount"`
-	ForwardCount  int64                    `json:"forwardCount"`
-	MediaType     int                      `json:"mediaType"` // 4=video, 2/9=image
-	RequiresLogin bool                     `json:"requiresLogin"`
-	AuthExpired   bool                     `json:"authExpired"`
-	Videos        []WechatShareVideoOption `json:"videos"`
-	Images        []WechatShareImage       `json:"images"`
-	BGM           *WechatShareBGM          `json:"bgm,omitempty"`
+	ShortID         string                   `json:"shortId"`
+	ExportID        string                   `json:"exportId"`
+	Title           string                   `json:"title"`
+	Author          string                   `json:"author"`
+	AuthorAvatar    string                   `json:"authorAvatar"`
+	CoverURL        string                   `json:"coverUrl"`
+	Location        string                   `json:"location,omitempty"`
+	PublishTime     int64                    `json:"publishTime"`
+	LikeCount       int64                    `json:"likeCount"`
+	LikeCountFmt    string                   `json:"likeCountFmt,omitempty"`
+	CommentCount    int64                    `json:"commentCount"`
+	CommentCountFmt string                   `json:"commentCountFmt,omitempty"`
+	FavCount        int64                    `json:"favCount"`
+	FavCountFmt     string                   `json:"favCountFmt,omitempty"`
+	ForwardCount    int64                    `json:"forwardCount"`
+	ForwardCountFmt string                   `json:"forwardCountFmt,omitempty"`
+	MediaType       int                      `json:"mediaType"` // 4=video, 2=image
+	RequiresLogin   bool                     `json:"requiresLogin"`
+	AuthExpired     bool                     `json:"authExpired"`
+	Videos          []WechatShareVideoOption `json:"videos"`
+	Images          []WechatShareImage       `json:"images"`
+	BGM             *WechatShareBGM          `json:"bgm,omitempty"`
 }
 
 var (
@@ -179,10 +230,12 @@ func parseWechatShareURLShortID(rawURL string) (string, bool) {
 // YuanbaoClient resolves WeChat Channels share links via the two-step Tencent
 // Yuanbao + Channels finder-preview flow with built-in serial rate limiting.
 type YuanbaoClient struct {
-	httpClient       *http.Client
-	yuanbaoBaseURL   string
-	channelsBaseURL  string
-	minParseInterval time.Duration
+	httpClient         *http.Client
+	yuanbaoBaseURL     string
+	channelsBaseURL    string
+	minParseInterval   time.Duration
+	sizeProbeTimeout   time.Duration
+	allowLoopbackProbe bool
 
 	parseSem    chan struct{}
 	lastParseAt time.Time
@@ -200,9 +253,17 @@ func NewYuanbaoClient(httpClient *http.Client) *YuanbaoClient {
 		yuanbaoBaseURL:   defaultYuanbaoBaseURL,
 		channelsBaseURL:  defaultChannelsBaseURL,
 		minParseInterval: defaultYuanbaoParseDelay,
+		sizeProbeTimeout: defaultSizeProbeTimeout,
 		parseSem:         make(chan struct{}, 1),
 		now:              time.Now,
 	}
+}
+
+type step1FallbackMeta struct {
+	Author     string
+	AuthorIcon string
+	CoverURL   string
+	Desc       string
 }
 
 // ParseShareLink parses a WeChat Channels share link or share text.
@@ -240,7 +301,7 @@ func (yc *YuanbaoClient) ParseShareLink(ctx context.Context, rawInput string, co
 		return info, nil
 	}
 
-	token, exportID, playableURL, err := yc.step1ParseResult(ctx, shortID, cookieHeader)
+	token, exportID, playableURL, fallbackMeta, err := yc.step1ParseResult(ctx, shortID, cookieHeader)
 	if err != nil {
 		if IsAuthExpiredError(err) {
 			if preview, previewErr := yc.fetchAnonymousPreview(ctx, shortID); previewErr == nil && preview != nil {
@@ -263,10 +324,30 @@ func (yc *YuanbaoClient) ParseShareLink(ctx context.Context, rawInput string, co
 	if info.ExportID == "" {
 		info.ExportID = exportID
 	}
+	applyStep1FallbackMeta(info, fallbackMeta)
+	yc.probeMissingVideoSizes(ctx, info)
 	if len(info.Videos) == 0 && len(info.Images) == 0 {
 		info.RequiresLogin = true
 	}
 	return info, nil
+}
+
+func applyStep1FallbackMeta(info *WechatShareInfo, fb step1FallbackMeta) {
+	if info == nil {
+		return
+	}
+	if info.Title == "" && fb.Desc != "" {
+		info.Title = NormalizeSingleLineTitle(fb.Desc)
+	}
+	if info.Author == "" && fb.Author != "" {
+		info.Author = NormalizeSingleLineTitle(fb.Author)
+	}
+	if info.AuthorAvatar == "" && fb.AuthorIcon != "" {
+		info.AuthorAvatar = strings.TrimSpace(fb.AuthorIcon)
+	}
+	if info.CoverURL == "" && fb.CoverURL != "" {
+		info.CoverURL = strings.TrimSpace(fb.CoverURL)
+	}
 }
 
 func (yc *YuanbaoClient) fetchAnonymousPreview(ctx context.Context, shortID string) (*WechatShareInfo, error) {
@@ -290,7 +371,7 @@ func (yc *YuanbaoClient) fetchAnonymousPreview(ctx context.Context, shortID stri
 	req.Header.Set("User-Agent", yuanbaoUserAgent)
 	req.Header.Del("Cookie")
 
-	respBytes, statusCode, err := yc.doJSONRequest(req)
+	respBytes, statusCode, err := yc.doJSONRequest(req, true)
 	if err != nil {
 		return nil, fmt.Errorf("获取视频号预览信息失败: %w", err)
 	}
@@ -305,9 +386,9 @@ func (yc *YuanbaoClient) fetchAnonymousPreview(ctx context.Context, shortID stri
 	return info, nil
 }
 
-func (yc *YuanbaoClient) step1ParseResult(ctx context.Context, shortID, cookieHeader string) (token, exportID, playableURL string, err error) {
+func (yc *YuanbaoClient) step1ParseResult(ctx context.Context, shortID, cookieHeader string) (token, exportID, playableURL string, fallback step1FallbackMeta, err error) {
 	if err := yc.acquireParseSlot(ctx); err != nil {
-		return "", "", "", err
+		return "", "", "", step1FallbackMeta{}, err
 	}
 	defer yc.releaseParseSlot()
 
@@ -319,59 +400,75 @@ func (yc *YuanbaoClient) step1ParseResult(ctx context.Context, shortID, cookieHe
 	}
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", step1FallbackMeta{}, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", step1FallbackMeta{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "https://yuanbao.tencent.com")
 	req.Header.Set("Referer", "https://yuanbao.tencent.com/")
 	req.Header.Set("x-source", "web")
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("User-Agent", yuanbaoUserAgent)
 	req.Header.Set("Cookie", cookieHeader)
+	if hyUser := extractCookieField(cookieHeader, "hy_user"); hyUser != "" {
+		req.Header.Set("X-Id", hyUser)
+		req.Header.Set("T-Userid", hyUser)
+	}
 
-	respBytes, statusCode, err := yc.doJSONRequest(req)
+	respBytes, statusCode, err := yc.doJSONRequest(req, false)
 	if err != nil {
-		return "", "", "", fmt.Errorf("请求腾讯元宝解析接口失败: %w", err)
+		return "", "", "", step1FallbackMeta{}, fmt.Errorf("请求腾讯元宝解析接口失败: %w", err)
 	}
 	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-		return "", "", "", fmt.Errorf("%w: HTTP %d", ErrYuanbaoAuthExpired, statusCode)
+		return "", "", "", step1FallbackMeta{}, fmt.Errorf("%w: HTTP %d", ErrYuanbaoAuthExpired, statusCode)
 	}
 	if statusCode < 200 || statusCode >= 300 {
-		return "", "", "", fmt.Errorf("腾讯元宝解析接口返回异常状态: HTTP %d", statusCode)
+		return "", "", "", step1FallbackMeta{}, fmt.Errorf("腾讯元宝解析接口返回异常状态: HTTP %d", statusCode)
 	}
 
 	var envelope struct {
-		Code    any             `json:"code"`
-		Ret     any             `json:"ret"`
-		ErrCode any             `json:"errCode"`
-		ErrCd   any             `json:"errcode"`
-		Msg     string          `json:"msg"`
-		Message string          `json:"message"`
-		ErrMsg  string          `json:"errMsg"`
-		Data    json.RawMessage `json:"data"`
+		Code    any    `json:"code"`
+		Ret     any    `json:"ret"`
+		ErrCode any    `json:"errCode"`
+		ErrCd   any    `json:"errcode"`
+		Msg     string `json:"msg"`
+		Message string `json:"message"`
+		ErrMsg  string `json:"errMsg"`
+		Error   *struct {
+			Code    any    `json:"code"`
+			Msg     string `json:"msg"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(respBytes, &envelope); err != nil {
-		return "", "", "", fmt.Errorf("解析腾讯元宝响应失败: %w", err)
+		return "", "", "", step1FallbackMeta{}, fmt.Errorf("解析腾讯元宝响应失败: %w", err)
 	}
 
-	for _, rawCode := range []any{envelope.Code, envelope.Ret, envelope.ErrCode, envelope.ErrCd} {
+	codes := []any{envelope.Code, envelope.Ret, envelope.ErrCode, envelope.ErrCd}
+	nestedErrMsg := ""
+	if envelope.Error != nil {
+		codes = append(codes, envelope.Error.Code)
+		nestedErrMsg = firstNonEmpty(envelope.Error.Message, envelope.Error.Msg)
+	}
+	for _, rawCode := range codes {
 		code, ok := parseOptionalInt64(rawCode)
 		if !ok {
 			continue
 		}
 		if isYuanbaoAuthExpiredCode(code) {
-			return "", "", "", fmt.Errorf("%w: code=%d", ErrYuanbaoAuthExpired, code)
+			return "", "", "", step1FallbackMeta{}, fmt.Errorf("%w: code=%d", ErrYuanbaoAuthExpired, code)
 		}
 		if code != 0 && code != 200 {
-			msg := firstNonEmpty(envelope.Msg, envelope.Message, envelope.ErrMsg)
+			msg := firstNonEmpty(envelope.Msg, envelope.Message, envelope.ErrMsg, nestedErrMsg)
 			if msg != "" {
-				return "", "", "", fmt.Errorf("腾讯元宝解析失败 (code=%d): %s", code, msg)
+				return "", "", "", step1FallbackMeta{}, fmt.Errorf("腾讯元宝解析失败 (code=%d): %s", code, msg)
 			}
-			return "", "", "", fmt.Errorf("腾讯元宝解析失败 (code=%d)", code)
+			return "", "", "", step1FallbackMeta{}, fmt.Errorf("腾讯元宝解析失败 (code=%d)", code)
 		}
 	}
 
@@ -384,9 +481,26 @@ func (yc *YuanbaoClient) step1ParseResult(ctx context.Context, shortID, cookieHe
 		GeneralToken string `json:"general_token"`
 		GeneralTok2  string `json:"generalToken"`
 		Token        string `json:"token"`
+		Author       string `json:"author"`
+		Nickname     string `json:"nickname"`
+		AuthorIcon   string `json:"author_icon"`
+		AuthorIcon2  string `json:"authorIcon"`
+		HeadImgURL   string `json:"head_img_url"`
+		CoverURL     string `json:"cover_url"`
+		CoverURL2    string `json:"coverUrl"`
+		Desc         string `json:"desc"`
+		Description  string `json:"description"`
+		Title        string `json:"title"`
 	}
 	if len(envelope.Data) > 0 && string(bytes.TrimSpace(envelope.Data)) != "null" {
 		_ = json.Unmarshal(envelope.Data, &data)
+	}
+
+	fallback = step1FallbackMeta{
+		Author:     firstNonEmpty(data.Author, data.Nickname),
+		AuthorIcon: firstNonEmpty(data.AuthorIcon, data.AuthorIcon2, data.HeadImgURL),
+		CoverURL:   firstNonEmpty(data.CoverURL, data.CoverURL2),
+		Desc:       firstNonEmpty(data.Desc, data.Description, data.Title),
 	}
 
 	playableURL = strings.TrimSpace(firstNonEmpty(data.PlayableURL, data.PlayableURL2))
@@ -405,13 +519,13 @@ func (yc *YuanbaoClient) step1ParseResult(ctx context.Context, shortID, cookieHe
 	}
 
 	if token == "" || exportID == "" {
-		return "", "", "", errors.New("腾讯元宝未返回有效的视频解析凭证，该内容可能为私密/已删除或接口暂不可用")
+		return "", "", "", step1FallbackMeta{}, errors.New("腾讯元宝未返回有效的视频解析凭证，该内容可能为私密/已删除或接口暂不可用")
 	}
-	return token, exportID, playableURL, nil
+	return token, exportID, playableURL, fallback, nil
 }
 
 func (yc *YuanbaoClient) step2FetchFeedInfo(ctx context.Context, shortID, generalToken, exportID, playableURL string) (*WechatShareInfo, error) {
-	rid := randomHex(8)
+	rid := fmt.Sprintf("%x-%s", yc.now().Unix(), randomHex(4))
 	endpoint := strings.TrimRight(yc.channelsBaseURL, "/") +
 		"/finder-preview/api/feed/get_feed_info?_rid=" + url.QueryEscape(rid) +
 		"&_pageUrl=" + url.QueryEscape("https://channels.weixin.qq.com/finder-preview/pages/feed")
@@ -429,18 +543,20 @@ func (yc *YuanbaoClient) step2FetchFeedInfo(ctx context.Context, shortID, genera
 	if err != nil {
 		return nil, err
 	}
-	referer := strings.TrimSpace(playableURL)
-	if referer == "" {
-		referer = "https://channels.weixin.qq.com/finder-preview/pages/feed"
+	referer := "https://channels.weixin.qq.com/finder-preview/pages/feed"
+	if isChannelsWeixinReferer(playableURL) {
+		referer = strings.TrimSpace(playableURL)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "https://channels.weixin.qq.com")
 	req.Header.Set("Referer", referer)
 	req.Header.Set("User-Agent", yuanbaoUserAgent)
-	// Strictly never forward Yuanbao cookies to channels.weixin.qq.com.
+	// Strictly never forward Yuanbao cookies or Yuanbao user headers to channels.weixin.qq.com.
 	req.Header.Del("Cookie")
+	req.Header.Del("X-Id")
+	req.Header.Del("T-Userid")
 
-	respBytes, statusCode, err := yc.doJSONRequest(req)
+	respBytes, statusCode, err := yc.doJSONRequest(req, true)
 	if err != nil {
 		return nil, fmt.Errorf("获取视频号详情失败: %w", err)
 	}
@@ -449,6 +565,123 @@ func (yc *YuanbaoClient) step2FetchFeedInfo(ctx context.Context, shortID, genera
 	}
 
 	return parseFinderPreviewResponse(respBytes, shortID)
+}
+
+func isChannelsWeixinReferer(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "https" && scheme != "http" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	return host == "channels.weixin.qq.com"
+}
+
+func (yc *YuanbaoClient) probeMissingVideoSizes(ctx context.Context, info *WechatShareInfo) {
+	if info == nil || len(info.Videos) == 0 {
+		return
+	}
+	var targets []int
+	for i, opt := range info.Videos {
+		if opt.SizeBytes > 0 {
+			continue
+		}
+		if opt.Codec != "h264" && opt.Codec != "h265" {
+			continue
+		}
+		if yc.allowLoopbackProbe {
+			if !IsValidVideoURL(opt.URL) {
+				continue
+			}
+		} else if ok, _ := IsValidDirectMediaURL(opt.URL); !ok {
+			continue
+		}
+		targets = append(targets, i)
+	}
+	if len(targets) == 0 {
+		return
+	}
+
+	timeout := yc.sizeProbeTimeout
+	if timeout <= 0 {
+		timeout = defaultSizeProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	sizes := make([]int64, len(info.Videos))
+	var wg sync.WaitGroup
+	for _, idx := range targets {
+		idx := idx
+		targetURL := info.Videos[idx].URL
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if size := yc.probeMediaContentLength(probeCtx, targetURL); size > 0 {
+				sizes[idx] = size
+			}
+		}()
+	}
+	wg.Wait()
+
+	for _, idx := range targets {
+		if sizes[idx] > 0 {
+			info.Videos[idx].SizeBytes = sizes[idx]
+		}
+	}
+}
+
+func (yc *YuanbaoClient) probeMediaContentLength(ctx context.Context, rawURL string) int64 {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Range", "bytes=0-0")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Referer", "https://channels.weixin.qq.com/")
+	req.Header.Set("User-Agent", yuanbaoUserAgent)
+	req.Header.Del("Cookie")
+
+	client := yc.cookieFreeClient()
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return 0
+	}
+	if isRejectedMediaContentType(resp.Header.Get("Content-Type")) {
+		return 0
+	}
+	if cr := resp.Header.Get("Content-Range"); cr != "" {
+		if slash := strings.LastIndex(cr, "/"); slash >= 0 && slash+1 < len(cr) {
+			totalStr := strings.TrimSpace(cr[slash+1:])
+			if totalStr != "*" && totalStr != "" {
+				if n, err := strconv.ParseInt(totalStr, 10, 64); err == nil && n > 0 {
+					return n
+				}
+			}
+		}
+	}
+	if resp.StatusCode == http.StatusOK {
+		if cl := strings.TrimSpace(resp.Header.Get("Content-Length")); cl != "" {
+			if n, err := strconv.ParseInt(cl, 10, 64); err == nil && n > 1 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 func (yc *YuanbaoClient) acquireParseSlot(ctx context.Context) error {
@@ -480,8 +713,24 @@ func (yc *YuanbaoClient) releaseParseSlot() {
 	<-yc.parseSem
 }
 
-func (yc *YuanbaoClient) doJSONRequest(req *http.Request) ([]byte, int, error) {
-	resp, err := yc.httpClient.Do(req)
+func (yc *YuanbaoClient) cookieFreeClient() *http.Client {
+	if yc.httpClient == nil {
+		return &http.Client{Timeout: 25 * time.Second}
+	}
+	if yc.httpClient.Jar == nil {
+		return yc.httpClient
+	}
+	cp := *yc.httpClient
+	cp.Jar = nil
+	return &cp
+}
+
+func (yc *YuanbaoClient) doJSONRequest(req *http.Request, cookieFree bool) ([]byte, int, error) {
+	client := yc.httpClient
+	if cookieFree {
+		client = yc.cookieFreeClient()
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -523,62 +772,174 @@ type finderPreviewPicItem struct {
 }
 
 type finderPreviewBGM struct {
-	Title    string `json:"title"`
-	SongName string `json:"songName"`
-	Name     string `json:"name"`
-	Author   string `json:"author"`
-	Singer   string `json:"singer"`
-	Artist   string `json:"artist"`
-	BGMURL   string `json:"bgmUrl"`
-	URL      string `json:"url"`
-	AudioURL string `json:"audioUrl"`
+	Title             string `json:"title"`
+	SongName          string `json:"songName"`
+	MusicName         string `json:"musicName"`
+	Name              string `json:"name"`
+	Author            string `json:"author"`
+	Singer            string `json:"singer"`
+	Artist            string `json:"artist"`
+	ArtistName        string `json:"artistName"`
+	BGMURL            string `json:"bgmUrl"`
+	MediaStreamingURL string `json:"mediaStreamingUrl"`
+	MusicURL          string `json:"musicUrl"`
+	URL               string `json:"url"`
+	AudioURL          string `json:"audioUrl"`
 }
 
 type finderPreviewAuthor struct {
-	Nickname   string `json:"nickname"`
-	Name       string `json:"name"`
-	AuthorName string `json:"authorName"`
-	HeadImgURL string `json:"headImgUrl"`
-	AvatarURL  string `json:"avatarUrl"`
-	Avatar     string `json:"avatar"`
-	HeadURL    string `json:"headUrl"`
-	HeadURL2   string `json:"head_url"`
+	Nickname    string `json:"nickname"`
+	Name        string `json:"name"`
+	AuthorName  string `json:"authorName"`
+	HeadImgURL  string `json:"headImgUrl"`
+	AvatarURL   string `json:"avatarUrl"`
+	Avatar      string `json:"avatar"`
+	HeadURL     string `json:"headUrl"`
+	HeadURL2    string `json:"head_url"`
+	AuthIconURL string `json:"authIconUrl"`
+}
+
+type finderPreviewJumpInfo struct {
+	Wording  string `json:"wording"`
+	Location string `json:"location"`
+}
+
+type finderPreviewSceneInfo struct {
+	DynamicExportID string `json:"dynamicExportId"`
+	ExportID        string `json:"exportId"`
 }
 
 type finderPreviewFeedInfo struct {
-	ExportID      string                    `json:"exportId"`
-	ID            string                    `json:"id"`
-	ObjectID      string                    `json:"objectId"`
-	Title         string                    `json:"title"`
-	Description   string                    `json:"description"`
-	Desc          string                    `json:"desc"`
-	CoverURL      string                    `json:"coverUrl"`
-	ThumbURL      string                    `json:"thumbUrl"`
-	FullThumbURL  string                    `json:"fullThumbUrl"`
-	CreateTime    any                       `json:"createTime"`
-	PublishTime   any                       `json:"publishTime"`
-	LikeCount     any                       `json:"likeCount"`
-	CommentCount  any                       `json:"commentCount"`
-	FavCount      any                       `json:"favCount"`
-	ForwardCount  any                       `json:"forwardCount"`
-	MediaType     any                       `json:"mediaType"`
-	VideoURL      string                    `json:"videoUrl"`
-	Width         any                       `json:"width"`
-	Height        any                       `json:"height"`
-	VideoWidth    any                       `json:"videoWidth"`
-	VideoHeight   any                       `json:"videoHeight"`
-	DurationMs    any                       `json:"durationMs"`
-	Duration      any                       `json:"duration"`
-	VideoPlayLen  any                       `json:"videoPlayLen"`
-	FileSize      any                       `json:"fileSize"`
-	Size          any                       `json:"size"`
-	H264VideoInfo *finderPreviewVideoDetail `json:"h264VideoInfo"`
-	H265VideoInfo *finderPreviewVideoDetail `json:"h265VideoInfo"`
-	PicInfo       []finderPreviewPicItem    `json:"picInfo"`
-	ImgList       []finderPreviewPicItem    `json:"imgList"`
-	Images        []finderPreviewPicItem    `json:"images"`
-	BGMInfo       *finderPreviewBGM         `json:"bgmInfo"`
-	AuthorInfo    *finderPreviewAuthor      `json:"authorInfo"`
+	ExportID        string                    `json:"exportId"`
+	ID              string                    `json:"id"`
+	ObjectID        string                    `json:"objectId"`
+	Title           string                    `json:"title"`
+	Description     string                    `json:"description"`
+	Desc            string                    `json:"desc"`
+	CoverURL        string                    `json:"coverUrl"`
+	ThumbURL        string                    `json:"thumbUrl"`
+	FullThumbURL    string                    `json:"fullThumbUrl"`
+	CreateTime      any                       `json:"createTime"`
+	PublishTime     any                       `json:"publishTime"`
+	LikeCount       any                       `json:"likeCount"`
+	LikeCountFmt    string                    `json:"likeCountFmt"`
+	CommentCount    any                       `json:"commentCount"`
+	CommentCountFmt string                    `json:"commentCountFmt"`
+	FavCount        any                       `json:"favCount"`
+	FavCountFmt     string                    `json:"favCountFmt"`
+	ForwardCount    any                       `json:"forwardCount"`
+	ForwardCountFmt string                    `json:"forwardCountFmt"`
+	MediaType       any                       `json:"mediaType"`
+	VideoURL        string                    `json:"videoUrl"`
+	Width           any                       `json:"width"`
+	Height          any                       `json:"height"`
+	VideoWidth      any                       `json:"videoWidth"`
+	VideoHeight     any                       `json:"videoHeight"`
+	DurationMs      any                       `json:"durationMs"`
+	Duration        any                       `json:"duration"`
+	VideoPlayLen    any                       `json:"videoPlayLen"`
+	FileSize        any                       `json:"fileSize"`
+	Size            any                       `json:"size"`
+	H264VideoInfo   *finderPreviewVideoDetail `json:"h264VideoInfo"`
+	H265VideoInfo   *finderPreviewVideoDetail `json:"h265VideoInfo"`
+	PicInfo         []finderPreviewPicItem    `json:"picInfo"`
+	ImgList         []finderPreviewPicItem    `json:"imgList"`
+	Images          []finderPreviewPicItem    `json:"images"`
+	BGMInfo         *finderPreviewBGM         `json:"bgmInfo"`
+	MusicInfo       *finderPreviewBGM         `json:"musicInfo"`
+	JumpInfo        *finderPreviewJumpInfo    `json:"jumpInfo"`
+	SceneInfo       *finderPreviewSceneInfo   `json:"sceneInfo"`
+	AuthorInfo      *finderPreviewAuthor      `json:"authorInfo"`
+}
+
+func parseFinderDataErrMsg(raw json.RawMessage) (int64, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			cleaned := NormalizeSingleLineTitle(s)
+			if cleaned != "" {
+				return 1, cleaned
+			}
+		}
+		return 0, ""
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			Type    any    `json:"type"`
+			Title   string `json:"title"`
+			Content string `json:"content"`
+			Msg     string `json:"msg"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return 0, ""
+		}
+		errType := parseFlexInt64(obj.Type)
+		title := NormalizeSingleLineTitle(obj.Title)
+		content := NormalizeSingleLineTitle(firstNonEmpty(obj.Content, obj.Msg, obj.Message))
+		reason := ""
+		switch {
+		case title != "" && content != "" && title != content:
+			reason = title + ": " + content
+		case content != "":
+			reason = content
+		default:
+			reason = title
+		}
+		return errType, reason
+	}
+	return 0, ""
+}
+
+func parseChineseCountFmt(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	s = strings.ReplaceAll(s, ",", "")
+	s = strings.ReplaceAll(s, " ", "")
+	s = strings.TrimRight(s, "+")
+	if s == "" {
+		return 0
+	}
+
+	multiplier := 1.0
+	switch {
+	case strings.HasSuffix(s, "亿"):
+		multiplier = 100_000_000.0
+		s = strings.TrimSuffix(s, "亿")
+	case strings.HasSuffix(s, "万"):
+		multiplier = 10_000.0
+		s = strings.TrimSuffix(s, "万")
+	case strings.HasSuffix(s, "w") || strings.HasSuffix(s, "W"):
+		multiplier = 10_000.0
+		s = s[:len(s)-1]
+	case strings.HasSuffix(s, "千"):
+		multiplier = 1_000.0
+		s = strings.TrimSuffix(s, "千")
+	case strings.HasSuffix(s, "k") || strings.HasSuffix(s, "K"):
+		multiplier = 1_000.0
+		s = s[:len(s)-1]
+	}
+
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return 0
+	}
+	return int64(math.Round(f * multiplier))
+}
+
+func resolveEngagementCount(rawCount any, rawFmt string) (int64, string) {
+	fmtStr := strings.TrimSpace(rawFmt)
+	count := parseFlexInt64(rawCount)
+	if count == 0 && fmtStr != "" {
+		count = parseChineseCountFmt(fmtStr)
+	}
+	return count, fmtStr
 }
 
 func parseFinderPreviewResponse(respBytes []byte, shortID string) (*WechatShareInfo, error) {
@@ -589,8 +950,12 @@ func parseFinderPreviewResponse(respBytes []byte, shortID string) (*WechatShareI
 		ErrMsg  string `json:"errMsg"`
 		Msg     string `json:"msg"`
 		Data    *struct {
-			FeedInfo   *finderPreviewFeedInfo `json:"feedInfo"`
-			AuthorInfo *finderPreviewAuthor   `json:"authorInfo"`
+			ErrMsg     json.RawMessage         `json:"errMsg"`
+			FeedInfo   *finderPreviewFeedInfo  `json:"feedInfo"`
+			AuthorInfo *finderPreviewAuthor    `json:"authorInfo"`
+			SceneInfo  *finderPreviewSceneInfo `json:"sceneInfo"`
+			BGMInfo    *finderPreviewBGM       `json:"bgmInfo"`
+			MusicInfo  *finderPreviewBGM       `json:"musicInfo"`
 		} `json:"data"`
 		FeedInfo   *finderPreviewFeedInfo `json:"feedInfo"`
 		AuthorInfo *finderPreviewAuthor   `json:"authorInfo"`
@@ -602,7 +967,7 @@ func parseFinderPreviewResponse(respBytes []byte, shortID string) (*WechatShareI
 	for _, rawCode := range []any{envelope.ErrCode, envelope.ErrCd, envelope.Ret} {
 		code, ok := parseOptionalInt64(rawCode)
 		if ok && code != 0 {
-			msg := firstNonEmpty(envelope.ErrMsg, envelope.Msg)
+			msg := NormalizeSingleLineTitle(firstNonEmpty(envelope.ErrMsg, envelope.Msg))
 			if msg != "" {
 				return nil, fmt.Errorf("视频号详情接口返回错误 (errCode=%d): %s", code, msg)
 			}
@@ -610,11 +975,21 @@ func parseFinderPreviewResponse(respBytes []byte, shortID string) (*WechatShareI
 		}
 	}
 
+	var dataErrType int64
+	var dataErrReason string
 	var feed *finderPreviewFeedInfo
 	var author *finderPreviewAuthor
+	var dataScene *finderPreviewSceneInfo
+	var dataBGM *finderPreviewBGM
 	if envelope.Data != nil {
+		dataErrType, dataErrReason = parseFinderDataErrMsg(envelope.Data.ErrMsg)
 		feed = envelope.Data.FeedInfo
 		author = envelope.Data.AuthorInfo
+		dataScene = envelope.Data.SceneInfo
+		dataBGM = envelope.Data.BGMInfo
+		if dataBGM == nil {
+			dataBGM = envelope.Data.MusicInfo
+		}
 	}
 	if feed == nil {
 		feed = envelope.FeedInfo
@@ -623,29 +998,58 @@ func parseFinderPreviewResponse(respBytes []byte, shortID string) (*WechatShareI
 		author = envelope.AuthorInfo
 	}
 	if feed == nil {
+		if dataErrType != 0 {
+			if dataErrReason != "" {
+				return nil, fmt.Errorf("该视频号内容暂不可用: %s", dataErrReason)
+			}
+			return nil, fmt.Errorf("该视频号内容暂不可用 (type=%d)", dataErrType)
+		}
 		return nil, errors.New("未获取到视频号作品信息，该链接可能已失效或为私密内容")
 	}
 	if author == nil {
 		author = feed.AuthorInfo
 	}
 
+	dynamicExportID := ""
+	if feed.SceneInfo != nil {
+		dynamicExportID = firstNonEmpty(feed.SceneInfo.DynamicExportID, feed.SceneInfo.ExportID)
+	}
+	if dynamicExportID == "" && dataScene != nil {
+		dynamicExportID = firstNonEmpty(dataScene.DynamicExportID, dataScene.ExportID)
+	}
+
+	location := ""
+	if feed.JumpInfo != nil {
+		location = NormalizeSingleLineTitle(firstNonEmpty(feed.JumpInfo.Wording, feed.JumpInfo.Location))
+	}
+
+	likeCount, likeFmt := resolveEngagementCount(feed.LikeCount, feed.LikeCountFmt)
+	commentCount, commentFmt := resolveEngagementCount(feed.CommentCount, feed.CommentCountFmt)
+	favCount, favFmt := resolveEngagementCount(feed.FavCount, feed.FavCountFmt)
+	forwardCount, forwardFmt := resolveEngagementCount(feed.ForwardCount, feed.ForwardCountFmt)
+
 	info := &WechatShareInfo{
-		ShortID:      shortID,
-		ExportID:     strings.TrimSpace(firstNonEmpty(feed.ExportID, feed.ID, feed.ObjectID)),
-		Title:        strings.TrimSpace(firstNonEmpty(feed.Description, feed.Desc, feed.Title)),
-		CoverURL:     strings.TrimSpace(firstNonEmpty(feed.CoverURL, feed.FullThumbURL, feed.ThumbURL)),
-		PublishTime:  parseFlexInt64(firstNonNil(feed.PublishTime, feed.CreateTime)),
-		LikeCount:    parseFlexInt64(feed.LikeCount),
-		CommentCount: parseFlexInt64(feed.CommentCount),
-		FavCount:     parseFlexInt64(feed.FavCount),
-		ForwardCount: parseFlexInt64(feed.ForwardCount),
-		MediaType:    int(parseFlexInt64(feed.MediaType)),
-		Videos:       make([]WechatShareVideoOption, 0),
-		Images:       make([]WechatShareImage, 0),
+		ShortID:         shortID,
+		ExportID:        strings.TrimSpace(firstNonEmpty(feed.ExportID, feed.ID, feed.ObjectID, dynamicExportID)),
+		Title:           NormalizeSingleLineTitle(firstNonEmpty(feed.Description, feed.Desc, feed.Title)),
+		CoverURL:        strings.TrimSpace(firstNonEmpty(feed.CoverURL, feed.FullThumbURL, feed.ThumbURL)),
+		Location:        location,
+		PublishTime:     parseFlexInt64(firstNonNil(feed.PublishTime, feed.CreateTime)),
+		LikeCount:       likeCount,
+		LikeCountFmt:    likeFmt,
+		CommentCount:    commentCount,
+		CommentCountFmt: commentFmt,
+		FavCount:        favCount,
+		FavCountFmt:     favFmt,
+		ForwardCount:    forwardCount,
+		ForwardCountFmt: forwardFmt,
+		MediaType:       int(parseFlexInt64(feed.MediaType)),
+		Videos:          make([]WechatShareVideoOption, 0),
+		Images:          make([]WechatShareImage, 0),
 	}
 
 	if author != nil {
-		info.Author = strings.TrimSpace(firstNonEmpty(author.Nickname, author.Name, author.AuthorName))
+		info.Author = NormalizeSingleLineTitle(firstNonEmpty(author.Nickname, author.Name, author.AuthorName))
 		info.AuthorAvatar = strings.TrimSpace(firstNonEmpty(author.HeadImgURL, author.AvatarURL, author.Avatar, author.HeadURL, author.HeadURL2))
 	}
 
@@ -746,23 +1150,35 @@ func parseFinderPreviewResponse(respBytes []byte, shortID string) (*WechatShareI
 		info.CoverURL = info.Images[0].URL
 	}
 
-	if feed.BGMInfo != nil {
-		bgmURL := strings.TrimSpace(firstNonEmpty(feed.BGMInfo.BGMURL, feed.BGMInfo.URL, feed.BGMInfo.AudioURL))
+	bgmSrc := feed.BGMInfo
+	if bgmSrc == nil {
+		bgmSrc = feed.MusicInfo
+	}
+	if bgmSrc == nil {
+		bgmSrc = dataBGM
+	}
+	if bgmSrc != nil {
+		bgmURL := strings.TrimSpace(firstNonEmpty(bgmSrc.BGMURL, bgmSrc.MediaStreamingURL, bgmSrc.MusicURL, bgmSrc.URL, bgmSrc.AudioURL))
 		if bgmURL != "" {
 			info.BGM = &WechatShareBGM{
-				Title:  strings.TrimSpace(firstNonEmpty(feed.BGMInfo.Title, feed.BGMInfo.SongName, feed.BGMInfo.Name)),
-				Author: strings.TrimSpace(firstNonEmpty(feed.BGMInfo.Author, feed.BGMInfo.Singer, feed.BGMInfo.Artist)),
+				Title:  NormalizeSingleLineTitle(firstNonEmpty(bgmSrc.Title, bgmSrc.SongName, bgmSrc.MusicName, bgmSrc.Name)),
+				Author: NormalizeSingleLineTitle(firstNonEmpty(bgmSrc.Author, bgmSrc.Singer, bgmSrc.Artist, bgmSrc.ArtistName)),
 				URL:    bgmURL,
 			}
 		}
 	}
 
-	if info.MediaType == 0 {
-		if len(info.Images) > 0 && len(info.Videos) == 0 {
-			info.MediaType = 2
-		} else if len(info.Videos) > 0 {
-			info.MediaType = 4
+	if dataErrType != 0 && len(info.Videos) == 0 && len(info.Images) == 0 {
+		if dataErrReason != "" {
+			return nil, fmt.Errorf("该视频号内容暂不可用: %s", dataErrReason)
 		}
+		return nil, fmt.Errorf("该视频号内容暂不可用 (type=%d)", dataErrType)
+	}
+
+	if len(info.Images) > 0 && len(info.Videos) == 0 {
+		info.MediaType = 2
+	} else if info.MediaType == 0 && len(info.Videos) > 0 {
+		info.MediaType = 4
 	}
 
 	return info, nil
@@ -772,11 +1188,16 @@ func parseDurationMs(durationMs, duration, playLenSec any) int64 {
 	if ms := parseFlexInt64(durationMs); ms > 0 {
 		return ms
 	}
-	if d := parseFlexInt64(duration); d > 0 {
-		return d
+	if sec, ok := parseOptionalFloat64(playLenSec); ok && sec > 0 {
+		return int64(math.Round(sec * 1000))
 	}
-	if sec := parseFlexInt64(playLenSec); sec > 0 {
-		return sec * 1000
+	if d, ok := parseOptionalFloat64(duration); ok && d > 0 {
+		// Small second-scale durations (1..86400s, up to 24h) convert to ms;
+		// larger integer values are already millisecond-scale.
+		if d <= 86400 {
+			return int64(math.Round(d * 1000))
+		}
+		return int64(math.Round(d))
 	}
 	return 0
 }

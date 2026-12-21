@@ -250,10 +250,17 @@ func (a Adapter) runVideoTask(ctx context.Context, data PlatformData, execution 
 			cancelFetch()
 		}
 	}
-	downloadURL := prepareDownloadURL(data.URL, data.FileFormat)
+	downloadURL := data.URL
+	if data.FileFormat != "" || data.DecodeKey != "" {
+		downloadURL = prepareDownloadURL(data.URL, data.FileFormat)
+	}
+	headers := wechatDownloadHeaders(data.Headers)
+	if err := rejectInvalidMediaContentType(fetchContext, execution.Fetcher(), downloadURL, headers, true); err != nil {
+		return err
+	}
 	result, err := execution.Fetcher().Download(fetchContext, fetch.FetchRequest{
 		URL:     downloadURL,
-		Headers: wechatDownloadHeaders(data.Headers),
+		Headers: headers,
 		Identity: fetch.ResourceIdentity{
 			Key: wechatResourceKey(data.URL, data.FileFormat),
 		},
@@ -396,9 +403,13 @@ func (a Adapter) runSingleAssetTask(ctx context.Context, data PlatformData, exec
 		}
 	}
 
+	headers := wechatDownloadHeaders(data.Headers)
+	if err := rejectInvalidMediaContentType(fetchContext, execution.Fetcher(), assetURL, headers, false); err != nil {
+		return err
+	}
 	result, err := execution.Fetcher().Download(fetchContext, fetch.FetchRequest{
 		URL:     assetURL,
-		Headers: wechatDownloadHeaders(data.Headers),
+		Headers: headers,
 		ResumePolicy: fetch.ResumePolicy{
 			Enabled:                 true,
 			RestartWhenRangeIgnored: true,
@@ -518,6 +529,10 @@ func (a Adapter) runImageAlbumTask(ctx context.Context, _ downloadtask.TaskSnaps
 			return err
 		}
 		imgTempPath := utils.AlbumImageTempPath(tempDir, i)
+		if err := rejectInvalidMediaContentType(ctx, execution.Fetcher(), imgURL, headers, false); err != nil {
+			_ = saveSortedAlbumState(state, completed)
+			return err
+		}
 		res, dlErr := execution.Fetcher().Download(ctx, fetch.FetchRequest{
 			URL:     imgURL,
 			Headers: headers,
@@ -631,9 +646,59 @@ func looksLikeHTMLOrJSONErrorFile(filePath string) bool {
 	return strings.HasPrefix(sample, "<!doctype html") ||
 		strings.HasPrefix(sample, "<html") ||
 		strings.HasPrefix(sample, "<?xml") ||
+		strings.HasPrefix(sample, "#extm3u") ||
 		strings.HasPrefix(sample, "{\"err") ||
 		strings.HasPrefix(sample, "{\"code") ||
 		strings.HasPrefix(sample, "{\"ret")
+}
+
+func isRejectedMediaContentType(contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if ct == "" {
+		return false
+	}
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	if strings.HasPrefix(ct, "text/") {
+		return true
+	}
+	if ct == "application/json" || ct == "application/xml" || ct == "application/xhtml+xml" {
+		return true
+	}
+	return strings.Contains(ct, "mpegurl")
+}
+
+func rejectInvalidMediaContentType(ctx context.Context, fetcher fetch.Fetcher, rawURL string, headers map[string]string, isVideo bool) error {
+	if fetcher == nil {
+		return nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	probe, err := fetcher.Probe(probeCtx, fetch.ProbeRequest{
+		URL:               rawURL,
+		Headers:           headers,
+		NoProgressTimeout: 5 * time.Second,
+	})
+	if err != nil || !isRejectedMediaContentType(probe.ContentType) {
+		return nil
+	}
+	if isVideo {
+		return wechatPlatformError(
+			"wechat.invalid_video_format",
+			"目标地址返回的不是有效的视频内容，链接可能已过期或为流媒体格式",
+			false,
+			"refresh_source",
+			fmt.Errorf("rejected media content-type %q", probe.ContentType),
+		)
+	}
+	return wechatPlatformError(
+		"wechat.invalid_resource",
+		"目标地址返回的不是有效的媒体内容，链接可能已过期",
+		false,
+		"refresh_source",
+		fmt.Errorf("rejected media content-type %q", probe.ContentType),
+	)
 }
 
 func detectWeChatAssetMediaType(filePath, rawURL, kind string) string {
@@ -808,8 +873,10 @@ func prepareDownloadURL(rawURL, fileFormat string) string {
 
 func wechatDownloadHeaders(overrides map[string]string) map[string]string {
 	headers := map[string]string{
-		"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-		"Referer":    "https://channels.weixin.qq.com/",
+		"User-Agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+		"Referer":         "https://channels.weixin.qq.com/",
+		"Accept-Encoding": "identity",
+		"Accept":          "*/*",
 	}
 	for key, value := range cleanHeaders(overrides) {
 		headers[key] = value

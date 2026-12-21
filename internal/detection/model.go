@@ -33,6 +33,7 @@ type Resource struct {
 	DecodeKey  string
 	FileFormat string
 	MimeType   string
+	Label      string
 	Quality    string
 	Width      int
 	Height     int
@@ -195,19 +196,41 @@ func (video Video) publicDTO() VideoDTO {
 }
 
 func candidateLabel(resource Resource) string {
-	if resource.Default && strings.TrimSpace(resource.FileFormat) == "" {
-		return "原始画质"
+	if label := strings.TrimSpace(resource.Label); label != "" {
+		return label
 	}
 	if label := strings.TrimSpace(resource.Quality); label != "" {
 		return label
 	}
-	if resource.Height > 0 {
-		return fmt.Sprintf("%dP", resource.Height)
+	if resource.Default && strings.TrimSpace(resource.FileFormat) == "" {
+		if edge := resolutionEdge(resource.Width, resource.Height); edge > 0 {
+			return fmt.Sprintf("原始画质 · %dP", edge)
+		}
+		return "原始画质"
+	}
+	if edge := resolutionEdge(resource.Width, resource.Height); edge > 0 {
+		return fmt.Sprintf("%dP", edge)
 	}
 	if format := strings.TrimSpace(resource.FileFormat); format != "" {
 		return format
 	}
 	return "可用资源"
+}
+
+func resolutionEdge(width, height int) int {
+	if width > 0 && height > 0 {
+		if width < height {
+			return width
+		}
+		return height
+	}
+	if height > 0 {
+		return height
+	}
+	if width > 0 {
+		return width
+	}
+	return 0
 }
 
 func normalizedToken(value, fallback string) string {

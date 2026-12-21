@@ -109,24 +109,138 @@ func TestParseVideoPayload_SpecMetadataAndCarouselImages(t *testing.T) {
 
 	carouselJSON := []byte(`{
 		"id":"img_post_1",
+		"mediaType":2,
 		"media":[
-			{"url":"https://shmmsns.qpic.cn/mmsns/pic1","urlToken":"?t=1","mediaType":9},
-			{"url":"https://shmmsns.qpic.cn/mmsns/pic2","urlToken":"?t=2","mediaType":9},
-			{"url":"https://shmmsns.qpic.cn/mmsns/pic3","urlToken":"","mediaType":9}
+			{"url":"https://shmmsns.qpic.cn/mmsns/pic1","urlToken":"?t=1","mediaType":2},
+			{"url":"https://shmmsns.qpic.cn/mmsns/pic2","urlToken":"?t=2","mediaType":2},
+			{"url":"https://shmmsns.qpic.cn/mmsns/pic3","urlToken":"","mediaType":2}
 		],
-		"description":"图文轮播"
+		"description":"图文轮播\n第二行"
 	}`)
 	imgInfo, err := ParseVideoPayload(carouselJSON)
 	if err != nil {
 		t.Fatalf("unexpected carousel parse error: %v", err)
 	}
-	if imgInfo.MediaType != 9 {
-		t.Fatalf("expected mediaType 9, got %d", imgInfo.MediaType)
+	if imgInfo.MediaType != 2 {
+		t.Fatalf("expected mediaType 2, got %d", imgInfo.MediaType)
+	}
+	if imgInfo.Title != "图文轮播 第二行" {
+		t.Fatalf("expected normalized single-line title, got %q", imgInfo.Title)
 	}
 	if len(imgInfo.Images) != 3 {
 		t.Fatalf("expected all 3 carousel images preserved, got %+v", imgInfo.Images)
 	}
 	if imgInfo.Images[1] != "https://shmmsns.qpic.cn/mmsns/pic2?t=2" {
 		t.Fatalf("unexpected second image url: %q", imgInfo.Images[1])
+	}
+}
+
+func TestParseVideoPayload_FloatDimsSnakeCaseRankingFallbacksAndLiveStreamGuard(t *testing.T) {
+	// Float dimensions, snake_case aliases, duplicate formats, LevelOrder ranking,
+	// media-level dims/duration/thumbUrl, camelCase contact.headUrl, fallback title & MITM BGM.
+	payload := []byte(`{
+		"id":"vid_rich_1",
+		"media":[{
+			"url":"https://finder.video.qq.com/251/stodownload",
+			"urlToken":"?encfilekey=k2&m=m2",
+			"thumbUrl":"https://cdn.example/thumb.jpg",
+			"mediaType":4,
+			"width":1080.0,
+			"height":1920.0,
+			"videoPlayLen":42,
+			"spec":[
+				{"file_format":"xWT_low","width":720.0,"height":1280.0,"duration_ms":42000,"coding_format":"h264","video_bitrate":1800,"level_order":300},
+				{"fileFormat":"xWT_high","width":1080.0,"height":1920.0,"durationMs":42100,"codingFormat":"h265","videoBitrate":4200,"audioBitrate":128,"levelOrder":100,"vfps":60,"dynamicRangeType":1},
+				{"fileFormat":"xWT_high","width":1080.0,"height":1920.0,"bitRate":538},
+				{"fileFormat":"xWT_mid","width":1080.0,"height":1920.0,"durationMs":42100,"codingFormat":"h264","bitRate":350,"levelOrder":200}
+			]
+		}],
+		"flowCardDesc":{"description":"卡片回退标题\n带换行 &amp; <b>标签</b>"},
+		"followPostInfo":{"musicInfo":{"mediaStreamingUrl":"https://cdn.example/mitm_bgm.m4a"}},
+		"contact":{"nickname":"作者A","headUrl":"https://cdn.example/camel_avatar.jpg"}
+	}`)
+
+	info, err := ParseVideoPayload(payload)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if info.Title != "卡片回退标题 带换行 & 标签" {
+		t.Fatalf("unexpected fallback title: %q", info.Title)
+	}
+	if info.CoverURL != "https://cdn.example/thumb.jpg" {
+		t.Fatalf("unexpected thumb fallback cover: %q", info.CoverURL)
+	}
+	if info.AuthorAvatar != "https://cdn.example/camel_avatar.jpg" {
+		t.Fatalf("unexpected camelCase headUrl: %q", info.AuthorAvatar)
+	}
+	if info.BGMURL != "https://cdn.example/mitm_bgm.m4a" {
+		t.Fatalf("unexpected MITM BGMURL: %q", info.BGMURL)
+	}
+	if len(info.Specs) != 3 {
+		t.Fatalf("expected 3 deduplicated specs, got %d: %+v", len(info.Specs), info.Specs)
+	}
+	if info.Specs[0].FileFormat != "xWT_high" || info.Specs[1].FileFormat != "xWT_mid" || info.Specs[2].FileFormat != "xWT_low" {
+		t.Fatalf("expected specs sorted best-first by LevelOrder, got %+v", info.Specs)
+	}
+	if info.Specs[0].BitRate != 538 || info.Specs[0].VideoBitrate != 4200 || info.Specs[0].VFPS != 60 {
+		t.Fatalf("expected duplicate spec fields merged, got %+v", info.Specs[0])
+	}
+	best := PickBestWechatSpec(info.Specs)
+	if best == nil || best.FileFormat != "xWT_high" {
+		t.Fatalf("PickBestWechatSpec = %+v, want xWT_high", best)
+	}
+
+	// Media-level width/height/videoPlayLen fill metadata even when spec is empty.
+	noSpec := []byte(`{
+		"id":"vid_nospec",
+		"media":[{"url":"https://finder.video.qq.com/251/stodownload","urlToken":"?encfilekey=k3","width":1920.0,"height":1080.0,"videoPlayLen":35,"mediaType":4}],
+		"finderNewlifeDesc":{"richTextTitle":"新生活标题"}
+	}`)
+	noSpecInfo, err := ParseVideoPayload(noSpec)
+	if err != nil {
+		t.Fatalf("unexpected noSpec error: %v", err)
+	}
+	if noSpecInfo.Width != 1920 || noSpecInfo.Height != 1080 || noSpecInfo.Duration != 35000 || noSpecInfo.Title != "新生活标题" {
+		t.Fatalf("unexpected noSpec metadata: %+v", noSpecInfo)
+	}
+
+	// mediaType == 9 (live stream) or liveInfo != nil must NOT be classified as image posts.
+	livePayload := []byte(`{
+		"id":"live_1",
+		"mediaType":9,
+		"liveInfo":{"liveId":"999"},
+		"media":[{"url":"https://shmmsns.qpic.cn/mmsns/live_cover.jpg","mediaType":9}],
+		"description":"直播间"
+	}`)
+	liveInfo, err := ParseVideoPayload(livePayload)
+	if err != nil {
+		t.Fatalf("unexpected live parse error: %v", err)
+	}
+	if liveInfo.MediaType == 2 || len(liveInfo.Images) > 0 {
+		t.Fatalf("live stream must not be treated as image post: mediaType=%d images=%+v", liveInfo.MediaType, liveInfo.Images)
+	}
+
+	liveWithMediaType2 := []byte(`{
+		"id":"live_2",
+		"liveInfo":{"liveId":"1000"},
+		"media":[{"url":"https://shmmsns.qpic.cn/mmsns/live_cover2.jpg","mediaType":2}],
+		"description":"带liveInfo直播"
+	}`)
+	liveInfo2, err := ParseVideoPayload(liveWithMediaType2)
+	if err != nil {
+		t.Fatalf("unexpected live2 parse error: %v", err)
+	}
+	if liveInfo2.MediaType == 2 || len(liveInfo2.Images) > 0 {
+		t.Fatalf("liveInfo payload must not be treated as image post: mediaType=%d images=%+v", liveInfo2.MediaType, liveInfo2.Images)
+	}
+
+	// ParseWxProfile picture normalizes to mediaType == 2.
+	picProfile := []byte(`{"type":"picture","title":"图集","url":"https://shmmsns.qpic.cn/p1.jpg","images":["https://shmmsns.qpic.cn/p1.jpg","https://shmmsns.qpic.cn/p2.jpg"]}`)
+	picInfo, err := ParseWxProfile(picProfile)
+	if err != nil {
+		t.Fatalf("unexpected ParseWxProfile picture error: %v", err)
+	}
+	if picInfo.MediaType != 2 || len(picInfo.Images) != 2 {
+		t.Fatalf("expected ParseWxProfile picture to normalize mediaType=2, got type=%d images=%+v", picInfo.MediaType, picInfo.Images)
 	}
 }

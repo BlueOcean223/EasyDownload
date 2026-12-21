@@ -228,6 +228,36 @@ func TestPublicProjectionHashesSensitivePlatformContentID(t *testing.T) {
 	require.NotContains(t, string(payload), "real-secret-value")
 }
 
+func TestCandidateLabelPreservesExplicitResourceLabelOnDefaultCandidate(t *testing.T) {
+	store := NewMemoryStore(10)
+	first, err := store.Upsert(context.Background(), Video{
+		ID: "vid-label", Source: SourceWeChatProxy, Platform: "wechat", Title: "Video",
+		Candidates: []Resource{{
+			ID:      "original",
+			URL:     "https://media.example/video.mp4",
+			Label:   "原始画质 · 1080P · 10.0 MB",
+			Width:   1080,
+			Height:  1920,
+			Default: true,
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "原始画质 · 1080P · 10.0 MB", first.Public().Snapshot.Videos[0].Candidates[0].Label)
+
+	// Merging an upgraded label updates the public candidate label.
+	second, err := store.Upsert(context.Background(), Video{
+		ID: "vid-label", Source: SourceWeChatProxy, Platform: "wechat", Title: "Video",
+		Candidates: []Resource{{
+			ID:      "original",
+			URL:     "https://media.example/video.mp4",
+			Label:   "原始画质 · 1080P · 42.3 MB",
+			Default: true,
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "原始画质 · 1080P · 42.3 MB", second.Public().Snapshot.Videos[0].Candidates[0].Label)
+}
+
 func testVideo(id string) Video {
 	return Video{
 		ID: id, Source: SourceWeChatProxy, Platform: "wechat",

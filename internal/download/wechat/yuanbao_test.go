@@ -410,3 +410,188 @@ func TestYuanbaoClient_RateLimiterSerialAndContextCancel(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, time.Since(start), time.Second)
 }
+
+func TestYuanbaoClient_EngagementFmtNestedErrMsgHeadersFallbackProbeAndDuration(t *testing.T) {
+	// 1. Engagement *CountFmt parsing + preserved raw strings + location + dynamicExportId + musicInfo + Step1 headers/fallback + bounded parallel size probe.
+	var probeH264Cookie, probeH264Range, probeH264Ref string
+	var probeH265Range string
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/h264.mp4":
+			probeH264Cookie = r.Header.Get("Cookie")
+			probeH264Range = r.Header.Get("Range")
+			probeH264Ref = r.Header.Get("Referer")
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Range", "bytes 0-0/18874368")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("x"))
+		case "/h265.mp4":
+			probeH265Range = r.Header.Get("Range")
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Range", "bytes 0-0/11534336")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("x"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cdnSrv.Close()
+
+	var step1XReqWith, step1XID, step1TUserID string
+	var step2Cookie, step2XID, step2TUserID, step2Referer, step2Rid string
+
+	yuanbaoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step1XReqWith = r.Header.Get("X-Requested-With")
+		step1XID = r.Header.Get("X-Id")
+		step1TUserID = r.Header.Get("T-Userid")
+		// Non-channels host in playable_url must NOT be accepted as Step 2 Referer.
+		_, _ = w.Write([]byte(`{
+			"code": 0,
+			"data": {
+				"playable_url": "https://evil.example/feed?token=tok_fb&eid=eid_step1",
+				"author": "Step1作者",
+				"author_icon": "https://cdn.example/step1_icon.jpg",
+				"cover_url": "https://cdn.example/step1_cover.jpg",
+				"desc": "Step1回退标题\n第二行"
+			}
+		}`))
+	}))
+	defer yuanbaoSrv.Close()
+
+	channelsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		step2Cookie = r.Header.Get("Cookie")
+		step2XID = r.Header.Get("X-Id")
+		step2TUserID = r.Header.Get("T-Userid")
+		step2Referer = r.Header.Get("Referer")
+		step2Rid = r.URL.Query().Get("_rid")
+		_, _ = w.Write([]byte(`{
+			"errCode": 0,
+			"data": {
+				"errMsg": {"type": 0},
+				"feedInfo": {
+					"likeCountFmt": "1.2万",
+					"commentCountFmt": "96",
+					"favCountFmt": "10万+",
+					"forwardCountFmt": "1.3亿",
+					"duration": 45,
+					"mediaType": 4,
+					"jumpInfo": {"wording": "北京市 · 朝阳区"},
+					"sceneInfo": {"dynamicExportId": "dyn_exp_999"},
+					"h264VideoInfo": {"videoUrl": "` + cdnSrv.URL + `/h264.mp4"},
+					"h265VideoInfo": {"videoUrl": "` + cdnSrv.URL + `/h265.mp4"},
+					"musicInfo": {
+						"songName": "流媒体配乐",
+						"artist": "音乐人",
+						"mediaStreamingUrl": "https://cdn.example/stream_bgm.m4a"
+					}
+				}
+			}
+		}`))
+	}))
+	defer channelsSrv.Close()
+
+	client := NewYuanbaoClient(yuanbaoSrv.Client())
+	client.yuanbaoBaseURL = yuanbaoSrv.URL
+	client.channelsBaseURL = channelsSrv.URL
+	client.minParseInterval = 0
+	client.allowLoopbackProbe = true
+	client.now = func() time.Time { return time.Unix(0x67676767, 0) }
+
+	info, err := client.ParseShareLink(context.Background(), "https://weixin.qq.com/sph/FmtID123", "hy_user=u_99887766; hy_token=tok_secret; hy_source=web")
+	require.NoError(t, err)
+
+	// Step 1 headers sent ONLY on Step 1.
+	require.Equal(t, "XMLHttpRequest", step1XReqWith)
+	require.Equal(t, "u_99887766", step1XID)
+	require.Equal(t, "u_99887766", step1TUserID)
+	require.Empty(t, step2Cookie)
+	require.Empty(t, step2XID)
+	require.Empty(t, step2TUserID)
+
+	// Step 2 Referer falls back when playable_url host is not channels.weixin.qq.com.
+	require.Equal(t, "https://channels.weixin.qq.com/finder-preview/pages/feed", step2Referer)
+	require.Regexp(t, `^67676767-[0-9a-f]{8}$`, step2Rid)
+
+	// Step 1 fallback metadata populated when Step 2 omitted them.
+	require.Equal(t, "Step1回退标题 第二行", info.Title)
+	require.Equal(t, "Step1作者", info.Author)
+	require.Equal(t, "https://cdn.example/step1_icon.jpg", info.AuthorAvatar)
+	require.Equal(t, "https://cdn.example/step1_cover.jpg", info.CoverURL)
+	require.Equal(t, "dyn_exp_999", info.ExportID)
+	require.Equal(t, "北京市 · 朝阳区", info.Location)
+
+	// Engagement *CountFmt parsed & preserved.
+	require.Equal(t, int64(12000), info.LikeCount)
+	require.Equal(t, "1.2万", info.LikeCountFmt)
+	require.Equal(t, int64(96), info.CommentCount)
+	require.Equal(t, "96", info.CommentCountFmt)
+	require.Equal(t, int64(100000), info.FavCount)
+	require.Equal(t, "10万+", info.FavCountFmt)
+	require.Equal(t, int64(130000000), info.ForwardCount)
+	require.Equal(t, "1.3亿", info.ForwardCountFmt)
+
+	// Second-scale duration converted to ms, parallel size probes populated SizeBytes.
+	require.Len(t, info.Videos, 2)
+	require.Equal(t, int64(45000), info.Videos[0].DurationMs)
+	require.Equal(t, int64(18874368), info.Videos[0].SizeBytes)
+	require.Equal(t, int64(11534336), info.Videos[1].SizeBytes)
+	require.Empty(t, probeH264Cookie)
+	require.Equal(t, "bytes=0-0", probeH264Range)
+	require.Equal(t, "bytes=0-0", probeH265Range)
+	require.Equal(t, "https://channels.weixin.qq.com/", probeH264Ref)
+
+	// BGM from musicInfo.mediaStreamingUrl.
+	require.NotNil(t, info.BGM)
+	require.Equal(t, "流媒体配乐", info.BGM.Title)
+	require.Equal(t, "音乐人", info.BGM.Author)
+	require.Equal(t, "https://cdn.example/stream_bgm.m4a", info.BGM.URL)
+}
+
+func TestYuanbaoClient_DataErrMsgAndNestedErrorCodeAndMaskUserID(t *testing.T) {
+	// Nested data.errMsg object with type != 0 returns real unavailability error (not RequiresLogin=true).
+	_, err := parseFinderPreviewResponse([]byte(`{
+		"errCode": 0,
+		"data": {
+			"errMsg": {
+				"type": 2,
+				"title": "内容不可查看",
+				"content": "该视频已被作者删除<br/>请返回&amp;重试"
+			},
+			"feedInfo": {}
+		}
+	}`), "DelShort1")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "内容不可查看")
+	require.Contains(t, err.Error(), "该视频已被作者删除 请返回&重试")
+	require.NotContains(t, err.Error(), "<br")
+
+	// Nested error.code triggers auth expired detection.
+	yuanbaoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"error":{"code":20036,"message":"session expired"}}`))
+	}))
+	defer yuanbaoSrv.Close()
+	channelsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer channelsSrv.Close()
+
+	client := NewYuanbaoClient(yuanbaoSrv.Client())
+	client.yuanbaoBaseURL = yuanbaoSrv.URL
+	client.channelsBaseURL = channelsSrv.URL
+	client.minParseInterval = 0
+
+	_, err = client.ParseShareLink(context.Background(), "https://weixin.qq.com/sph/NestedErr1", "hy_user=u1; hy_token=t1")
+	require.True(t, IsAuthExpiredError(err))
+
+	// parseChineseCountFmt & parseDurationMs unit cases.
+	require.Equal(t, int64(1234), parseChineseCountFmt("1,234"))
+	require.Equal(t, int64(15000), parseChineseCountFmt("1.5万+"))
+	require.Equal(t, int64(12500), parseDurationMs(nil, 12.5, nil))
+	require.Equal(t, int64(180000), parseDurationMs(nil, 180000, nil))
+	require.Equal(t, int64(60000), parseDurationMs(nil, nil, 60))
+
+	// MaskYuanbaoUserID never exposes full user ID or hy_token.
+	require.Equal(t, "***5678", MaskYuanbaoUserID("hy_user=user_12345678; hy_token=secret_tok_9999; hy_source=web"))
+	require.Equal(t, "***", MaskYuanbaoUserID("hy_user=ab12; hy_token=secret"))
+	require.Equal(t, "", MaskYuanbaoUserID("hy_token=only_token"))
+}
