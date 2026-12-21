@@ -1355,11 +1355,16 @@ export namespace wechat {
 	    author: string;
 	    authorAvatar: string;
 	    coverUrl: string;
+	    location?: string;
 	    publishTime: number;
 	    likeCount: number;
+	    likeCountFmt?: string;
 	    commentCount: number;
+	    commentCountFmt?: string;
 	    favCount: number;
+	    favCountFmt?: string;
 	    forwardCount: number;
+	    forwardCountFmt?: string;
 	    mediaType: number;
 	    requiresLogin: boolean;
 	    authExpired: boolean;
@@ -1379,11 +1384,16 @@ export namespace wechat {
 	        this.author = source["author"];
 	        this.authorAvatar = source["authorAvatar"];
 	        this.coverUrl = source["coverUrl"];
+	        this.location = source["location"];
 	        this.publishTime = source["publishTime"];
 	        this.likeCount = source["likeCount"];
+	        this.likeCountFmt = source["likeCountFmt"];
 	        this.commentCount = source["commentCount"];
+	        this.commentCountFmt = source["commentCountFmt"];
 	        this.favCount = source["favCount"];
+	        this.favCountFmt = source["favCountFmt"];
 	        this.forwardCount = source["forwardCount"];
+	        this.forwardCountFmt = source["forwardCountFmt"];
 	        this.mediaType = source["mediaType"];
 	        this.requiresLogin = source["requiresLogin"];
 	        this.authExpired = source["authExpired"];
@@ -1414,6 +1424,7 @@ export namespace wechat {
 	export class YuanbaoAccountStatus {
 	    loggedIn: boolean;
 	    hasCookie: boolean;
+	    maskedUserId?: string;
 	    chromeAvailable: boolean;
 	    chromePath: string;
 	
@@ -1425,6 +1436,7 @@ export namespace wechat {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.loggedIn = source["loggedIn"];
 	        this.hasCookie = source["hasCookie"];
+	        this.maskedUserId = source["maskedUserId"];
 	        this.chromeAvailable = source["chromeAvailable"];
 	        this.chromePath = source["chromePath"];
 	    }
@@ -1432,7 +1444,9 @@ export namespace wechat {
 	export class YuanbaoQRSession {
 	    sessionId: string;
 	    status: string;
+	    stage?: string;
 	    qrDataUrl?: string;
+	    expiresAt?: number;
 	    message?: string;
 	
 	    static createFrom(source: any = {}) {
@@ -1443,7 +1457,9 @@ export namespace wechat {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.sessionId = source["sessionId"];
 	        this.status = source["status"];
+	        this.stage = source["stage"];
 	        this.qrDataUrl = source["qrDataUrl"];
+	        this.expiresAt = source["expiresAt"];
 	        this.message = source["message"];
 	    }
 	}

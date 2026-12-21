@@ -652,7 +652,7 @@ func (dm *DownloadManager) startTaskLocked(id string, persistenceLocked bool) er
 		return fmt.Errorf("persist queued task transition: %w", err)
 	}
 	dm.activeTasksMu.Unlock()
-	logger.Info("Queued download task: %s (%s)", task.ID, task.Title)
+	logger.Info("Queued download task: %s (%q)", task.ID, task.Title)
 	return nil
 }
 
@@ -888,7 +888,7 @@ func (dm *DownloadManager) downloadTask(task *DownloadTask, execution *taskExecu
 		dm.dispatchQueued()
 	}()
 
-	logger.Info("Starting download task: %s (%s)", task.ID, task.Title)
+	logger.Info("Starting download task: %s (%q)", task.ID, task.Title)
 
 	err := dm.performDownload(task, execution)
 	if err == nil {
@@ -967,7 +967,7 @@ func (dm *DownloadManager) performDownload(task *DownloadTask, execution *taskEx
 	task.mu.Unlock()
 	dm.outputAllocator.Release(task.ID)
 
-	logger.Info("Download completed: %s (%s)", task.Title, outputPath)
+	logger.Info("Download completed: %q (%s)", task.Title, outputPath)
 
 	// PublishFinal persisted the primary artifact and completed status in one
 	// synchronous commit. Only emit completion after that commit has succeeded.

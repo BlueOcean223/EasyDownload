@@ -71,8 +71,9 @@ type App struct {
 	updateManager      *updater.Manager
 	yuanbaoClient      *wechat.YuanbaoClient
 	yuanbaoQRManager   *wechat.YuanbaoQRLoginManager
+	yuanbaoInitMu      sync.Mutex
 	wechatShareCacheMu sync.Mutex
-	wechatShareCache   map[string]*wechat.WechatShareInfo
+	wechatShareCache   map[string]cachedWechatShare
 	settingsRuntimeMu  sync.Mutex
 	douyinInitMu       sync.Mutex
 
@@ -185,7 +186,8 @@ func (a *App) startup(ctx context.Context) {
 	// Initialize Tencent Yuanbao share-link client and CDP QR login manager.
 	a.yuanbaoClient = wechat.NewYuanbaoClient(fetch.NewProxyAwareHTTPClient(proxyProvider, 30*time.Second))
 	a.yuanbaoQRManager = wechat.NewYuanbaoQRLoginManager()
-	a.wechatShareCache = make(map[string]*wechat.WechatShareInfo)
+	a.wechatShareCache = make(map[string]cachedWechatShare)
+	go wechat.CleanupStaleCDPProfiles()
 
 	// Initialize the session-scoped detection store and API adapter.
 	a.detectionStore = detection.NewMemoryStore(100)
@@ -316,7 +318,7 @@ func (a *App) startup(ctx context.Context) {
 			ext          = ".mp4"
 			err          error
 		)
-		if len(video.Images) > 0 && strings.TrimSpace(video.URL) == "" {
+		if video.MediaType == 2 && len(video.Images) > 0 {
 			if len(video.Images) == 1 {
 				ext = imageExtFromURL(video.Images[0])
 				platformData, err = wechat.MarshalMediaPlatformData(wechat.PlatformData{
@@ -877,7 +879,7 @@ func (a *App) StartProxy() error {
 	a.proxyServer.SetAutoUpstreamProxy("")
 	if (!current.UseUpstreamProxy || strings.TrimSpace(current.UpstreamProxy) == "") && a.systemProxy != nil {
 		if detectedUpstream := strings.TrimSpace(a.systemProxy.DetectPreExistingProxy(proxyAddr)); detectedUpstream != "" {
-			logger.Info("Detected existing system proxy %s; auto-chaining as ephemeral upstream proxy", detectedUpstream)
+			logger.Info("Detected existing system proxy %s; auto-chaining as ephemeral upstream proxy", proxy.RedactProxyURL(detectedUpstream))
 			a.proxyServer.SetAutoUpstreamProxy(detectedUpstream)
 		}
 	}
@@ -893,11 +895,19 @@ func (a *App) StartProxy() error {
 		// Listen locally without touching OS proxy settings (ideal for Clash/Surge rule routing).
 		logger.Info("Proxy started in manual listen-only mode on %s", proxyAddr)
 	case proxy.ProxyModePAC:
+		if a.systemProxy == nil {
+			_ = a.proxyServer.Stop()
+			return fmt.Errorf("system proxy manager is not initialized")
+		}
 		if err := a.systemProxy.EnablePAC(a.proxyServer.PACURL()); err != nil {
 			_ = a.proxyServer.Stop()
 			return fmt.Errorf("failed to enable PAC system proxy: %w", err)
 		}
 	default:
+		if a.systemProxy == nil {
+			_ = a.proxyServer.Stop()
+			return fmt.Errorf("system proxy manager is not initialized")
+		}
 		if err := a.systemProxy.Enable(proxyAddr); err != nil {
 			_ = a.proxyServer.Stop()
 			return fmt.Errorf("failed to enable system proxy: %w", err)
@@ -928,10 +938,14 @@ func (a *App) StopProxy() error {
 	a.settingsRuntimeMu.Lock()
 	defer a.settingsRuntimeMu.Unlock()
 
-	// Disable system proxy first (no-op if manual mode or already restored)
+	// Disable system proxy first (no-op if manual mode or already restored).
+	// If restoring the OS proxy fails (for example, user canceled the macOS
+	// authorization prompt), keep the local proxy listener running so OS
+	// network traffic is not blackholed on a closed port.
 	if a.systemProxy != nil {
 		if err := a.systemProxy.Disable(); err != nil {
-			logger.Warn("Failed to disable system proxy: %v", err)
+			logger.Warn("Failed to disable system proxy; keeping local proxy running: %v", err)
+			return fmt.Errorf("关闭系统代理失败（已保持本地代理运行以防断网）: %w", err)
 		}
 	}
 
@@ -1082,12 +1096,39 @@ func (a *App) StartDetectedDownload(detectionID, candidateID string) (downloader
 	if strings.EqualFold(video.Platform, string(downloadtask.PlatformWeChat)) {
 		platformID = downloadtask.PlatformWeChat
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(candidate.MimeType)), "image/") {
-			suggestedExt = imageExtFromMimeOrURL(candidate.MimeType, candidate.URL)
-			platformData, err = wechat.MarshalMediaPlatformData(wechat.PlatformData{
-				URL:       candidate.URL,
-				Headers:   candidate.Headers,
-				MediaKind: wechat.MediaKindImage,
-			})
+			var allImageURLs []string
+			if candidate.Default {
+				seenURLs := make(map[string]struct{}, len(video.Candidates))
+				for _, c := range video.Candidates {
+					if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.MimeType)), "image/") {
+						continue
+					}
+					u := strings.TrimSpace(c.URL)
+					if u == "" {
+						continue
+					}
+					if _, dup := seenURLs[u]; dup {
+						continue
+					}
+					seenURLs[u] = struct{}{}
+					allImageURLs = append(allImageURLs, u)
+				}
+			}
+			if len(allImageURLs) > 1 {
+				suggestedExt = ".zip"
+				platformData, err = wechat.MarshalMediaPlatformData(wechat.PlatformData{
+					Headers:   candidate.Headers,
+					MediaKind: wechat.MediaKindImages,
+					ImageURLs: allImageURLs,
+				})
+			} else {
+				suggestedExt = imageExtFromMimeOrURL(candidate.MimeType, candidate.URL)
+				platformData, err = wechat.MarshalMediaPlatformData(wechat.PlatformData{
+					URL:       candidate.URL,
+					Headers:   candidate.Headers,
+					MediaKind: wechat.MediaKindImage,
+				})
+			}
 		} else {
 			platformData, err = wechat.MarshalPlatformData(
 				candidate.URL, candidate.Headers, candidate.DecodeKey, candidate.FileFormat,

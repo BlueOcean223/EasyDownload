@@ -339,7 +339,7 @@ func (api *InternalAPI) handleDetect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	logger.Debug("Detected video upserted: %s", video.Title)
+	logger.Debug("Detected video upserted: %q", video.Title)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})

@@ -23,7 +23,15 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-const maxWechatShareCacheEntries = 32
+const (
+	maxWechatShareCacheEntries = 32
+	wechatShareCacheTTL        = 15 * time.Minute
+)
+
+type cachedWechatShare struct {
+	info     *wechat.WechatShareInfo
+	cachedAt time.Time
+}
 
 // WechatShareDownloadRequest describes a user download request for a previously
 // parsed WeChat Channels share link. URLs are resolved from backend cache.
@@ -35,6 +43,8 @@ type WechatShareDownloadRequest struct {
 }
 
 func (a *App) ensureYuanbaoClient() *wechat.YuanbaoClient {
+	a.yuanbaoInitMu.Lock()
+	defer a.yuanbaoInitMu.Unlock()
 	if a.yuanbaoClient == nil {
 		provider := func() (bool, string) {
 			s := a.currentSettings()
@@ -54,6 +64,8 @@ func (a *App) ensureYuanbaoClient() *wechat.YuanbaoClient {
 }
 
 func (a *App) ensureYuanbaoQRManager() *wechat.YuanbaoQRLoginManager {
+	a.yuanbaoInitMu.Lock()
+	defer a.yuanbaoInitMu.Unlock()
 	if a.yuanbaoQRManager == nil {
 		a.yuanbaoQRManager = wechat.NewYuanbaoQRLoginManager()
 	}
@@ -65,13 +77,15 @@ func (a *App) ensureYuanbaoQRManager() *wechat.YuanbaoQRLoginManager {
 // GetYuanbaoAccountStatus reports whether a personal Tencent Yuanbao cookie is
 // stored and whether a local Chromium-based browser is available for QR login.
 func (a *App) GetYuanbaoAccountStatus() wechat.YuanbaoAccountStatus {
-	hasCookie := credential.HasYuanbaoCookie()
+	cookie, err := credential.GetYuanbaoCookie()
+	hasCookie := err == nil && strings.TrimSpace(cookie) != ""
 	chromePath, chromeAvailable := wechat.DiscoverChromiumBrowser()
 	return wechat.YuanbaoAccountStatus{
 		LoggedIn:        hasCookie,
 		HasCookie:       hasCookie,
 		ChromeAvailable: chromeAvailable,
 		ChromePath:      chromePath,
+		MaskedUserID:    wechat.MaskYuanbaoUserID(cookie),
 	}
 }
 
@@ -83,8 +97,11 @@ func (a *App) SaveYuanbaoCookie(rawInput string) error {
 
 // LogoutYuanbao removes stored Tencent Yuanbao credentials and cancels any active QR session.
 func (a *App) LogoutYuanbao() error {
-	if a.yuanbaoQRManager != nil {
-		a.yuanbaoQRManager.Shutdown()
+	a.yuanbaoInitMu.Lock()
+	qrMgr := a.yuanbaoQRManager
+	a.yuanbaoInitMu.Unlock()
+	if qrMgr != nil {
+		qrMgr.Shutdown()
 	}
 	return credential.DeleteYuanbaoCookie()
 }
@@ -101,20 +118,27 @@ func (a *App) StartYuanbaoQRLogin() (wechat.YuanbaoQRSession, error) {
 
 // PollYuanbaoQRLogin polls the current state of an active Yuanbao CDP QR login session.
 func (a *App) PollYuanbaoQRLogin(sessionID string) wechat.YuanbaoQRSession {
-	if a.yuanbaoQRManager == nil {
+	a.yuanbaoInitMu.Lock()
+	qrMgr := a.yuanbaoQRManager
+	a.yuanbaoInitMu.Unlock()
+	if qrMgr == nil {
 		return wechat.YuanbaoQRSession{
 			SessionID: sessionID,
 			Status:    "expired",
+			Stage:     "expired",
 			Message:   "登录会话已失效，请重新获取二维码",
 		}
 	}
-	return a.yuanbaoQRManager.Poll(sessionID)
+	return qrMgr.Poll(sessionID)
 }
 
 // CancelYuanbaoQRLogin cancels an active Yuanbao CDP QR login session and cleans up its browser.
 func (a *App) CancelYuanbaoQRLogin(sessionID string) {
-	if a.yuanbaoQRManager != nil {
-		a.yuanbaoQRManager.Cancel(sessionID)
+	a.yuanbaoInitMu.Lock()
+	qrMgr := a.yuanbaoQRManager
+	a.yuanbaoInitMu.Unlock()
+	if qrMgr != nil {
+		qrMgr.Cancel(sessionID)
 	}
 }
 
@@ -140,23 +164,9 @@ func (a *App) ParseWechatShareLink(rawInput string) (*wechat.WechatShareInfo, er
 	return info, nil
 }
 
-func (a *App) cacheWechatShareInfo(info *wechat.WechatShareInfo) {
-	if info == nil || info.ShortID == "" {
-		return
-	}
-	a.wechatShareCacheMu.Lock()
-	defer a.wechatShareCacheMu.Unlock()
-	if a.wechatShareCache == nil {
-		a.wechatShareCache = make(map[string]*wechat.WechatShareInfo)
-	}
-	if len(a.wechatShareCache) >= maxWechatShareCacheEntries {
-		// Evict an arbitrary stale entry to keep cache bounded.
-		for k := range a.wechatShareCache {
-			if k != info.ShortID {
-				delete(a.wechatShareCache, k)
-				break
-			}
-		}
+func cloneWechatShareInfo(info *wechat.WechatShareInfo) *wechat.WechatShareInfo {
+	if info == nil {
+		return nil
 	}
 	cloned := *info
 	if len(info.Videos) > 0 {
@@ -169,17 +179,64 @@ func (a *App) cacheWechatShareInfo(info *wechat.WechatShareInfo) {
 		bgmCopy := *info.BGM
 		cloned.BGM = &bgmCopy
 	}
-	a.wechatShareCache[info.ShortID] = &cloned
+	return &cloned
+}
+
+func (a *App) cacheWechatShareInfo(info *wechat.WechatShareInfo) {
+	if info == nil || info.ShortID == "" {
+		return
+	}
+	now := time.Now()
+	a.wechatShareCacheMu.Lock()
+	defer a.wechatShareCacheMu.Unlock()
+	if a.wechatShareCache == nil {
+		a.wechatShareCache = make(map[string]cachedWechatShare)
+	}
+	// Prune expired entries first.
+	for k, entry := range a.wechatShareCache {
+		if now.Sub(entry.cachedAt) > wechatShareCacheTTL {
+			delete(a.wechatShareCache, k)
+		}
+	}
+	// Evict oldest entry when cache reaches capacity.
+	if _, exists := a.wechatShareCache[info.ShortID]; !exists && len(a.wechatShareCache) >= maxWechatShareCacheEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, entry := range a.wechatShareCache {
+			if oldestKey == "" || entry.cachedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = entry.cachedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(a.wechatShareCache, oldestKey)
+		}
+	}
+	a.wechatShareCache[info.ShortID] = cachedWechatShare{
+		info:     cloneWechatShareInfo(info),
+		cachedAt: now,
+	}
 }
 
 func (a *App) getCachedWechatShareInfo(shortID string) (*wechat.WechatShareInfo, bool) {
+	key := strings.TrimSpace(shortID)
+	if key == "" {
+		return nil, false
+	}
 	a.wechatShareCacheMu.Lock()
 	defer a.wechatShareCacheMu.Unlock()
 	if a.wechatShareCache == nil {
 		return nil, false
 	}
-	info, ok := a.wechatShareCache[strings.TrimSpace(shortID)]
-	return info, ok
+	entry, ok := a.wechatShareCache[key]
+	if !ok || entry.info == nil {
+		return nil, false
+	}
+	if time.Since(entry.cachedAt) > wechatShareCacheTTL {
+		delete(a.wechatShareCache, key)
+		return nil, false
+	}
+	return cloneWechatShareInfo(entry.info), true
 }
 
 // DownloadWechatShareMedia creates and starts a download task for a previously
@@ -350,8 +407,8 @@ func (a *App) SelectEncryptedVideoFile() (string, error) {
 }
 
 // DecryptWechatVideoFile decrypts a local encrypted WeChat Channels video file
-// using decodeKey, writing the decrypted output to a new non-clobbering sibling
-// file without modifying the original input file.
+// using decodeKey, validating the key against the encrypted prefix in RAM first
+// before streaming the decrypted prefix + tail to a non-clobbering sibling file.
 func (a *App) DecryptWechatVideoFile(inputPath string, decodeKey string) (string, error) {
 	cleanInput := filepath.Clean(strings.TrimSpace(inputPath))
 	trimmedKey := strings.TrimSpace(decodeKey)
@@ -372,13 +429,20 @@ func (a *App) DecryptWechatVideoFile(inputPath string, decodeKey string) (string
 		return "", fmt.Errorf("输入文件为空")
 	}
 
+	// Validate decodeKey and decrypt prefix in memory first so invalid keys fail
+	// in milliseconds without copying gigabytes to disk.
+	decryptor := wechat.NewVideoDecryptor()
+	decryptedPrefix, totalSize, err := decryptor.DecryptPrefix(cleanInput, trimmedKey)
+	if err != nil {
+		return "", fmt.Errorf("视频解密失败: %w", err)
+	}
+
 	outDir := filepath.Dir(cleanInput)
 	base := strings.TrimSuffix(filepath.Base(cleanInput), filepath.Ext(cleanInput))
 	if base == "" {
 		base = "wechat_video"
 	}
 
-	// Stage a working copy so the original file is never mutated in place.
 	tmpFile, err := os.CreateTemp(outDir, ".easydownload-decrypt-*.mp4")
 	if err != nil {
 		// Fall back to configured download dir if source directory is read-only.
@@ -404,23 +468,28 @@ func (a *App) DecryptWechatVideoFile(inputPath string, decodeKey string) (string
 		_ = tmpFile.Close()
 		return "", fmt.Errorf("无法打开输入文件: %w", err)
 	}
-	if _, err := io.Copy(tmpFile, srcFile); err != nil {
-		_ = srcFile.Close()
+	defer srcFile.Close()
+
+	if _, err := tmpFile.Write(decryptedPrefix); err != nil {
 		_ = tmpFile.Close()
-		return "", fmt.Errorf("复制待解密文件失败: %w", err)
+		return "", fmt.Errorf("写入解密头部失败: %w", err)
 	}
-	_ = srcFile.Close()
+	if int64(len(decryptedPrefix)) < totalSize {
+		if _, err := srcFile.Seek(int64(len(decryptedPrefix)), io.SeekStart); err != nil {
+			_ = tmpFile.Close()
+			return "", fmt.Errorf("定位源文件偏移失败: %w", err)
+		}
+		if _, err := io.Copy(tmpFile, srcFile); err != nil {
+			_ = tmpFile.Close()
+			return "", fmt.Errorf("写入视频正文失败: %w", err)
+		}
+	}
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
 		return "", fmt.Errorf("落盘临时文件失败: %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
 		return "", fmt.Errorf("关闭临时文件失败: %w", err)
-	}
-
-	decryptor := wechat.NewVideoDecryptor()
-	if err := decryptor.DecryptFile(tmpPath, trimmedKey); err != nil {
-		return "", fmt.Errorf("视频解密失败: %w", err)
 	}
 
 	finalPath, err := publishNonClobberingDecryptedFile(tmpPath, outDir, base+"_decrypted", ".mp4")
@@ -438,20 +507,25 @@ func publishNonClobberingDecryptedFile(tmpPath, dir, baseName, ext string) (stri
 			name = fmt.Sprintf("%s (%d)%s", baseName, i, ext)
 		}
 		candidate := filepath.Join(dir, name)
-		if err := os.Link(tmpPath, candidate); err == nil {
+		err := os.Link(tmpPath, candidate)
+		if err == nil {
 			_ = os.Remove(tmpPath)
 			return candidate, nil
-		} else if os.IsExist(err) {
+		}
+		if os.IsExist(err) {
 			continue
 		}
-		// Fallback when hard links are unsupported on the filesystem:
-		// check non-existence and rename if free.
+		// Fallback when hard links are unsupported on the target filesystem:
+		// verify destination doesn't exist, then rename and surface real errors.
 		if _, statErr := os.Stat(candidate); statErr == nil {
 			continue
+		} else if !os.IsNotExist(statErr) {
+			return "", statErr
 		}
-		if err := os.Rename(tmpPath, candidate); err == nil {
-			return candidate, nil
+		if renameErr := os.Rename(tmpPath, candidate); renameErr != nil {
+			return "", renameErr
 		}
+		return candidate, nil
 	}
 	return "", fmt.Errorf("目标目录已存在过多同名解密文件")
 }
@@ -459,22 +533,11 @@ func publishNonClobberingDecryptedFile(tmpPath, dir, baseName, ext string) (stri
 // ==================== WeChat Media Helpers ====================
 
 func selectBestWechatFileFormat(specs []wechat.VideoSpec) string {
-	bestFormat := ""
-	var bestPixels int64 = -1
-	var bestSize int64 = -1
-	for _, spec := range specs {
-		ff := strings.TrimSpace(spec.FileFormat)
-		if ff == "" {
-			continue
-		}
-		pixels := int64(spec.Width) * int64(spec.Height)
-		if bestFormat == "" || pixels > bestPixels || (pixels == bestPixels && spec.FileSize > bestSize) {
-			bestFormat = ff
-			bestPixels = pixels
-			bestSize = spec.FileSize
-		}
+	best := wechat.PickBestWechatSpec(specs)
+	if best == nil {
+		return ""
 	}
-	return bestFormat
+	return strings.TrimSpace(best.FileFormat)
 }
 
 func imageExtFromURL(rawURL string) string {

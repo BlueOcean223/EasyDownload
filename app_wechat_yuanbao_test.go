@@ -127,4 +127,18 @@ func TestDecryptWechatVideoFileWritesNonClobberingCopy(t *testing.T) {
 	out2, err := app.DecryptWechatVideoFile(inputPath, key)
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(dir, "sample_decrypted (1).mp4"), out2)
+
+	// Invalid key fails fast via DecryptPrefix without writing a new output file.
+	_, err = app.DecryptWechatVideoFile(inputPath, "999999")
+	require.Error(t, err)
+	_, statErr := os.Stat(filepath.Join(dir, "sample_decrypted (2).mp4"))
+	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestSelectBestWechatFileFormatRanksByLevelOrderAndBitrate(t *testing.T) {
+	specs := []wechat.VideoSpec{
+		{FileFormat: "xWT112", Width: 1080, Height: 1920, LevelOrder: 200, VideoBitrate: 1500},
+		{FileFormat: "xWT111", Width: 1080, Height: 1920, LevelOrder: 100, VideoBitrate: 3200},
+	}
+	require.Equal(t, "xWT111", selectBestWechatFileFormat(specs))
 }
