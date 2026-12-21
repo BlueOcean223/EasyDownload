@@ -48,9 +48,26 @@ func NewHandlerWithHTTPClient(client *http.Client) *Handler {
 	return &Handler{httpClient: client}
 }
 
+// SetHTTPClient injects a shared HTTP client (e.g. upstream-proxy-aware transport)
+// used for outbound content-length probes.
+func (h *Handler) SetHTTPClient(client *http.Client) {
+	if h == nil {
+		return
+	}
+	h.callbackMu.Lock()
+	h.httpClient = client
+	h.callbackMu.Unlock()
+}
+
 func (h *Handler) probeHTTPClient() *http.Client {
-	if h != nil && h.httpClient != nil {
-		return h.httpClient
+	if h == nil {
+		return &http.Client{}
+	}
+	h.callbackMu.RLock()
+	client := h.httpClient
+	h.callbackMu.RUnlock()
+	if client != nil {
+		return client
 	}
 	return &http.Client{}
 }

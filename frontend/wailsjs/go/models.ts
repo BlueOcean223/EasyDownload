@@ -887,6 +887,83 @@ export namespace main {
 	        this.douyinCliAvailable = source["douyinCliAvailable"];
 	    }
 	}
+	export class WechatShareDownloadRequest {
+	    shortId: string;
+	    mediaKind: string;
+	    videoOptionId?: string;
+	    imageIndices?: number[];
+	
+	    static createFrom(source: any = {}) {
+	        return new WechatShareDownloadRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.shortId = source["shortId"];
+	        this.mediaKind = source["mediaKind"];
+	        this.videoOptionId = source["videoOptionId"];
+	        this.imageIndices = source["imageIndices"];
+	    }
+	}
+
+}
+
+export namespace proxy {
+	
+	export class CertStatus {
+	    installed: boolean;
+	    hasOrphan: boolean;
+	    trustDomain: string;
+	    certPath: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new CertStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.installed = source["installed"];
+	        this.hasOrphan = source["hasOrphan"];
+	        this.trustDomain = source["trustDomain"];
+	        this.certPath = source["certPath"];
+	    }
+	}
+	export class ProxyDiagnostics {
+	    running: boolean;
+	    proxyMode: string;
+	    proxyPort: number;
+	    effectiveUpstream: string;
+	    autoChainedUpstream: string;
+	    connectTotal: number;
+	    mitmDomainsSeen: number;
+	    tlsHandshakeErrors: number;
+	    htmlRewritten: number;
+	    jsInjected: number;
+	    pingsReceived: number;
+	    lastPingAt: string;
+	    liveSkippedCount: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new ProxyDiagnostics(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.running = source["running"];
+	        this.proxyMode = source["proxyMode"];
+	        this.proxyPort = source["proxyPort"];
+	        this.effectiveUpstream = source["effectiveUpstream"];
+	        this.autoChainedUpstream = source["autoChainedUpstream"];
+	        this.connectTotal = source["connectTotal"];
+	        this.mitmDomainsSeen = source["mitmDomainsSeen"];
+	        this.tlsHandshakeErrors = source["tlsHandshakeErrors"];
+	        this.htmlRewritten = source["htmlRewritten"];
+	        this.jsInjected = source["jsInjected"];
+	        this.pingsReceived = source["pingsReceived"];
+	        this.lastPingAt = source["lastPingAt"];
+	        this.liveSkippedCount = source["liveSkippedCount"];
+	    }
+	}
 
 }
 
@@ -910,6 +987,7 @@ export namespace settings {
 	}
 	export class SettingsPatch {
 	    proxyPort?: number;
+	    proxyMode?: string;
 	    apiPort?: number;
 	    downloadDir?: string;
 	    maxConcurrent?: number;
@@ -934,6 +1012,7 @@ export namespace settings {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.proxyPort = source["proxyPort"];
+	        this.proxyMode = source["proxyMode"];
 	        this.apiPort = source["apiPort"];
 	        this.downloadDir = source["downloadDir"];
 	        this.maxConcurrent = source["maxConcurrent"];
@@ -954,6 +1033,7 @@ export namespace settings {
 	}
 	export class SettingsSnapshot {
 	    proxyPort: number;
+	    proxyMode: string;
 	    apiPort: number;
 	    downloadDir: string;
 	    maxConcurrent: number;
@@ -978,6 +1058,7 @@ export namespace settings {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.proxyPort = source["proxyPort"];
+	        this.proxyMode = source["proxyMode"];
 	        this.apiPort = source["apiPort"];
 	        this.downloadDir = source["downloadDir"];
 	        this.maxConcurrent = source["maxConcurrent"];
@@ -1201,6 +1282,170 @@ export namespace updater {
 		    }
 		    return a;
 		}
+	}
+
+}
+
+export namespace wechat {
+	
+	export class WechatShareBGM {
+	    title: string;
+	    author: string;
+	    url: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new WechatShareBGM(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.title = source["title"];
+	        this.author = source["author"];
+	        this.url = source["url"];
+	    }
+	}
+	export class WechatShareImage {
+	    index: number;
+	    url: string;
+	    width: number;
+	    height: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new WechatShareImage(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.index = source["index"];
+	        this.url = source["url"];
+	        this.width = source["width"];
+	        this.height = source["height"];
+	    }
+	}
+	export class WechatShareVideoOption {
+	    id: string;
+	    label: string;
+	    codec: string;
+	    url: string;
+	    width: number;
+	    height: number;
+	    durationMs: number;
+	    sizeBytes: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new WechatShareVideoOption(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.label = source["label"];
+	        this.codec = source["codec"];
+	        this.url = source["url"];
+	        this.width = source["width"];
+	        this.height = source["height"];
+	        this.durationMs = source["durationMs"];
+	        this.sizeBytes = source["sizeBytes"];
+	    }
+	}
+	export class WechatShareInfo {
+	    shortId: string;
+	    exportId: string;
+	    title: string;
+	    author: string;
+	    authorAvatar: string;
+	    coverUrl: string;
+	    publishTime: number;
+	    likeCount: number;
+	    commentCount: number;
+	    favCount: number;
+	    forwardCount: number;
+	    mediaType: number;
+	    requiresLogin: boolean;
+	    authExpired: boolean;
+	    videos: WechatShareVideoOption[];
+	    images: WechatShareImage[];
+	    bgm?: WechatShareBGM;
+	
+	    static createFrom(source: any = {}) {
+	        return new WechatShareInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.shortId = source["shortId"];
+	        this.exportId = source["exportId"];
+	        this.title = source["title"];
+	        this.author = source["author"];
+	        this.authorAvatar = source["authorAvatar"];
+	        this.coverUrl = source["coverUrl"];
+	        this.publishTime = source["publishTime"];
+	        this.likeCount = source["likeCount"];
+	        this.commentCount = source["commentCount"];
+	        this.favCount = source["favCount"];
+	        this.forwardCount = source["forwardCount"];
+	        this.mediaType = source["mediaType"];
+	        this.requiresLogin = source["requiresLogin"];
+	        this.authExpired = source["authExpired"];
+	        this.videos = this.convertValues(source["videos"], WechatShareVideoOption);
+	        this.images = this.convertValues(source["images"], WechatShareImage);
+	        this.bgm = this.convertValues(source["bgm"], WechatShareBGM);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	export class YuanbaoAccountStatus {
+	    loggedIn: boolean;
+	    hasCookie: boolean;
+	    chromeAvailable: boolean;
+	    chromePath: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new YuanbaoAccountStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.loggedIn = source["loggedIn"];
+	        this.hasCookie = source["hasCookie"];
+	        this.chromeAvailable = source["chromeAvailable"];
+	        this.chromePath = source["chromePath"];
+	    }
+	}
+	export class YuanbaoQRSession {
+	    sessionId: string;
+	    status: string;
+	    qrDataUrl?: string;
+	    message?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new YuanbaoQRSession(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.sessionId = source["sessionId"];
+	        this.status = source["status"];
+	        this.qrDataUrl = source["qrDataUrl"];
+	        this.message = source["message"];
+	    }
 	}
 
 }

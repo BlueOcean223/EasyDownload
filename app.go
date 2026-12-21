@@ -69,6 +69,10 @@ type App struct {
 	detectionStore     detection.Store
 	settingsModule     *settings.Module
 	updateManager      *updater.Manager
+	yuanbaoClient      *wechat.YuanbaoClient
+	yuanbaoQRManager   *wechat.YuanbaoQRLoginManager
+	wechatShareCacheMu sync.Mutex
+	wechatShareCache   map[string]*wechat.WechatShareInfo
 	settingsRuntimeMu  sync.Mutex
 	douyinInitMu       sync.Mutex
 
@@ -123,13 +127,23 @@ func (a *App) startup(ctx context.Context) {
 		a.updateRuntimeMetadataBestEffort(config.RuntimeMetadataPatch{Version: &appVer})
 	}
 
+	proxyProvider := func() (bool, string) {
+		s := a.currentSettings()
+		if s.UseUpstreamProxy && strings.TrimSpace(s.UpstreamProxy) != "" {
+			return true, s.UpstreamProxy
+		}
+		if a.proxyServer != nil {
+			if eff := strings.TrimSpace(a.proxyServer.EffectiveUpstreamProxy()); eff != "" {
+				return true, eff
+			}
+		}
+		return false, ""
+	}
+
 	a.updateManager = updater.NewManager(updater.Options{
 		CurrentVersion: appVer,
 		AppDataDir:     utils.GetAppDataDir(),
-		ProxyProvider: func() (bool, string) {
-			s := a.currentSettings()
-			return s.UseUpstreamProxy, s.UpstreamProxy
-		},
+		ProxyProvider:  proxyProvider,
 	})
 	a.updateManager.SetOnStateChange(func(state updater.State) {
 		if a.ctx != nil {
@@ -151,12 +165,27 @@ func (a *App) startup(ctx context.Context) {
 	// Initialize proxy server
 	a.proxyServer = proxy.NewProxyServer(a.certManager, cfg.ProxyPort)
 	a.proxyServer.SetDebug(cfg.ProxyDebug)
+	a.proxyServer.SetProxyMode(cfg.ProxyMode)
 	if cfg.UseUpstreamProxy && cfg.UpstreamProxy != "" {
 		a.proxyServer.SetUpstreamProxy(cfg.UpstreamProxy)
 	}
+	sharedProbeHTTPClient := fetch.NewProxyAwareHTTPClient(proxyProvider, 0)
+	if handler := a.proxyServer.GetWeChatHandler(); handler != nil {
+		handler.SetHTTPClient(sharedProbeHTTPClient)
+	}
 
-	// Initialize system proxy
-	a.systemProxy = proxy.NewSystemProxy()
+	// Initialize system proxy with durable crash-recovery backup and recover any stale proxy.
+	a.systemProxy = proxy.NewSystemProxyWithBackupPath(filepath.Join(utils.GetAppDataDir(), "proxy_restore.json"))
+	if recovered, err := a.systemProxy.RecoverStaleProxy(fmt.Sprintf("127.0.0.1:%d", cfg.ProxyPort)); err != nil {
+		logger.Warn("Failed to recover stale system proxy: %v", err)
+	} else if recovered {
+		logger.Info("Recovered stale system proxy left from a previous session")
+	}
+
+	// Initialize Tencent Yuanbao share-link client and CDP QR login manager.
+	a.yuanbaoClient = wechat.NewYuanbaoClient(fetch.NewProxyAwareHTTPClient(proxyProvider, 30*time.Second))
+	a.yuanbaoQRManager = wechat.NewYuanbaoQRLoginManager()
+	a.wechatShareCache = make(map[string]*wechat.WechatShareInfo)
 
 	// Initialize the session-scoped detection store and API adapter.
 	a.detectionStore = detection.NewMemoryStore(100)
@@ -200,7 +229,7 @@ func (a *App) startup(ctx context.Context) {
 	a.downloadManager = downloader.NewDownloadManager(cfg.DownloadDir, cfg.MaxConcurrent)
 	// The composition root owns one shared transport capability. Platform
 	// adapters can only obtain it through TaskExecutionContext.
-	a.downloadManager.SetExecutionCapabilities(fetch.New(nil), appFFmpegLocator{manager: a.ffmpegManager}, nil)
+	a.downloadManager.SetExecutionCapabilities(fetch.NewWithProxyProvider(proxyProvider), appFFmpegLocator{manager: a.ffmpegManager}, nil)
 	for _, entry := range []struct {
 		name    string
 		adapter downloadtask.PlatformAdapter
@@ -282,12 +311,36 @@ func (a *App) startup(ctx context.Context) {
 			video.Title, video.ID, video.PageKey, video.Source,
 		)
 
-		platformData, err := wechat.MarshalPlatformData(
-			video.URL,
-			map[string]string{"Referer": "https://channels.weixin.qq.com/"},
-			video.DecodeKey,
-			"",
+		var (
+			platformData []byte
+			ext          = ".mp4"
+			err          error
 		)
+		if len(video.Images) > 0 && strings.TrimSpace(video.URL) == "" {
+			if len(video.Images) == 1 {
+				ext = imageExtFromURL(video.Images[0])
+				platformData, err = wechat.MarshalMediaPlatformData(wechat.PlatformData{
+					URL:       video.Images[0],
+					Headers:   map[string]string{"Referer": "https://channels.weixin.qq.com/"},
+					MediaKind: wechat.MediaKindImage,
+				})
+			} else {
+				ext = ".zip"
+				platformData, err = wechat.MarshalMediaPlatformData(wechat.PlatformData{
+					Headers:   map[string]string{"Referer": "https://channels.weixin.qq.com/"},
+					MediaKind: wechat.MediaKindImages,
+					ImageURLs: video.Images,
+				})
+			}
+		} else {
+			fileFormat := selectBestWechatFileFormat(video.Specs)
+			platformData, err = wechat.MarshalPlatformData(
+				video.URL,
+				map[string]string{"Referer": "https://channels.weixin.qq.com/"},
+				video.DecodeKey,
+				fileFormat,
+			)
+		}
 		if err != nil {
 			logger.Error("Failed to prepare download task: %v", err)
 			runtime.EventsEmit(a.ctx, "download:error", map[string]interface{}{
@@ -298,7 +351,7 @@ func (a *App) startup(ctx context.Context) {
 		task, err := a.createAndStartDownload(downloader.TaskCreationInput{
 			ID: fmt.Sprintf("wechat_%d", time.Now().UnixNano()), PlatformID: downloadtask.PlatformWeChat,
 			Title: video.Title, Cover: video.CoverURL, DisplaySource: "wechat",
-			SuggestedFilename: video.Title, SuggestedExtension: ".mp4",
+			SuggestedFilename: video.Title, SuggestedExtension: ext,
 			PlatformDataVersion: 1, PlatformData: platformData,
 		})
 		if err != nil {
@@ -360,6 +413,11 @@ func (a *App) shutdown(ctx context.Context) {
 	// Cancel any active update download so HTTP streams close cleanly.
 	if a.updateManager != nil {
 		a.updateManager.CancelDownload()
+	}
+
+	// Shut down any active Yuanbao CDP QR login browser so no headless process leaks.
+	if a.yuanbaoQRManager != nil {
+		a.yuanbaoQRManager.Shutdown()
 	}
 
 	// Cancel any active Douyin comment scan first so subprocesses exit promptly.
@@ -445,6 +503,8 @@ type appSettingsProxyRuntime interface {
 	IsRunning() bool
 	GetPort() int
 	SetPort(int) error
+	GetProxyMode() string
+	SetProxyMode(string)
 	SetUpstreamProxy(string)
 	SetDebug(bool)
 }
@@ -695,6 +755,46 @@ func (p appSettingsEffectPlanner) Plan(current, candidate settings.SettingsSnaps
 		}
 		markHandled("proxyPort")
 	}
+	if changed.Has("proxyMode") {
+		if proxyRuntime == nil {
+			return plan, fmt.Errorf("proxy server is not initialized")
+		}
+		if proxyRuntime.IsRunning() {
+			if proxyRuntime.GetProxyMode() != candidate.ProxyMode {
+				plan.DeferredRestart = append(plan.DeferredRestart, appDeferredSettingsEffect{requirement: settings.RestartRequirement{
+					Scope: "proxy", Fields: []string{"proxyMode"}, Reason: "stop and start the proxy to apply the new proxy mode",
+				}})
+			}
+		} else {
+			plan.CriticalReversible = append(plan.CriticalReversible, appCriticalSettingsEffect{
+				name: "proxy_mode",
+				preflight: func(ctx context.Context) error {
+					if err := checkContext(ctx); err != nil {
+						return err
+					}
+					if proxyRuntime.IsRunning() {
+						return fmt.Errorf("proxy started while applying proxyMode")
+					}
+					return nil
+				},
+				apply: func(ctx context.Context) error {
+					if err := checkContext(ctx); err != nil {
+						return err
+					}
+					proxyRuntime.SetProxyMode(candidate.ProxyMode)
+					return nil
+				},
+				rollback: func(ctx context.Context) error {
+					if err := checkContext(ctx); err != nil {
+						return err
+					}
+					proxyRuntime.SetProxyMode(current.ProxyMode)
+					return nil
+				},
+			})
+		}
+		markHandled("proxyMode")
+	}
 	if changed.Has("apiPort") {
 		plan.DeferredRestart = append(plan.DeferredRestart, appDeferredSettingsEffect{requirement: settings.RestartRequirement{
 			Scope: "app", Fields: []string{"apiPort"}, Reason: "restart the application to bind the new internal API port",
@@ -765,15 +865,43 @@ func (a *App) StartProxy() error {
 	if err := prepareProxyRuntimeForStart(a.proxyServer, current); err != nil {
 		return fmt.Errorf("prepare proxy listener: %w", err)
 	}
+
+	proxyAddr := fmt.Sprintf("127.0.0.1:%d", current.ProxyPort)
+	proxyMode := strings.ToLower(strings.TrimSpace(current.ProxyMode))
+	if proxyMode == "" {
+		proxyMode = proxy.ProxyModeGlobal
+	}
+
+	// Auto-detect an existing third-party system proxy (e.g. Clash/Mihomo/Surge)
+	// before modifying OS proxy settings so global mode chains seamlessly.
+	a.proxyServer.SetAutoUpstreamProxy("")
+	if (!current.UseUpstreamProxy || strings.TrimSpace(current.UpstreamProxy) == "") && a.systemProxy != nil {
+		if detectedUpstream := strings.TrimSpace(a.systemProxy.DetectPreExistingProxy(proxyAddr)); detectedUpstream != "" {
+			logger.Info("Detected existing system proxy %s; auto-chaining as ephemeral upstream proxy", detectedUpstream)
+			a.proxyServer.SetAutoUpstreamProxy(detectedUpstream)
+		}
+	}
+
 	if err := a.proxyServer.Start(); err != nil {
+		a.proxyServer.SetAutoUpstreamProxy("")
 		return err
 	}
 
-	// Enable system proxy
-	proxyAddr := fmt.Sprintf("127.0.0.1:%d", current.ProxyPort)
-	if err := a.systemProxy.Enable(proxyAddr); err != nil {
-		a.proxyServer.Stop()
-		return fmt.Errorf("failed to enable system proxy: %w", err)
+	// Configure OS system proxy according to the selected proxy mode.
+	switch proxyMode {
+	case proxy.ProxyModeManual:
+		// Listen locally without touching OS proxy settings (ideal for Clash/Surge rule routing).
+		logger.Info("Proxy started in manual listen-only mode on %s", proxyAddr)
+	case proxy.ProxyModePAC:
+		if err := a.systemProxy.EnablePAC(a.proxyServer.PACURL()); err != nil {
+			_ = a.proxyServer.Stop()
+			return fmt.Errorf("failed to enable PAC system proxy: %w", err)
+		}
+	default:
+		if err := a.systemProxy.Enable(proxyAddr); err != nil {
+			_ = a.proxyServer.Stop()
+			return fmt.Errorf("failed to enable system proxy: %w", err)
+		}
 	}
 
 	// Update tray status
@@ -788,7 +916,11 @@ func prepareProxyRuntimeForStart(proxyRuntime appSettingsProxyRuntime, current s
 	if proxyRuntime == nil {
 		return fmt.Errorf("proxy server is not initialized")
 	}
-	return proxyRuntime.SetPort(current.ProxyPort)
+	if err := proxyRuntime.SetPort(current.ProxyPort); err != nil {
+		return err
+	}
+	proxyRuntime.SetProxyMode(current.ProxyMode)
+	return nil
 }
 
 // StopProxy stops the MITM proxy server
@@ -796,9 +928,11 @@ func (a *App) StopProxy() error {
 	a.settingsRuntimeMu.Lock()
 	defer a.settingsRuntimeMu.Unlock()
 
-	// Disable system proxy first
-	if err := a.systemProxy.Disable(); err != nil {
-		logger.Warn("Failed to disable system proxy: %v", err)
+	// Disable system proxy first (no-op if manual mode or already restored)
+	if a.systemProxy != nil {
+		if err := a.systemProxy.Disable(); err != nil {
+			logger.Warn("Failed to disable system proxy: %v", err)
+		}
 	}
 
 	err := a.proxyServer.Stop()
@@ -816,11 +950,42 @@ func (a *App) IsProxyRunning() bool {
 	return a.proxyServer != nil && a.proxyServer.IsRunning()
 }
 
+// GetProxyDiagnostics returns live health counters and routing metadata for the
+// local MITM proxy session.
+func (a *App) GetProxyDiagnostics() proxy.ProxyDiagnostics {
+	if a.proxyServer == nil {
+		return proxy.ProxyDiagnostics{}
+	}
+	return a.proxyServer.Diagnostics()
+}
+
 // ==================== Certificate Methods ====================
 
 // IsCertInstalled checks if the CA certificate is installed
 func (a *App) IsCertInstalled() bool {
+	if a.certManager == nil {
+		return false
+	}
 	return a.certManager.IsCertInstalled()
+}
+
+// GetCertStatus returns detailed CA certificate trust and orphan status.
+func (a *App) GetCertStatus() proxy.CertStatus {
+	if a.certManager == nil {
+		return proxy.CertStatus{}
+	}
+	return a.certManager.CertStatus()
+}
+
+// OpenCertDir opens the CA certificate directory in the system file manager.
+func (a *App) OpenCertDir() error {
+	if a.certManager == nil {
+		return fmt.Errorf("certificate manager is not initialized")
+	}
+	if err := a.certManager.EnsureCertDir(); err != nil {
+		return err
+	}
+	return utils.OpenFolder(a.certManager.CertDir)
 }
 
 // InstallCert installs the CA certificate to the system trust store
@@ -912,12 +1077,22 @@ func (a *App) StartDetectedDownload(detectionID, candidateID string) (downloader
 		}
 	}
 	platformID := downloadtask.PlatformGeneric
+	suggestedExt := ".mp4"
 	platformData, err := downloader.MarshalGenericPlatformData(candidate.URL, candidate.Headers)
 	if strings.EqualFold(video.Platform, string(downloadtask.PlatformWeChat)) {
 		platformID = downloadtask.PlatformWeChat
-		platformData, err = wechat.MarshalPlatformData(
-			candidate.URL, candidate.Headers, candidate.DecodeKey, candidate.FileFormat,
-		)
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(candidate.MimeType)), "image/") {
+			suggestedExt = imageExtFromMimeOrURL(candidate.MimeType, candidate.URL)
+			platformData, err = wechat.MarshalMediaPlatformData(wechat.PlatformData{
+				URL:       candidate.URL,
+				Headers:   candidate.Headers,
+				MediaKind: wechat.MediaKindImage,
+			})
+		} else {
+			platformData, err = wechat.MarshalPlatformData(
+				candidate.URL, candidate.Headers, candidate.DecodeKey, candidate.FileFormat,
+			)
+		}
 	}
 	if err != nil {
 		return downloader.PublicDownloadTask{}, err
@@ -925,7 +1100,7 @@ func (a *App) StartDetectedDownload(detectionID, candidateID string) (downloader
 	task, err := a.createAndStartDownload(downloader.TaskCreationInput{
 		ID: fmt.Sprintf("detected_%d", time.Now().UnixNano()), PlatformID: platformID,
 		Title: video.Title, Cover: video.CoverURL, DisplaySource: video.Platform,
-		SuggestedFilename: video.Title, SuggestedExtension: ".mp4",
+		SuggestedFilename: video.Title, SuggestedExtension: suggestedExt,
 		PlatformDataVersion: 1, PlatformData: platformData,
 	})
 	if err != nil {
@@ -1644,6 +1819,11 @@ func (a *App) runtimeRestartRequirements(snapshot settings.SettingsSnapshot) []s
 	if a.proxyServer != nil && a.proxyServer.IsRunning() && a.proxyServer.GetPort() != snapshot.ProxyPort {
 		requirements = append(requirements, settings.RestartRequirement{
 			Scope: "proxy", Fields: []string{"proxyPort"}, Reason: "stop and start the proxy to bind the new proxy port",
+		})
+	}
+	if a.proxyServer != nil && a.proxyServer.IsRunning() && a.proxyServer.GetProxyMode() != snapshot.ProxyMode {
+		requirements = append(requirements, settings.RestartRequirement{
+			Scope: "proxy", Fields: []string{"proxyMode"}, Reason: "stop and start the proxy to apply the new proxy mode",
 		})
 	}
 	return requirements

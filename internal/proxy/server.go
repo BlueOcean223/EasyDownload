@@ -199,6 +199,16 @@ func (ps *ProxyServer) SetProxyMode(mode string) {
 	ps.mu.Unlock()
 }
 
+// GetProxyMode returns the currently active proxy mode.
+func (ps *ProxyServer) GetProxyMode() string {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	if ps.proxyMode == "" {
+		return ProxyModeGlobal
+	}
+	return ps.proxyMode
+}
+
 // SetUpstreamProxy sets the user-configured upstream proxy URL for proxy chaining.
 // When the proxy is already running, idle connections are closed so the change
 // takes effect immediately for new upstream requests.

@@ -4,11 +4,13 @@ import {douyincli} from '../models';
 import {downloader} from '../models';
 import {updater} from '../models';
 import {detection} from '../models';
-import {xiaohongshu} from '../models';
 import {main} from '../models';
+import {xiaohongshu} from '../models';
 import {bilibili} from '../models';
+import {proxy} from '../models';
 import {douyin} from '../models';
 import {settings} from '../models';
+import {wechat} from '../models';
 
 export function ApplyUpdate():Promise<void>;
 
@@ -24,11 +26,15 @@ export function CancelDownload(arg1:string,arg2:number,arg3:number):Promise<down
 
 export function CancelUpdateDownload():Promise<updater.State>;
 
+export function CancelYuanbaoQRLogin(arg1:string):Promise<void>;
+
 export function CheckForUpdates():Promise<updater.State>;
 
 export function ClearDetectedVideos():Promise<detection.PublicChange>;
 
 export function ClearLogs():Promise<void>;
+
+export function DecryptWechatVideoFile(arg1:string,arg2:string):Promise<string>;
 
 export function DouyinLogout():Promise<void>;
 
@@ -44,6 +50,8 @@ export function DownloadDouyinVideo(arg1:string,arg2:string):Promise<string>;
 
 export function DownloadUpdate():Promise<updater.State>;
 
+export function DownloadWechatShareMedia(arg1:main.WechatShareDownloadRequest):Promise<downloader.PublicDownloadTask>;
+
 export function DownloadXHSNote(arg1:xiaohongshu.XHSItem,arg2:Array<number>,arg3:string,arg4:string):Promise<void>;
 
 export function GetAppInfo():Promise<main.AppRuntimeInfo>;
@@ -58,6 +66,8 @@ export function GetBilibiliVideoInfoWithAllParts(arg1:string):Promise<bilibili.B
 
 export function GetCertPath():Promise<string>;
 
+export function GetCertStatus():Promise<proxy.CertStatus>;
+
 export function GetDetectedVideos():Promise<detection.PublicSnapshot>;
 
 export function GetDouyinCLIStatus():Promise<douyincli.AuthStatus>;
@@ -70,11 +80,15 @@ export function GetLogDir():Promise<string>;
 
 export function GetLogSize():Promise<number>;
 
+export function GetProxyDiagnostics():Promise<proxy.ProxyDiagnostics>;
+
 export function GetSettings():Promise<settings.SettingsSnapshot>;
 
 export function GetUpdateState():Promise<updater.State>;
 
 export function GetXHSNoteInfo(arg1:string):Promise<xiaohongshu.XHSItem>;
+
+export function GetYuanbaoAccountStatus():Promise<wechat.YuanbaoAccountStatus>;
 
 export function HasBilibiliSessData():Promise<boolean>;
 
@@ -96,7 +110,11 @@ export function IsQuitRequested():Promise<boolean>;
 
 export function LogFrontend(arg1:string):Promise<void>;
 
+export function LogoutYuanbao():Promise<void>;
+
 export function MinimizeToTray():Promise<void>;
+
+export function OpenCertDir():Promise<void>;
 
 export function OpenDownloadDir():Promise<void>;
 
@@ -106,11 +124,15 @@ export function OpenFile(arg1:string):Promise<void>;
 
 export function OpenLogDir():Promise<void>;
 
+export function ParseWechatShareLink(arg1:string):Promise<wechat.WechatShareInfo>;
+
 export function PauseDownload(arg1:string,arg2:number,arg3:number):Promise<downloader.StopReceipt>;
 
 export function PollBilibiliQRCode(arg1:string):Promise<bilibili.BilibiliLoginStatus>;
 
 export function PollDouyinLogin():Promise<douyincli.LoginPollResult>;
+
+export function PollYuanbaoQRLogin(arg1:string):Promise<wechat.YuanbaoQRSession>;
 
 export function RemoveDetectedVideo(arg1:string):Promise<detection.PublicChange>;
 
@@ -128,15 +150,21 @@ export function ResumeDownload(arg1:string,arg2:number,arg3:number):Promise<void
 
 export function RetryDownload(arg1:string,arg2:number,arg3:number):Promise<void>;
 
+export function SaveYuanbaoCookie(arg1:string):Promise<void>;
+
 export function ScanDouyinCommentImages(arg1:string,arg2:douyin.CommentScanOptions):Promise<douyin.CommentScanResult>;
 
 export function SelectDownloadDir():Promise<string>;
+
+export function SelectEncryptedVideoFile():Promise<string>;
 
 export function SetBilibiliSessData(arg1:string):Promise<void>;
 
 export function StartDetectedDownload(arg1:string,arg2:string):Promise<downloader.PublicDownloadTask>;
 
 export function StartProxy():Promise<void>;
+
+export function StartYuanbaoQRLogin():Promise<wechat.YuanbaoQRSession>;
 
 export function StopProxy():Promise<void>;
 

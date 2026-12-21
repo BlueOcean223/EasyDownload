@@ -31,15 +31,17 @@ func TestAppSettingsPlannerClassifiesEveryRuntimeCategory(t *testing.T) {
 	candidate.UseUpstreamProxy = true
 	candidate.ProxyDebug = !current.ProxyDebug
 	candidate.ProxyPort++
+	candidate.ProxyMode = settings.ProxyModePAC
 	candidate.APIPort++
 
 	plan, err := planner.Plan(current, candidate, settings.Diff(current, candidate))
 	require.NoError(t, err)
-	require.Len(t, plan.CriticalReversible, 4)
+	require.Len(t, plan.CriticalReversible, 5)
 	require.Len(t, plan.DeferredRestart, 1)
 	require.Len(t, plan.BestEffort, 1)
 	require.Equal(t, "download_runtime_config", plan.CriticalReversible[0].Name())
 	require.Equal(t, "proxy_port", plan.CriticalReversible[3].Name())
+	require.Equal(t, "proxy_mode", plan.CriticalReversible[4].Name())
 	require.Equal(t, []string{"apiPort"}, plan.DeferredRestart[0].Requirement().Fields)
 }
 
@@ -264,6 +266,7 @@ func TestAppRuntimeInfoContainsOnlyEffectiveRuntimeMetadata(t *testing.T) {
 type fakeSettingsProxyRuntime struct {
 	running       bool
 	port          int
+	proxyMode     string
 	upstreamProxy string
 	debug         bool
 }
@@ -313,5 +316,32 @@ func (p *fakeSettingsProxyRuntime) SetPort(port int) error {
 	p.port = port
 	return nil
 }
+func (p *fakeSettingsProxyRuntime) GetProxyMode() string {
+	if p.proxyMode == "" {
+		return settings.ProxyModeGlobal
+	}
+	return p.proxyMode
+}
+func (p *fakeSettingsProxyRuntime) SetProxyMode(mode string)      { p.proxyMode = mode }
 func (p *fakeSettingsProxyRuntime) SetUpstreamProxy(value string) { p.upstreamProxy = value }
 func (p *fakeSettingsProxyRuntime) SetDebug(value bool)           { p.debug = value }
+
+func TestAppSettingsProxyModeRunningDefersUntilRestart(t *testing.T) {
+	current := settings.FromConfig(config.DefaultConfig())
+	candidate := current
+	candidate.ProxyMode = settings.ProxyModePAC
+	runtime := &fakeSettingsProxyRuntime{running: true, port: current.ProxyPort, proxyMode: settings.ProxyModeGlobal}
+	planner := appSettingsEffectPlanner{app: &App{}, proxyRuntime: runtime}
+
+	plan, err := planner.Plan(current, candidate, settings.Diff(current, candidate))
+	require.NoError(t, err)
+	require.Empty(t, plan.CriticalReversible)
+	require.Len(t, plan.DeferredRestart, 1)
+	require.Equal(t, "proxy", plan.DeferredRestart[0].Requirement().Scope)
+	require.Equal(t, []string{"proxyMode"}, plan.DeferredRestart[0].Requirement().Fields)
+	require.Equal(t, settings.ProxyModeGlobal, runtime.GetProxyMode())
+
+	runtime.running = false
+	require.NoError(t, prepareProxyRuntimeForStart(runtime, candidate))
+	require.Equal(t, settings.ProxyModePAC, runtime.GetProxyMode())
+}

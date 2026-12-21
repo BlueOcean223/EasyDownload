@@ -30,6 +30,10 @@ export function CancelUpdateDownload() {
   return window['go']['main']['App']['CancelUpdateDownload']();
 }
 
+export function CancelYuanbaoQRLogin(arg1) {
+  return window['go']['main']['App']['CancelYuanbaoQRLogin'](arg1);
+}
+
 export function CheckForUpdates() {
   return window['go']['main']['App']['CheckForUpdates']();
 }
@@ -40,6 +44,10 @@ export function ClearDetectedVideos() {
 
 export function ClearLogs() {
   return window['go']['main']['App']['ClearLogs']();
+}
+
+export function DecryptWechatVideoFile(arg1, arg2) {
+  return window['go']['main']['App']['DecryptWechatVideoFile'](arg1, arg2);
 }
 
 export function DouyinLogout() {
@@ -70,6 +78,10 @@ export function DownloadUpdate() {
   return window['go']['main']['App']['DownloadUpdate']();
 }
 
+export function DownloadWechatShareMedia(arg1) {
+  return window['go']['main']['App']['DownloadWechatShareMedia'](arg1);
+}
+
 export function DownloadXHSNote(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['DownloadXHSNote'](arg1, arg2, arg3, arg4);
 }
@@ -98,6 +110,10 @@ export function GetCertPath() {
   return window['go']['main']['App']['GetCertPath']();
 }
 
+export function GetCertStatus() {
+  return window['go']['main']['App']['GetCertStatus']();
+}
+
 export function GetDetectedVideos() {
   return window['go']['main']['App']['GetDetectedVideos']();
 }
@@ -122,6 +138,10 @@ export function GetLogSize() {
   return window['go']['main']['App']['GetLogSize']();
 }
 
+export function GetProxyDiagnostics() {
+  return window['go']['main']['App']['GetProxyDiagnostics']();
+}
+
 export function GetSettings() {
   return window['go']['main']['App']['GetSettings']();
 }
@@ -132,6 +152,10 @@ export function GetUpdateState() {
 
 export function GetXHSNoteInfo(arg1) {
   return window['go']['main']['App']['GetXHSNoteInfo'](arg1);
+}
+
+export function GetYuanbaoAccountStatus() {
+  return window['go']['main']['App']['GetYuanbaoAccountStatus']();
 }
 
 export function HasBilibiliSessData() {
@@ -174,8 +198,16 @@ export function LogFrontend(arg1) {
   return window['go']['main']['App']['LogFrontend'](arg1);
 }
 
+export function LogoutYuanbao() {
+  return window['go']['main']['App']['LogoutYuanbao']();
+}
+
 export function MinimizeToTray() {
   return window['go']['main']['App']['MinimizeToTray']();
+}
+
+export function OpenCertDir() {
+  return window['go']['main']['App']['OpenCertDir']();
 }
 
 export function OpenDownloadDir() {
@@ -194,6 +226,10 @@ export function OpenLogDir() {
   return window['go']['main']['App']['OpenLogDir']();
 }
 
+export function ParseWechatShareLink(arg1) {
+  return window['go']['main']['App']['ParseWechatShareLink'](arg1);
+}
+
 export function PauseDownload(arg1, arg2, arg3) {
   return window['go']['main']['App']['PauseDownload'](arg1, arg2, arg3);
 }
@@ -204,6 +240,10 @@ export function PollBilibiliQRCode(arg1) {
 
 export function PollDouyinLogin() {
   return window['go']['main']['App']['PollDouyinLogin']();
+}
+
+export function PollYuanbaoQRLogin(arg1) {
+  return window['go']['main']['App']['PollYuanbaoQRLogin'](arg1);
 }
 
 export function RemoveDetectedVideo(arg1) {
@@ -238,12 +278,20 @@ export function RetryDownload(arg1, arg2, arg3) {
   return window['go']['main']['App']['RetryDownload'](arg1, arg2, arg3);
 }
 
+export function SaveYuanbaoCookie(arg1) {
+  return window['go']['main']['App']['SaveYuanbaoCookie'](arg1);
+}
+
 export function ScanDouyinCommentImages(arg1, arg2) {
   return window['go']['main']['App']['ScanDouyinCommentImages'](arg1, arg2);
 }
 
 export function SelectDownloadDir() {
   return window['go']['main']['App']['SelectDownloadDir']();
+}
+
+export function SelectEncryptedVideoFile() {
+  return window['go']['main']['App']['SelectEncryptedVideoFile']();
 }
 
 export function SetBilibiliSessData(arg1) {
@@ -256,6 +304,10 @@ export function StartDetectedDownload(arg1, arg2) {
 
 export function StartProxy() {
   return window['go']['main']['App']['StartProxy']();
+}
+
+export function StartYuanbaoQRLogin() {
+  return window['go']['main']['App']['StartYuanbaoQRLogin']();
 }
 
 export function StopProxy() {
