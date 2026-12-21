@@ -409,6 +409,168 @@ func TestPurePersistedFieldNeedsNoEffectOrWailsMethod(t *testing.T) {
 	require.Empty(t, result.RestartRequirements)
 }
 
+func TestUpdateSettingsAppliesAndNormalizesProxyMode(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "pac lowercase", input: "pac", want: ProxyModePAC},
+		{name: "manual lowercase", input: "manual", want: ProxyModeManual},
+		{name: "global lowercase", input: "global", want: ProxyModeGlobal},
+		{name: "pac mixed case with spaces", input: "  PaC \t", want: ProxyModePAC},
+		{name: "manual uppercase with spaces", input: "\n MANUAL ", want: ProxyModeManual},
+		{name: "global uppercase with spaces", input: " GLOBAL ", want: ProxyModeGlobal},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := newTestConfigManager(t)
+			module := NewModule(cm, nil)
+
+			initial, err := module.GetSettings(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, ProxyModeGlobal, initial.ProxyMode)
+
+			input := tc.input
+			result, err := module.UpdateSettings(context.Background(), SettingsPatch{ProxyMode: &input})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.Settings.ProxyMode)
+			require.Equal(t, tc.want, cm.Get().ProxyMode)
+		})
+	}
+}
+
+func TestUpdateSettingsProxyModeNormalizedNoopSkipsPlanAndCommit(t *testing.T) {
+	cm := newTestConfigManager(t)
+	repository := &recordingRepository{base: cm}
+	planCalls := 0
+	module := NewModule(repository, EffectPlannerFunc(func(SettingsSnapshot, SettingsSnapshot, Changed) (SettingsEffectPlan, error) {
+		planCalls++
+		return SettingsEffectPlan{}, nil
+	}))
+
+	pac := "pac"
+	_, err := module.UpdateSettings(context.Background(), SettingsPatch{ProxyMode: &pac})
+	require.NoError(t, err)
+	require.Equal(t, 1, planCalls)
+	require.Equal(t, 1, repository.commitCount())
+
+	sameButUnnormalized := "  PAC  "
+	result, err := module.UpdateSettings(context.Background(), SettingsPatch{ProxyMode: &sameButUnnormalized})
+	require.NoError(t, err)
+	require.Equal(t, ProxyModePAC, result.Settings.ProxyMode)
+	require.Equal(t, 1, planCalls)
+	require.Equal(t, 1, repository.commitCount())
+}
+
+func TestUpdateSettingsRejectsInvalidProxyModeWithoutPersisting(t *testing.T) {
+	invalidValues := []string{"", "   ", "auto", "system", "direct", "http"}
+	for _, value := range invalidValues {
+		t.Run("reject_"+value, func(t *testing.T) {
+			cm := newTestConfigManager(t)
+			repository := &recordingRepository{base: cm}
+			module := NewModule(repository, nil)
+
+			invalid := value
+			result, err := module.UpdateSettings(context.Background(), SettingsPatch{ProxyMode: &invalid})
+			require.ErrorContains(t, err, "proxyMode")
+			require.Equal(t, ProxyModeGlobal, result.Settings.ProxyMode)
+			require.Equal(t, ProxyModeGlobal, cm.Get().ProxyMode)
+			require.Zero(t, repository.commitCount())
+		})
+	}
+}
+
+func TestValidateProxyMode(t *testing.T) {
+	validValues := []string{"global", "pac", "manual", " Global ", "\tPAC\n", "  MANUAL  "}
+	for _, value := range validValues {
+		t.Run("valid_"+value, func(t *testing.T) {
+			snapshot := FromConfig(config.DefaultConfig())
+			snapshot.ProxyMode = value
+			require.NoError(t, Validate(snapshot))
+		})
+	}
+
+	invalidValues := []string{"", "   ", "auto", "transparent", "socks5"}
+	for _, value := range invalidValues {
+		t.Run("invalid_"+value, func(t *testing.T) {
+			snapshot := FromConfig(config.DefaultConfig())
+			snapshot.ProxyMode = value
+			require.ErrorContains(t, Validate(snapshot), "proxyMode must be 'global', 'pac', or 'manual'")
+		})
+	}
+}
+
+func TestFromConfigApplyPatchAndDiffProxyMode(t *testing.T) {
+	// FromConfig(nil) returns default global mode.
+	require.Equal(t, ProxyModeGlobal, FromConfig(nil).ProxyMode)
+
+	// FromConfig normalizes whitespace and case.
+	cfg := config.DefaultConfig()
+	cfg.ProxyMode = "  MaNuAl "
+	require.Equal(t, ProxyModeManual, FromConfig(cfg).ProxyMode)
+
+	// ApplyPatch leaves ProxyMode untouched when nil, and normalizes when set.
+	cfg = config.DefaultConfig()
+	ApplyPatch(cfg, SettingsPatch{})
+	require.Equal(t, ProxyModeGlobal, cfg.ProxyMode)
+
+	mode := "  PAC  "
+	ApplyPatch(cfg, SettingsPatch{ProxyMode: &mode})
+	require.Equal(t, ProxyModePAC, cfg.ProxyMode)
+
+	// Diff detects semantic changes and ignores case/whitespace differences.
+	base := FromConfig(config.DefaultConfig())
+	same := base
+	same.ProxyMode = "  GLOBAL  "
+	require.Empty(t, Diff(base, same))
+
+	changedToPAC := base
+	changedToPAC.ProxyMode = "  PAC "
+	diff := Diff(base, changedToPAC)
+	require.Equal(t, Changed{"proxyMode": true}, diff)
+	require.True(t, diff.Has("proxyMode"))
+
+	changedToManual := changedToPAC
+	changedToManual.ProxyMode = ProxyModeManual
+	require.Equal(t, Changed{"proxyMode": true}, Diff(changedToPAC, changedToManual))
+}
+
+func TestUpdateSettingsProxyModeDynamicRestartRequirement(t *testing.T) {
+	cm := newTestConfigManager(t)
+	var observedChanged Changed
+	module := NewModule(cm, EffectPlannerFunc(func(_, _ SettingsSnapshot, changed Changed) (SettingsEffectPlan, error) {
+		observedChanged = changed
+		if err := ValidateChangedFields(changed, DefaultFieldEffectRegistry()); err != nil {
+			return SettingsEffectPlan{}, err
+		}
+		if changed.Has("proxyMode") {
+			return SettingsEffectPlan{
+				DeferredRestart: []DeferredSettingsEffect{
+					fixedDeferredEffect{requirement: RestartRequirement{
+						Scope:  "proxy",
+						Fields: []string{"proxyMode"},
+						Reason: "stop and start the proxy to apply the new proxy mode",
+					}},
+				},
+			}, nil
+		}
+		return SettingsEffectPlan{}, nil
+	}))
+
+	mode := "  PAC "
+	result, err := module.UpdateSettings(context.Background(), SettingsPatch{ProxyMode: &mode})
+	require.NoError(t, err)
+	require.True(t, observedChanged.Has("proxyMode"))
+	require.Equal(t, ProxyModePAC, result.Settings.ProxyMode)
+	require.Equal(t, ProxyModePAC, cm.Get().ProxyMode)
+	require.True(t, result.RestartRequired)
+	require.Len(t, result.RestartRequirements, 1)
+	require.Equal(t, "proxy", result.RestartRequirements[0].Scope)
+	require.Equal(t, []string{"proxyMode"}, result.RestartRequirements[0].Fields)
+}
+
 func newTestConfigManager(t *testing.T) *config.ConfigManager {
 	t.Helper()
 	root := t.TempDir()

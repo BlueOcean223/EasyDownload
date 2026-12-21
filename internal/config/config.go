@@ -8,14 +8,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+)
+
+const (
+	ProxyModeGlobal = "global"
+	ProxyModePAC    = "pac"
+	ProxyModeManual = "manual"
 )
 
 // Config represents the application configuration
 type Config struct {
 	// Proxy settings
-	ProxyPort int `json:"proxyPort"`
-	APIPort   int `json:"apiPort"`
+	ProxyPort int    `json:"proxyPort"`
+	ProxyMode string `json:"proxyMode"` // "global", "pac", or "manual"
+	APIPort   int    `json:"apiPort"`
 
 	// Download settings
 	DownloadDir   string `json:"downloadDir"`
@@ -64,6 +72,7 @@ func DefaultConfig() *Config {
 
 	return &Config{
 		ProxyPort:            8899,
+		ProxyMode:            ProxyModeGlobal,
 		APIPort:              18899,
 		DownloadDir:          defaultDownloadDir,
 		MaxConcurrent:        3,
@@ -152,6 +161,10 @@ func (cm *ConfigManager) mergeWithDefaults(loaded *Config) *Config {
 
 	if loaded.ProxyPort == 0 {
 		loaded.ProxyPort = defaults.ProxyPort
+	}
+	loaded.ProxyMode = strings.ToLower(strings.TrimSpace(loaded.ProxyMode))
+	if loaded.ProxyMode == "" {
+		loaded.ProxyMode = defaults.ProxyMode
 	}
 	if loaded.APIPort == 0 {
 		loaded.APIPort = defaults.APIPort

@@ -22,11 +22,18 @@ const (
 	defaultBestEffortTimeout = 5 * time.Second
 )
 
+const (
+	ProxyModeGlobal = config.ProxyModeGlobal
+	ProxyModePAC    = config.ProxyModePAC
+	ProxyModeManual = config.ProxyModeManual
+)
+
 // SettingsSnapshot is the complete public read model for user settings. Runtime
 // metadata such as the application version, FFmpeg path, and certificate state
 // deliberately lives outside this contract.
 type SettingsSnapshot struct {
 	ProxyPort            int    `json:"proxyPort"`
+	ProxyMode            string `json:"proxyMode"`
 	APIPort              int    `json:"apiPort"`
 	DownloadDir          string `json:"downloadDir"`
 	MaxConcurrent        int    `json:"maxConcurrent"`
@@ -52,6 +59,7 @@ type Snapshot = SettingsSnapshot
 // SettingsPatch distinguishes omitted fields from their zero values.
 type SettingsPatch struct {
 	ProxyPort            *int    `json:"proxyPort,omitempty"`
+	ProxyMode            *string `json:"proxyMode,omitempty"`
 	APIPort              *int    `json:"apiPort,omitempty"`
 	DownloadDir          *string `json:"downloadDir,omitempty"`
 	MaxConcurrent        *int    `json:"maxConcurrent,omitempty"`
@@ -452,12 +460,16 @@ func cloneChanged(changed Changed) Changed {
 	return result
 }
 
+func normalizeProxyMode(mode string) string {
+	return strings.ToLower(strings.TrimSpace(mode))
+}
+
 func FromConfig(cfg *config.Config) SettingsSnapshot {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
 	}
 	return SettingsSnapshot{
-		ProxyPort: cfg.ProxyPort, APIPort: cfg.APIPort,
+		ProxyPort: cfg.ProxyPort, ProxyMode: normalizeProxyMode(cfg.ProxyMode), APIPort: cfg.APIPort,
 		DownloadDir: cfg.DownloadDir, MaxConcurrent: cfg.MaxConcurrent,
 		MinimizeToTray: cfg.MinimizeToTray, ShowNotification: cfg.ShowNotification,
 		FirstRunComplete: cfg.FirstRunComplete, CloseAction: cfg.CloseAction,
@@ -471,6 +483,9 @@ func FromConfig(cfg *config.Config) SettingsSnapshot {
 func ApplyPatch(cfg *config.Config, patch SettingsPatch) {
 	if patch.ProxyPort != nil {
 		cfg.ProxyPort = *patch.ProxyPort
+	}
+	if patch.ProxyMode != nil {
+		cfg.ProxyMode = normalizeProxyMode(*patch.ProxyMode)
 	}
 	if patch.APIPort != nil {
 		cfg.APIPort = *patch.APIPort
@@ -524,6 +539,7 @@ func ApplyPatch(cfg *config.Config, patch SettingsPatch) {
 
 func applySnapshot(cfg *config.Config, snapshot SettingsSnapshot) {
 	cfg.ProxyPort = snapshot.ProxyPort
+	cfg.ProxyMode = normalizeProxyMode(snapshot.ProxyMode)
 	cfg.APIPort = snapshot.APIPort
 	cfg.DownloadDir = snapshot.DownloadDir
 	cfg.MaxConcurrent = snapshot.MaxConcurrent
@@ -551,6 +567,10 @@ func Validate(snapshot SettingsSnapshot) error {
 	}
 	if snapshot.ProxyPort == snapshot.APIPort {
 		return fmt.Errorf("proxyPort and apiPort must be different")
+	}
+	proxyMode := normalizeProxyMode(snapshot.ProxyMode)
+	if proxyMode != ProxyModeGlobal && proxyMode != ProxyModePAC && proxyMode != ProxyModeManual {
+		return fmt.Errorf("proxyMode must be 'global', 'pac', or 'manual'")
 	}
 	if snapshot.MaxConcurrent <= 0 || snapshot.MaxConcurrent > 32 {
 		return fmt.Errorf("maxConcurrent must be between 1 and 32")
@@ -629,6 +649,7 @@ func Diff(a, b SettingsSnapshot) Changed {
 		}
 	}
 	add("proxyPort", a.ProxyPort != b.ProxyPort)
+	add("proxyMode", normalizeProxyMode(a.ProxyMode) != normalizeProxyMode(b.ProxyMode))
 	add("apiPort", a.APIPort != b.APIPort)
 	add("downloadDir", a.DownloadDir != b.DownloadDir)
 	add("maxConcurrent", a.MaxConcurrent != b.MaxConcurrent)

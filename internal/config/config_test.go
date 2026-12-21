@@ -134,6 +134,74 @@ func TestLoadLegacyConfigPreservesAutoCheckUpdateDefaultAndRespectsExplicitFalse
 	}
 }
 
+func TestDefaultConfigAndLegacyLoadProxyMode(t *testing.T) {
+	if got := DefaultConfig().ProxyMode; got != ProxyModeGlobal {
+		t.Fatalf("DefaultConfig().ProxyMode = %q, want %q", got, ProxyModeGlobal)
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "omitted defaults to global", raw: `{"theme":"light"}`, want: ProxyModeGlobal},
+		{name: "empty string defaults to global", raw: `{"proxyMode":""}`, want: ProxyModeGlobal},
+		{name: "whitespace defaults to global", raw: `{"proxyMode":"   "}`, want: ProxyModeGlobal},
+		{name: "explicit pac preserved", raw: `{"proxyMode":"pac"}`, want: ProxyModePAC},
+		{name: "explicit manual preserved", raw: `{"proxyMode":"manual"}`, want: ProxyModeManual},
+		{name: "mixed case and whitespace normalized", raw: `{"proxyMode":"  PAC \t"}`, want: ProxyModePAC},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tc.raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cm := NewConfigManager(path)
+			if err := cm.Load(); err != nil {
+				t.Fatal(err)
+			}
+			if got := cm.Get().ProxyMode; got != tc.want {
+				t.Fatalf("loaded ProxyMode = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProxyModePersistsAcrossReloadAndCommitDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cm := NewConfigManager(path)
+	if err := cm.Load(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cm.Update(context.Background(), func(candidate *Config) error {
+		candidate.ProxyMode = ProxyModePAC
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded := NewConfigManager(path)
+	if err := reloaded.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Get().ProxyMode; got != ProxyModePAC {
+		t.Fatalf("reloaded ProxyMode = %q, want %q", got, ProxyModePAC)
+	}
+
+	// Empty proxyMode committed directly falls back to default in mergeWithDefaults.
+	next := reloaded.Get()
+	next.ProxyMode = ""
+	if err := reloaded.Commit(context.Background(), next); err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Get().ProxyMode; got != ProxyModeGlobal {
+		t.Fatalf("committed empty ProxyMode = %q, want %q", got, ProxyModeGlobal)
+	}
+}
+
 func TestAtomicFilePersisterFailureStagesPreserveOldFile(t *testing.T) {
 	for _, stage := range []atomicWriteStage{
 		atomicWriteStageWrite,
@@ -497,6 +565,7 @@ func TestConfigExportCompleteness(t *testing.T) {
 
 			// Verify all fields match (excluding BilibiliSessData which is now in secure storage)
 			return exportedConfig.ProxyPort == currentConfig.ProxyPort &&
+				exportedConfig.ProxyMode == currentConfig.ProxyMode &&
 				exportedConfig.APIPort == currentConfig.APIPort &&
 				exportedConfig.DownloadDir == currentConfig.DownloadDir &&
 				exportedConfig.MaxConcurrent == currentConfig.MaxConcurrent &&

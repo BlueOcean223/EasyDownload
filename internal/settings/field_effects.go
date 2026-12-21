@@ -23,6 +23,7 @@ type FieldEffectRegistry map[string]FieldEffectClass
 
 var defaultFieldEffectRegistry = FieldEffectRegistry{
 	"proxyPort":            FieldEffectDynamic,
+	"proxyMode":            FieldEffectDynamic,
 	"apiPort":              FieldEffectDeferred,
 	"downloadDir":          FieldEffectCritical,
 	"maxConcurrent":        FieldEffectCritical,
