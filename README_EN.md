@@ -6,11 +6,13 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 
 ## Features
 
-- **Unified Link Downloader (Home)**: Single entry point that automatically detects Bilibili, Douyin, and Xiaohongshu links, share texts, and bare IDs and renders the matching platform workspace
+- **Unified Link Downloader (Home)**: Single entry point that automatically detects Bilibili, Douyin, Xiaohongshu, and **WeChat Channels share links (`weixin.qq.com/sph/...`)**, share texts, and bare IDs and renders the matching platform workspace
+- **Dual-Track WeChat Channels Download**:
+  - **Zero-Cert Share-Link Mode (Recommended)**: Paste WeChat Channels share links directly on the Home screen for anonymous metadata preview, or sign in with a personal Tencent Yuanbao account (in-app Chrome/Edge QR scan or Cookie / Copy as cURL paste) to download unencrypted H.264/H.265 MP4 videos, image carousels, and BGM without installing CA certificates or changing system proxy settings
+  - **On-Demand MITM Sniffer & Offline Decryption**: Dedicated WeChat Channels page for browsing capture and multi-bitrate original streams; macOS defaults to User Keychain (`login.keychain-db`) single-prompt CA installation with orphan detection/cleanup; supports **Global / PAC / Listen-only (`manual`)** proxy modes with automatic Clash/Mihomo/Surge upstream chaining and `proxy_restore.json` crash recovery; includes a live 3-step proxy diagnostics strip and a built-in **offline video decryption utility**
 - **Bilibili Download**: Supports BV/av IDs, b23 short links, ordinary/festival video URLs, bangumi/PGC (`ep`/`ss`/`md`), space collections/series/medialists, Cheese courses, and Gongfang digital orders with quality and multi-item selection
 - **Douyin Download**: Supports Douyin video download and slideshow preview & partial download (comment image extraction via `douyin-open-cli` is temporarily hidden because upstream removed the comment commands; code retained pending observation)
 - **Xiaohongshu Download**: Supports downloading videos and image notes from Xiaohongshu
-- **On-Demand WeChat Channels Sniffer**: WeChat Channels is separated from the home screen; the local CA certificate and MITM proxy onboarding appears only on first visit to the WeChat Channels page, with a subtle top-bar indicator while the proxy is active
 - **Precision Native UI**: Centered top segmented navigation, high-contrast dark & light themes, and a unified platform Account Hub
 - **Reliable Downloads**: Built-in queueing, resume support, state persistence, and failed/canceled grouping
 - **Local Security Boundary**: Internal API and proxy bind to `127.0.0.1` by default, with token checks for browser-facing routes
@@ -48,32 +50,39 @@ A simple and easy-to-use desktop video downloader that supports downloading cont
 
 ## Usage
 
-### Unified Link Download (Bilibili / Douyin / Xiaohongshu)
+### Unified Link Download (Bilibili / Douyin / Xiaohongshu / WeChat Channels Share Links)
 
 EasyDownload opens directly to the unified **Link Download** home screen:
 
-1. Paste any Bilibili, Douyin, or Xiaohongshu link, share text, or bare ID (`BV...`, `b23.tv`, `v.douyin.com`, Douyin `aweme_id`, `xhslink.com`, or 24-hex Xiaohongshu note ID). The platform badge detects the source automatically.
+1. Paste any Bilibili, Douyin, Xiaohongshu, or WeChat Channels link, share text, or bare ID (`BV...`, `b23.tv`, `v.douyin.com`, Douyin `aweme_id`, `xhslink.com`, 24-hex Xiaohongshu note ID, or `weixin.qq.com/sph/...` WeChat Channels share link). The platform badge detects the source automatically.
 2. Press Enter or click **Parse** to open the platform-specific workspace:
+   - **WeChat Channels (Zero-Cert Direct Download)**: Supports `weixin.qq.com/sph/...` and `channels.weixin.qq.com/finder-preview/pages/sph?id=...` share links. Preview author, cover, and stats anonymously, or sign in with a personal Tencent Yuanbao account (via in-app Chrome/Edge QR scan or manual Cookie / `Copy as cURL` paste in the **Account Hub** or result prompt) to download unencrypted H.264/H.265 MP4 videos, image carousels, and BGM directly without any CA certificate or proxy setup.
    - **Bilibili**: Download videos, multi-P parts, bangumi, collections/playlists, Cheese courses, or Gongfang orders (ZIP or individual files); sign in from the top-right **Account Hub** to unlock 1080P/4K streams.
    - **Douyin**: Preview and download videos and slideshows directly without sign-in, with quality selection and partial album export.
    - **Xiaohongshu**: Parse and download video or image notes directly without sign-in.
 
-### WeChat Channels Sniffer (On-Demand MITM)
+### WeChat Channels Sniffer (On-Demand MITM & Offline Decryption)
 
-> Skip this completely if you only download from Bilibili, Douyin, or Xiaohongshu.
+> For public Channels posts, the zero-cert share-link flow on the Home screen is recommended (and avoids WeChat 4.2 LiteApp grayscale issues). Use this MITM mode when you need browsing capture, multi-bitrate original specs, or videos without share links.
 
 1. Switch to the **WeChat Channels** tab in the top navigation bar.
-2. On first visit without a trusted CA certificate, follow the inline 2-step setup: **Install CA Root Certificate → Start Local Proxy**.
-3. While the proxy is running, a green active capsule stays visible in the top bar. Browse Channels in the **WeChat PC client** to capture and download decrypted videos, then stop the proxy in one click when finished.
+2. On first visit without a trusted CA certificate, follow the inline 2-step setup: **Install CA Root Certificate → Start Local Proxy**. On macOS, the CA installs into the User Keychain (`login.keychain-db`) with a single native Touch ID / password prompt, and Settings provides orphan-cert detection/cleanup and quick cert-folder access.
+3. Choose a **Proxy Mode** under **Settings → WeChat Proxy & Certificate**:
+   - **Global (`global`)**: Configures OS HTTP/HTTPS proxy and automatically detects & chains pre-existing proxies such as Clash, Mihomo, or Surge as an ephemeral upstream proxy.
+   - **PAC (`pac`)**: Routes only allowlisted Channels page/script domains through EasyDownload while sending all other traffic `DIRECT`.
+   - **Listen-only (`manual`)**: Listens on `127.0.0.1:<port>` without touching OS proxy settings (zero OS prompts — ideal for custom Clash/Surge rules).
+4. While the proxy is running, a status capsule appears in the top bar and a live 3-step diagnostics strip (**Traffic Received → Script Injected → Video Captured**) surfaces contextual troubleshooting hints. Browse Channels in the **WeChat PC client** to capture and download decrypted videos, then stop the proxy in one click when finished.
+5. Need to decrypt an already-downloaded encrypted file with a `decodeKey`? Use the built-in **Offline Decrypt** utility on the WeChat Channels toolbar (writes a new non-clobbering `.mp4` without modifying the original file).
 
-> The proxy and internal API bind to the local loopback interface by default. MITM is limited to the WeChat Channels page/script allowlist; video CDN and unrelated HTTPS traffic pass through directly.
+> The proxy and internal API bind strictly to `127.0.0.1`. MITM is restricted to `channels.weixin.qq.com`, `res.wx.qq.com`, and `res2.wx.qq.com`; video CDNs and unrelated HTTPS traffic pass through untouched. Pre-change OS proxy settings are backed up atomically to `proxy_restore.json` for automatic crash recovery.
 
 ## Download and Security Notes
 
 - Download tasks are handled by a shared queue; tasks above the concurrency limit stay pending instead of being dropped.
 - New task state is stored as `downloads.v2.json` under the app data directory. Ordinary URL, WeChat, Bilibili, Douyin, and Xiaohongshu tasks can all recover from persisted `PlatformData`. The legacy `downloads.json` is not imported or modified; the Downloads page shows a one-time preservation and rollback notice.
+- Personal Tencent Yuanbao credentials retain only `hy_user`, `hy_token`, and `hy_source` inside the OS keyring (or encrypted fallback file), are sent exclusively to Yuanbao's parse endpoint (never to WeChat Channels or CDNs), and are never exposed back to the frontend.
 - The image proxy blocks localhost, private, link-local, metadata-style and other unsafe addresses to avoid internal network probing.
-- See [Security Boundary and Download Reliability](docs/security-and-download-reliability.md) for implementation details.
+- See [WeChat Channels Detection & Download Architecture](docs/wechat-channels-download-principle.md) and [Security Boundary and Download Reliability](docs/security-and-download-reliability.md) for implementation details.
 
 ## Development
 
@@ -131,7 +140,7 @@ git diff --exit-code -- frontend/wailsjs
 
 Do not hand-edit `frontend/wailsjs/`. `frontend/settings-bindings.denylist.txt` and the frontend tests prevent removed field-level settings bindings from being reintroduced.
 
-`UpdateSettings` is transactional: critical runtime effects are rolled back when commit fails; changing the port of a running proxy returns `restartRequirements(scope=proxy)` so the proxy can be stopped and started explicitly; best-effort synchronization failures do not undo durable settings and are returned through `warnings`. Frontend callers must surface both `warnings` and `restartRequirements`.
+`UpdateSettings` is transactional: critical runtime effects are rolled back when commit fails; changing `proxyPort` or `proxyMode` of a running proxy returns `restartRequirements(scope=proxy)` so the proxy can be stopped and started explicitly; best-effort synchronization failures do not undo durable settings and are returned through `warnings`. Frontend callers must surface both `warnings` and `restartRequirements`.
 
 ## Project Structure
 
@@ -139,6 +148,7 @@ Do not hand-edit `frontend/wailsjs/`. `frontend/settings-bindings.denylist.txt` 
 EasyDownload/
 ├── main.go                     # Entry point and headless updater helper dispatch
 ├── app.go                      # Wails application boundary and service wiring
+├── app_wechat_yuanbao.go       # WeChat Channels zero-cert Yuanbao parsing, QR login & offline decrypt RPCs
 ├── cmd/
 │   └── update-tool/            # Ed25519 keygen, release manifest, and signing CLI
 ├── internal/

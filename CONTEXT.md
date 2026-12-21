@@ -152,7 +152,7 @@ A settings effect that must succeed for the settings update to be accepted and p
 
 ### Deferred Settings Effect
 
-A settings effect whose change is persisted immediately but cannot be applied live without restarting a subsystem or the application. Deferred effects are surfaced through typed `restartRequirements` (for example `scope=proxy` when changing `proxyPort` while the proxy is running, or `scope=app` for `apiPort`).
+A settings effect whose change is persisted immediately but cannot be applied live without restarting a subsystem or the application. Deferred effects are surfaced through typed `restartRequirements` (for example `scope=proxy` when changing `proxyPort` or `proxyMode` while the proxy is running, or `scope=app` for `apiPort`).
 
 ### Best-Effort Settings Effect
 
@@ -168,11 +168,43 @@ A migration that changes backend bindings, generated Wails bindings, frontend st
 
 ### Unified Link Hub
 
-The default `Home.vue` entry point that auto-detects Bilibili, Douyin, and Xiaohongshu links, share texts, and bare IDs and routes results to the matching workspace under `frontend/src/components/platform/`.
+The default `Home.vue` entry point that auto-detects Bilibili, Douyin, Xiaohongshu, and WeChat Channels share links (`weixin.qq.com/sph/...` and `channels.weixin.qq.com/finder-preview/pages/sph?id=...`), share texts, and bare IDs and routes results to the matching workspace under `frontend/src/components/platform/`.
 
 ### On-Demand MITM
 
-The WeChat Channels capture architecture in which local CA certificate installation and MITM proxy startup are opt-in on the dedicated `WechatChannels.vue` page rather than prompted globally on first launch, and MITM decryption stays restricted to the WeChat Channels page/script domain allowlist.
+The Track 2 WeChat Channels capture architecture in which local CA certificate installation and MITM proxy startup are opt-in on the dedicated `WechatChannels.vue` page rather than prompted globally on first launch. It complements Track 1 zero-certificate share-link parsing, restricts MITM decryption to `MITMDomains()` (`channels.weixin.qq.com`, `res.wx.qq.com`, `res2.wx.qq.com`) using an ECDSA P-256 cached leaf signer, and supports configurable `ProxyMode`.
+
+### ProxyMode
+
+The OS proxy takeover mode (`global`, `pac`, or `manual`; default `global`) persisted in application settings and classified as `FieldEffectDynamic` (`internal/settings/field_effects.go`). `global` configures the OS HTTP/HTTPS system proxy while auto-chaining any pre-existing third-party proxy (such as Clash/Mihomo); `pac` configures the OS Auto-Proxy URL to `http://127.0.0.1:<port>/proxy.pac` routing only `MITMDomains()` through EasyDownload; `manual` listens on `127.0.0.1:<port>` without modifying OS proxy settings.
+
+### CertStatus
+
+The cross-platform CA certificate health DTO (`installed`, `hasOrphan`, `trustDomain`, `certPath`) returned by `CertManager.CertStatus()` and exposed via `GetCertStatus()`. On macOS, `trustDomain` distinguishes `"user"` (`login.keychain-db`, the default), `"admin"` (`System.keychain` MDM fallback or legacy install), and `""`, while `hasOrphan` detects untrusted residual keychain entries so users can clean them up safely without invoking `remove-trusted-cert` inside `osascript`. On Windows, `trustDomain` distinguishes `"system"` (`LocalMachine`) and `"user"` (`CurrentUser`).
+
+### ProxyDiagnostics
+
+The live per-session MITM proxy health snapshot (`running`, `proxyMode`, `proxyPort`, `effectiveUpstream`, `autoChainedUpstream`, `connectTotal`, `mitmDomainsSeen`, `tlsHandshakeErrors`, `htmlRewritten`, `jsInjected`, `pingsReceived`, `lastPingAt`, `liveSkippedCount`) returned by `ProxyServer.Diagnostics()` and exposed via `GetProxyDiagnostics()`. Counters reset on every `ProxyServer.Start()` and drive live troubleshooting in `WechatChannels.vue`.
+
+### proxy_restore.json
+
+The durable, owner-only (`0600`) system-proxy backup record written to `{appDataDir}/proxy_restore.json` before EasyDownload mutates macOS (`networksetup`) or Windows (`HKCU` Internet Settings, including `AutoConfigURL`) proxy state. It strips self-referencing endpoints, refuses to overwrite an existing backup on disk, enables non-clobbering `Disable()`, and lets `RecoverStaleProxy()` restore pre-crash OS proxy state on startup.
+
+### YuanbaoClient
+
+The backend HTTP client (`internal/download/wechat/yuanbao.go`) implementing Track 1 zero-certificate WeChat Channels share-link parsing over a proxy-aware HTTP transport. It serves anonymous previews from `channels.weixin.qq.com` when logged out, and executes a serialized, 5-second rate-limited Step 1 against `yuanbao.tencent.com/api/weixin/get_parse_result` followed by a strictly cookie-stripped Step 2 against `channels.weixin.qq.com/finder-preview/api/feed/get_feed_info` when a personal Yuanbao cookie is stored.
+
+### YuanbaoQRLoginManager
+
+The backend manager (`internal/download/wechat/yuanbao_cdp.go`) orchestrating optional in-app WeChat QR login for Tencent Yuanbao using a locally installed Chrome, Edge, Chromium, or Brave browser launched in headless CDP mode on `127.0.0.1` with an isolated temporary user-data directory. It captures the QR code, polls `Network.getCookies` for `hy_user`/`hy_token`/`hy_source` into secure credential storage, and guarantees process termination and temp-profile removal on completion, cancel, timeout, or app shutdown.
+
+### WechatShareInfo
+
+The Wails-friendly parsed representation (`internal/download/wechat/yuanbao.go`) returned by `ParseWechatShareLink()` for a WeChat Channels share link. It carries metadata (`shortId`, `exportId`, `title`, `author`, `authorAvatar`, `coverUrl`, interaction counts, `mediaType`), login state (`requiresLogin`, `authExpired`), and downloadable unencrypted options (`videos`, `images`, optional `bgm`), and is stored in a bounded backend cache (32 entries) so downloads resolve media URLs server-side.
+
+### WechatShareDownloadRequest
+
+The Wails RPC request DTO (`app_wechat_yuanbao.go`) accepted by `DownloadWechatShareMedia()` specifying `shortId`, `mediaKind` (`"video"`, `"images"`, or `"audio"`), optional `videoOptionId`, and optional 0-based `imageIndices`. The backend resolves concrete media URLs from its cached `WechatShareInfo`, validates them with `IsValidDirectMediaURL`, and enqueues a standard v2 `wechat` download task.
 
 ### Build-Time Version Source
 
