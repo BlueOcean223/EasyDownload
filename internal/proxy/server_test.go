@@ -7,12 +7,15 @@ import (
 	"crypto/ecdsa"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -692,5 +695,279 @@ func TestPACEndpointAndLiveMITMHandshakeDiagnostics(t *testing.T) {
 	}
 	if diag.TLSHandshakeErrors < 1 {
 		t.Fatalf("expected TLSHandshakeErrors>=1, got %+v", diag)
+	}
+}
+
+func TestRedactProxyURL(t *testing.T) {
+	cases := []struct {
+		name          string
+		input         string
+		want          string
+		mustNotReveal []string
+	}{
+		{name: "empty", input: "", want: ""},
+		{name: "whitespace", input: "   ", want: ""},
+		{name: "plain http", input: "http://127.0.0.1:7890", want: "http://127.0.0.1:7890"},
+		{
+			name:          "http with user and password",
+			input:         "http://alice:s3cr3t@127.0.0.1:7890",
+			want:          "http://alice:xxxxx@127.0.0.1:7890",
+			mustNotReveal: []string{"s3cr3t"},
+		},
+		{
+			name:          "socks5h with password",
+			input:         "socks5h://bob:p%40ssword@proxy.example:1080",
+			want:          "socks5h://bob:xxxxx@proxy.example:1080",
+			mustNotReveal: []string{"p%40ssword", "p@ssword"},
+		},
+		{
+			name:          "password only",
+			input:         "http://:onlypass@127.0.0.1:7890",
+			want:          "http://:xxxxx@127.0.0.1:7890",
+			mustNotReveal: []string{"onlypass"},
+		},
+		{
+			name:  "username without password",
+			input: "http://alice@127.0.0.1:7890",
+			want:  "http://alice@127.0.0.1:7890",
+		},
+		{
+			name:          "schemeless host with creds",
+			input:         "alice:supersecret@127.0.0.1:7890",
+			want:          "alice:xxxxx@127.0.0.1:7890",
+			mustNotReveal: []string{"supersecret"},
+		},
+		{
+			name:  "schemeless host port",
+			input: "127.0.0.1:7890",
+			want:  "127.0.0.1:7890",
+		},
+		{
+			name:          "malformed url with embedded password and extra at-sign",
+			input:         "http://alice:p@ss@bad host:7890/path",
+			want:          "http://xxxxx@bad host:7890/path",
+			mustNotReveal: []string{"alice", "p@ss"},
+		},
+		{
+			name:  "non-url without creds",
+			input: "not a valid proxy url",
+			want:  "<invalid-proxy-url>",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactProxyURL(tc.input)
+			if got != tc.want {
+				t.Fatalf("RedactProxyURL(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			for _, secret := range tc.mustNotReveal {
+				if strings.Contains(got, secret) {
+					t.Fatalf("RedactProxyURL(%q) leaked %q in %q", tc.input, secret, got)
+				}
+			}
+		})
+	}
+}
+
+func TestDiagnosticsRedactsUpstreamCredentials(t *testing.T) {
+	ps := NewProxyServer(nil, 8899)
+	ps.SetAutoUpstreamProxy("http://autoUser:autoPass123@127.0.0.1:7890")
+
+	diag := ps.Diagnostics()
+	if diag.AutoChainedUpstream != "http://autoUser:xxxxx@127.0.0.1:7890" {
+		t.Fatalf("AutoChainedUpstream = %q, want redacted", diag.AutoChainedUpstream)
+	}
+	if diag.EffectiveUpstream != "http://autoUser:xxxxx@127.0.0.1:7890" {
+		t.Fatalf("EffectiveUpstream = %q, want redacted", diag.EffectiveUpstream)
+	}
+	if strings.Contains(diag.AutoChainedUpstream, "autoPass123") || strings.Contains(diag.EffectiveUpstream, "autoPass123") {
+		t.Fatalf("diagnostics leaked plaintext password: %+v", diag)
+	}
+
+	ps.SetUpstreamProxy("socks5://expUser:expSecret456@127.0.0.1:1080")
+	diag = ps.Diagnostics()
+	if diag.EffectiveUpstream != "socks5://expUser:xxxxx@127.0.0.1:1080" {
+		t.Fatalf("EffectiveUpstream = %q, want redacted explicit upstream", diag.EffectiveUpstream)
+	}
+	if diag.AutoChainedUpstream != "http://autoUser:xxxxx@127.0.0.1:7890" {
+		t.Fatalf("AutoChainedUpstream = %q, want redacted auto upstream", diag.AutoChainedUpstream)
+	}
+	if strings.Contains(diag.EffectiveUpstream, "expSecret456") {
+		t.Fatalf("diagnostics leaked explicit password: %+v", diag)
+	}
+}
+
+func TestBuildPACScriptUpstreamCoexistence(t *testing.T) {
+	t.Run("no upstream returns DIRECT fallback", func(t *testing.T) {
+		ps := NewProxyServer(nil, 8899)
+		pac := ps.buildPACScript()
+		if !strings.Contains(pac, `return "PROXY 127.0.0.1:8899";`) {
+			t.Fatalf("expected MITM proxy directive, got:\n%s", pac)
+		}
+		if !strings.Contains(pac, `return "DIRECT";`) {
+			t.Fatalf("expected DIRECT fallback, got:\n%s", pac)
+		}
+		if strings.Contains(pac, "SOCKS5") || strings.Contains(pac, "; DIRECT") {
+			t.Fatalf("unexpected upstream fallback when unset:\n%s", pac)
+		}
+	})
+
+	t.Run("auto-chained HTTP upstream returns PROXY fallback with local DIRECT bypass", func(t *testing.T) {
+		ps := NewProxyServer(nil, 8899)
+		ps.SetAutoUpstreamProxy("http://127.0.0.1:7890")
+		pac := ps.buildPACScript()
+		for _, want := range []string{
+			`return "PROXY 127.0.0.1:8899";`,
+			`dnsDomainIs(bareHost, ".local")`,
+			`bareHost === "localhost"`,
+			`return "DIRECT";`,
+			`return "PROXY 127.0.0.1:7890; DIRECT";`,
+		} {
+			if !strings.Contains(pac, want) {
+				t.Fatalf("PAC script missing %q:\n%s", want, pac)
+			}
+		}
+	})
+
+	t.Run("https upstream strips credentials and uses default 443", func(t *testing.T) {
+		ps := NewProxyServer(nil, 8899)
+		ps.SetUpstreamProxy("https://alice:topsecret@proxy.example")
+		pac := ps.buildPACScript()
+		if !strings.Contains(pac, `return "PROXY proxy.example:443; DIRECT";`) {
+			t.Fatalf("expected PROXY proxy.example:443; DIRECT, got:\n%s", pac)
+		}
+		if strings.Contains(pac, "alice") || strings.Contains(pac, "topsecret") {
+			t.Fatalf("PAC script must NEVER contain upstream credentials:\n%s", pac)
+		}
+	})
+
+	t.Run("socks5 and socks5h upstreams return SOCKS5 fallback without credentials", func(t *testing.T) {
+		ps := NewProxyServer(nil, 8899)
+		ps.SetUpstreamProxy("socks5://127.0.0.1:1080")
+		pac := ps.buildPACScript()
+		if !strings.Contains(pac, `return "SOCKS5 127.0.0.1:1080; DIRECT";`) {
+			t.Fatalf("expected SOCKS5 fallback, got:\n%s", pac)
+		}
+
+		ps.SetUpstreamProxy("socks5h://bob:secret@127.0.0.1:1081")
+		pac = ps.buildPACScript()
+		if !strings.Contains(pac, `return "SOCKS5 127.0.0.1:1081; DIRECT";`) {
+			t.Fatalf("expected SOCKS5 fallback for socks5h, got:\n%s", pac)
+		}
+		if strings.Contains(pac, "bob") || strings.Contains(pac, "secret") {
+			t.Fatalf("PAC script must NEVER contain SOCKS5 credentials:\n%s", pac)
+		}
+	})
+
+	t.Run("ipv6 upstream is bracketed", func(t *testing.T) {
+		ps := NewProxyServer(nil, 8899)
+		ps.SetUpstreamProxy("http://[::1]:7890")
+		pac := ps.buildPACScript()
+		if !strings.Contains(pac, `return "PROXY [::1]:7890; DIRECT";`) {
+			t.Fatalf("expected bracketed IPv6 upstream in PAC, got:\n%s", pac)
+		}
+	})
+
+	t.Run("self-referencing upstream falls back to DIRECT", func(t *testing.T) {
+		ps := NewProxyServer(nil, 8899)
+		ps.SetUpstreamProxy("http://127.0.0.1:8899")
+		pac := ps.buildPACScript()
+		if strings.Contains(pac, "; DIRECT") {
+			t.Fatalf("self-referencing upstream must not emit PAC loop:\n%s", pac)
+		}
+	})
+}
+
+func TestHandleWeChatJSSkipsWasmVideoDecode(t *testing.T) {
+	ps := NewProxyServer(nil, 0)
+	ps.jsInjector.SetVersion("vtest")
+
+	rawURL := "https://res.wx.qq.com/t/wx_fed/finder/web/web-finder/res/js/wasm_video_decode.publish.123.js?v=vtest"
+	u, _ := url.Parse(rawURL)
+	original := []byte(`import("./worker.js"); class D { get media(){return this.objectDesc.media;} async finderGetCommentDetail(e){return e;} }`)
+	headers := make(http.Header)
+	headers.Set("Content-Type", "application/javascript")
+	headers.Set("ETag", `"keep-me"`)
+	resp := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        headers,
+		Body:          io.NopCloser(bytes.NewReader(original)),
+		ContentLength: int64(len(original)),
+	}
+
+	gotResp := ps.handleWeChatJSResponse(resp, &goproxy.ProxyCtx{
+		Req: &http.Request{Method: http.MethodGet, URL: u},
+	})
+	gotBody, err := io.ReadAll(gotResp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotBody, original) {
+		t.Fatalf("wasm_video_decode bundle must never be rewritten:\ngot:  %s\nwant: %s", gotBody, original)
+	}
+	if ps.Diagnostics().JSInjected != 0 {
+		t.Fatalf("JSInjected = %d, want 0", ps.Diagnostics().JSInjected)
+	}
+	if gotResp.Header.Get("ETag") != `"keep-me"` {
+		t.Fatalf("expected wasm_video_decode response headers preserved, got ETag=%q", gotResp.Header.Get("ETag"))
+	}
+}
+
+func TestIsEasyDownloadRootCA(t *testing.T) {
+	cm := NewCertManager(t.TempDir())
+	if err := cm.GenerateCACert(); err != nil {
+		t.Fatal(err)
+	}
+	caCert, _, err := cm.LoadCACert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isEasyDownloadRootCA(caCert) {
+		t.Fatal("expected generated EasyDownload Root CA to match isEasyDownloadRootCA")
+	}
+	if isEasyDownloadRootCA(nil) {
+		t.Fatal("nil cert must not match")
+	}
+	otherOrg := &x509.Certificate{
+		Subject: pkix.Name{
+			CommonName:   easyDownloadCACommonName,
+			Organization: []string{"OtherOrg"},
+		},
+	}
+	if isEasyDownloadRootCA(otherOrg) {
+		t.Fatal("cert with mismatched organization must not match")
+	}
+	otherCN := &x509.Certificate{
+		Subject: pkix.Name{
+			CommonName:   "EasyDownload Root CA Fake",
+			Organization: []string{easyDownloadCAOrganization},
+		},
+	}
+	if isEasyDownloadRootCA(otherCN) {
+		t.Fatal("cert with mismatched common name must not match")
+	}
+}
+
+func TestLoadProxyRestoreRecordDistinguishesCorruptFile(t *testing.T) {
+	missingPath := filepath.Join(t.TempDir(), "missing.json")
+	if rec, exists, err := loadProxyRestoreRecord(missingPath); rec != nil || exists || err != nil {
+		t.Fatalf("missing file: got (%v, %v, %v), want (nil, false, nil)", rec, exists, err)
+	}
+
+	corruptPath := filepath.Join(t.TempDir(), "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte("{corrupted json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if rec, exists, err := loadProxyRestoreRecord(corruptPath); rec != nil || !exists || err == nil {
+		t.Fatalf("corrupt JSON: got (%v, %v, %v), want (nil, true, non-nil err)", rec, exists, err)
+	}
+
+	badVersionPath := filepath.Join(t.TempDir(), "badver.json")
+	if err := os.WriteFile(badVersionPath, []byte(`{"version":999}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if rec, exists, err := loadProxyRestoreRecord(badVersionPath); rec != nil || !exists || err == nil {
+		t.Fatalf("bad schema version: got (%v, %v, %v), want (nil, true, non-nil err)", rec, exists, err)
 	}
 }

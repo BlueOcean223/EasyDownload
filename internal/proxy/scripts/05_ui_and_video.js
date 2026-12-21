@@ -38,6 +38,22 @@
     } catch (e) {}
   }
 
+  function __ed_countValidSpecs(specList) {
+    if (!Array.isArray(specList) || !specList.length) return 0;
+    var seen = {};
+    var count = 0;
+    for (var i = 0; i < specList.length; i++) {
+      var item = specList[i];
+      if (!item || typeof item !== 'object') continue;
+      var fmt = __ed_trim(item.fileFormat || item.file_format || '');
+      if (fmt && !seen[fmt]) {
+        seen[fmt] = true;
+        count++;
+      }
+    }
+    return count;
+  }
+
   // Update current video info - replaces previous video, doesn't accumulate
   function updateCurrentVideo(objectDesc, contact, meta) {
     if (!objectDesc || !objectDesc.media || objectDesc.media.length === 0) {
@@ -187,6 +203,7 @@
       }
     } catch (e) {}
 
+    var sameVideoImproved = false;
     if (videoId === window.__easydownload_store__.lastVideoId) {
       try {
         var cur = window.__easydownload_store__.currentVideo || (prevMeta && prevMeta.objectDesc) || null;
@@ -200,10 +217,14 @@
         var curDur = 0, nextDur = 0;
         var curW = 0, curH = 0, nextW = 0, nextH = 0;
         var curSize = 0, nextSize = 0;
+        var prevValidSpecCount = 0, nextValidSpecCount = 0;
+        var prevSpecList = null;
         try {
           if (cur && cur.media && cur.media[0]) {
             try { curSize = Number(cur.media[0].fileSize || 0) || 0; } catch (e) { curSize = 0; }
             if (cur.media[0].spec && cur.media[0].spec.length) {
+              prevSpecList = cur.media[0].spec;
+              prevValidSpecCount = __ed_countValidSpecs(prevSpecList);
               try { curDur = Number(cur.media[0].spec[0].durationMs || 0) || 0; } catch (e) { curDur = 0; }
               try { curW = Number(cur.media[0].spec[0].width || 0) || 0; } catch (e) { curW = 0; }
               try { curH = Number(cur.media[0].spec[0].height || 0) || 0; } catch (e) { curH = 0; }
@@ -211,6 +232,8 @@
           } else if (prevMeta && prevMeta.objectDesc && prevMeta.objectDesc.media && prevMeta.objectDesc.media[0]) {
             try { curSize = Number(prevMeta.objectDesc.media[0].fileSize || 0) || 0; } catch (e) { curSize = 0; }
             if (prevMeta.objectDesc.media[0].spec && prevMeta.objectDesc.media[0].spec.length) {
+              prevSpecList = prevMeta.objectDesc.media[0].spec;
+              prevValidSpecCount = __ed_countValidSpecs(prevSpecList);
               try { curDur = Number(prevMeta.objectDesc.media[0].spec[0].durationMs || 0) || 0; } catch (e) { curDur = 0; }
               try { curW = Number(prevMeta.objectDesc.media[0].spec[0].width || 0) || 0; } catch (e) { curW = 0; }
               try { curH = Number(prevMeta.objectDesc.media[0].spec[0].height || 0) || 0; } catch (e) { curH = 0; }
@@ -221,6 +244,7 @@
           if (objectDesc && objectDesc.media && objectDesc.media[0]) {
             try { nextSize = Number(objectDesc.media[0].fileSize || 0) || 0; } catch (e) { nextSize = 0; }
             if (objectDesc.media[0].spec && objectDesc.media[0].spec.length) {
+              nextValidSpecCount = __ed_countValidSpecs(objectDesc.media[0].spec);
               try { nextDur = Number(objectDesc.media[0].spec[0].durationMs || 0) || 0; } catch (e) { nextDur = 0; }
               try { nextW = Number(objectDesc.media[0].spec[0].width || 0) || 0; } catch (e) { nextW = 0; }
               try { nextH = Number(objectDesc.media[0].spec[0].height || 0) || 0; } catch (e) { nextH = 0; }
@@ -237,8 +261,28 @@
         if ((!curW || !curH) && (nextW && nextH)) improved = true;
         if ((!curSize || curSize <= 0) && (nextSize && nextSize > 0)) improved = true;
         if (curSize > 0 && nextSize > 0 && nextSize > curSize * 1.2) improved = true;
+        if (nextValidSpecCount > prevValidSpecCount) improved = true;
 
         if (!improved) return;
+
+        // Preserve richer fields from the previous record so an improvement on one
+        // dimension (e.g. DOM title refresh) never clobbers rich spec[] or metadata.
+        if (prevValidSpecCount > nextValidSpecCount && prevSpecList && objectDesc.media && objectDesc.media[0]) {
+          try { objectDesc.media[0].spec = JSON.parse(JSON.stringify(prevSpecList)); } catch (e) {}
+        }
+        if (!nextTitle && curTitle) objectDesc.description = curTitle;
+        if (!nextCover && curCover && objectDesc.media && objectDesc.media[0]) objectDesc.media[0].coverUrl = curCover;
+        if (!nextNick && prevContact) {
+          if (!contact) {
+            try { contact = JSON.parse(JSON.stringify(prevContact)); } catch (e) { contact = prevContact; }
+          } else {
+            if (!contact.nickname && prevContact.nickname) contact.nickname = prevContact.nickname;
+            if (!contact.head_url && !contact.headUrl && (prevContact.head_url || prevContact.headUrl)) {
+              contact.head_url = prevContact.head_url || prevContact.headUrl;
+            }
+          }
+        }
+        sameVideoImproved = true;
       } catch (e) {
         return;
       }
@@ -298,7 +342,7 @@
     };
 
     var pendingKey = __ed_getPendingKeyFromObjectDesc(objectDesc) || videoId || '';
-    __ed_enqueuePending(pendingKey, payload);
+    __ed_enqueuePending(pendingKey, payload, sameVideoImproved);
     if (window.__easydownload_trace__) window.__easydownload_trace__('video:pending', { key: pendingKey || '', id: videoId || '', src: source || '' });
     __ed_tryPresentIfConfirmed();
     setTimeout(__ed_tryPresentIfConfirmed, 600);

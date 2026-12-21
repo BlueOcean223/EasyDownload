@@ -139,27 +139,48 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 	}
 	defer key.Close()
 
-	createdBackup := false
-	if !sp.isSet {
-		if loaded, ok := sp.loadBackupLocked(); ok {
-			sp.original = loaded.snapshot
+	prevRec, loadedBackup, backupExists, loadErr := sp.loadBackupRecordLocked()
+	hadValidBackup := backupExists && loadErr == nil
+	if backupExists && loadErr != nil {
+		logger.Warn("Corrupted Windows proxy restore backup at %s (%v); overwriting with fresh snapshot", sp.backupPath, loadErr)
+	}
+
+	var baseline windowsProxySnapshot
+	switch {
+	case sp.isSet:
+		baseline = sp.original
+	case hadValidBackup:
+		baseline = loadedBackup.snapshot
+	default:
+		baseline = readWindowsProxySnapshot(key)
+	}
+	baseline = sanitizeWindowsSnapshot(baseline, proxyAddress, "")
+	if hadValidBackup {
+		baseline = sanitizeWindowsSnapshot(baseline, loadedBackup.selfProxy, loadedBackup.selfPAC)
+	}
+
+	wroteBackup := false
+	if sp.backupPath != "" {
+		if saveErr := sp.saveBackupLocked(ProxyModeGlobal, proxyAddress, "", baseline); saveErr != nil {
+			logger.Warn("Failed to persist Windows proxy restore backup: %v", saveErr)
 		} else {
-			snap := sanitizeWindowsSnapshot(readWindowsProxySnapshot(key), proxyAddress, "")
-			sp.original = snap
-			if !proxyRestoreExists(sp.backupPath) {
-				if saveErr := sp.saveBackupLocked(ProxyModeGlobal, proxyAddress, "", snap); saveErr != nil {
-					logger.Warn("Failed to persist Windows proxy restore backup: %v", saveErr)
-				} else if sp.backupPath != "" {
-					createdBackup = true
-				}
-			}
+			wroteBackup = true
 		}
 	}
 
 	rollbackRegistry := func() {
-		_ = restoreWindowsSnapshot(key, sp.original)
-		if createdBackup {
+		restoreErr := restoreWindowsSnapshot(key, baseline)
+		sp.isSet = false
+		sp.currentProxy = ""
+		sp.currentPACURL = ""
+		if restoreErr == nil {
 			_ = clearProxyRestoreRecord(sp.backupPath)
+		} else if wroteBackup {
+			if hadValidBackup && prevRec != nil {
+				_ = saveProxyRestoreRecord(sp.backupPath, *prevRec)
+			} else {
+				_ = clearProxyRestoreRecord(sp.backupPath)
+			}
 		}
 		sp.notifyProxyChange()
 	}
@@ -181,6 +202,7 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 		return fmt.Errorf("failed to enable proxy: %w", err)
 	}
 
+	sp.original = baseline
 	sp.isSet = true
 	sp.currentProxy = proxyAddress
 	sp.currentPACURL = ""
@@ -206,27 +228,48 @@ func (sp *SystemProxy) EnablePAC(pacURL string) error {
 	}
 	defer key.Close()
 
-	createdBackup := false
-	if !sp.isSet {
-		if loaded, ok := sp.loadBackupLocked(); ok {
-			sp.original = loaded.snapshot
+	prevRec, loadedBackup, backupExists, loadErr := sp.loadBackupRecordLocked()
+	hadValidBackup := backupExists && loadErr == nil
+	if backupExists && loadErr != nil {
+		logger.Warn("Corrupted Windows proxy restore backup at %s (%v); overwriting with fresh snapshot", sp.backupPath, loadErr)
+	}
+
+	var baseline windowsProxySnapshot
+	switch {
+	case sp.isSet:
+		baseline = sp.original
+	case hadValidBackup:
+		baseline = loadedBackup.snapshot
+	default:
+		baseline = readWindowsProxySnapshot(key)
+	}
+	baseline = sanitizeWindowsSnapshot(baseline, selfProxyAddr, validatedPAC)
+	if hadValidBackup {
+		baseline = sanitizeWindowsSnapshot(baseline, loadedBackup.selfProxy, loadedBackup.selfPAC)
+	}
+
+	wroteBackup := false
+	if sp.backupPath != "" {
+		if saveErr := sp.saveBackupLocked(ProxyModePAC, selfProxyAddr, validatedPAC, baseline); saveErr != nil {
+			logger.Warn("Failed to persist Windows PAC proxy restore backup: %v", saveErr)
 		} else {
-			snap := sanitizeWindowsSnapshot(readWindowsProxySnapshot(key), selfProxyAddr, validatedPAC)
-			sp.original = snap
-			if !proxyRestoreExists(sp.backupPath) {
-				if saveErr := sp.saveBackupLocked(ProxyModePAC, selfProxyAddr, validatedPAC, snap); saveErr != nil {
-					logger.Warn("Failed to persist Windows PAC proxy restore backup: %v", saveErr)
-				} else if sp.backupPath != "" {
-					createdBackup = true
-				}
-			}
+			wroteBackup = true
 		}
 	}
 
 	rollbackRegistry := func() {
-		_ = restoreWindowsSnapshot(key, sp.original)
-		if createdBackup {
+		restoreErr := restoreWindowsSnapshot(key, baseline)
+		sp.isSet = false
+		sp.currentProxy = ""
+		sp.currentPACURL = ""
+		if restoreErr == nil {
 			_ = clearProxyRestoreRecord(sp.backupPath)
+		} else if wroteBackup {
+			if hadValidBackup && prevRec != nil {
+				_ = saveProxyRestoreRecord(sp.backupPath, *prevRec)
+			} else {
+				_ = clearProxyRestoreRecord(sp.backupPath)
+			}
 		}
 		sp.notifyProxyChange()
 	}
@@ -240,6 +283,7 @@ func (sp *SystemProxy) EnablePAC(pacURL string) error {
 		return fmt.Errorf("failed to disable manual proxy for PAC mode: %w", err)
 	}
 
+	sp.original = baseline
 	sp.isSet = true
 	sp.currentProxy = selfProxyAddr
 	sp.currentPACURL = validatedPAC
@@ -370,7 +414,11 @@ func (sp *SystemProxy) RecoverStaleProxy(selfProxyAddr string) (bool, error) {
 
 	currentSnap := readWindowsProxySnapshot(key)
 
-	if loaded, ok := sp.loadBackupLocked(); ok {
+	_, loaded, backupExists, loadErr := sp.loadBackupRecordLocked()
+	if backupExists && loadErr != nil {
+		logger.Warn("Corrupted Windows proxy restore backup at %s (%v); removing and falling back to direct stale proxy check", sp.backupPath, loadErr)
+		_ = clearProxyRestoreRecord(sp.backupPath)
+	} else if backupExists && loadErr == nil {
 		targetProxy := loaded.selfProxy
 		if targetProxy == "" {
 			targetProxy = selfProxyAddr
@@ -439,23 +487,34 @@ func (sp *SystemProxy) saveBackupLocked(mode, selfProxy, selfPAC string, snap wi
 	})
 }
 
-func (sp *SystemProxy) loadBackupLocked() (loadedWindowsBackup, bool) {
+func (sp *SystemProxy) loadBackupRecordLocked() (*proxyRestoreRecord, loadedWindowsBackup, bool, error) {
 	if sp.backupPath == "" {
-		return loadedWindowsBackup{}, false
+		return nil, loadedWindowsBackup{}, false, nil
 	}
 	rec, exists, err := loadProxyRestoreRecord(sp.backupPath)
-	if err != nil || !exists || rec == nil {
-		return loadedWindowsBackup{}, false
+	if err != nil {
+		return nil, loadedWindowsBackup{}, exists, err
+	}
+	if !exists || rec == nil {
+		return nil, loadedWindowsBackup{}, false, nil
 	}
 	var snap windowsProxySnapshot
 	if err := json.Unmarshal(rec.State, &snap); err != nil {
-		return loadedWindowsBackup{}, false
+		return nil, loadedWindowsBackup{}, true, fmt.Errorf("parse windows proxy restore state: %w", err)
 	}
-	return loadedWindowsBackup{
+	return rec, loadedWindowsBackup{
 		selfProxy: rec.SelfProxy,
 		selfPAC:   rec.SelfPAC,
 		snapshot:  snap,
-	}, true
+	}, true, nil
+}
+
+func (sp *SystemProxy) loadBackupLocked() (loadedWindowsBackup, bool) {
+	_, loaded, exists, err := sp.loadBackupRecordLocked()
+	if err != nil || !exists {
+		return loadedWindowsBackup{}, false
+	}
+	return loaded, true
 }
 
 // notifyProxyChange notifies Windows WinINet (WebView/WeChat) and WinHTTP

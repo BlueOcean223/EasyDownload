@@ -81,7 +81,7 @@ func (cm *CertManager) hasCertByCNInStore(commonName string, storeLocation uint3
 		windows.CERT_STORE_PROV_SYSTEM,
 		0,
 		0,
-		storeLocation,
+		storeLocation|windows.CERT_STORE_READONLY_FLAG,
 		uintptr(unsafe.Pointer(rootStorePtr)),
 	)
 	if err != nil {
@@ -94,19 +94,28 @@ func (cm *CertManager) hasCertByCNInStore(commonName string, storeLocation uint3
 		return false
 	}
 
-	certContext, err := windows.CertFindCertificateInStore(
-		store,
-		windows.X509_ASN_ENCODING|windows.PKCS_7_ASN_ENCODING,
-		0,
-		windows.CERT_FIND_SUBJECT_STR,
-		unsafe.Pointer(subjectPtr),
-		nil,
-	)
-	if err != nil || certContext == nil {
-		return false
+	var prevContext *windows.CertContext
+	for {
+		certContext, err := windows.CertFindCertificateInStore(
+			store,
+			windows.X509_ASN_ENCODING|windows.PKCS_7_ASN_ENCODING,
+			0,
+			windows.CERT_FIND_SUBJECT_STR,
+			unsafe.Pointer(subjectPtr),
+			prevContext,
+		)
+		if err != nil || certContext == nil {
+			break
+		}
+		prevContext = certContext
+
+		storedCertData := unsafe.Slice(certContext.EncodedCert, certContext.Length)
+		if parsed, parseErr := x509.ParseCertificate(storedCertData); parseErr == nil && isEasyDownloadRootCA(parsed) {
+			_ = windows.CertFreeCertificateContext(certContext)
+			return true
+		}
 	}
-	_ = windows.CertFreeCertificateContext(certContext)
-	return true
+	return false
 }
 
 // isCertInStore checks if a certificate is in a specific Windows certificate store
@@ -120,7 +129,7 @@ func (cm *CertManager) isCertInStore(cert *x509.Certificate, storeLocation uint3
 		windows.CERT_STORE_PROV_SYSTEM,
 		0,
 		0,
-		storeLocation,
+		storeLocation|windows.CERT_STORE_READONLY_FLAG,
 		uintptr(unsafe.Pointer(rootStorePtr)),
 	)
 	if err != nil {
@@ -236,56 +245,64 @@ func (cm *CertManager) InstallCert() error {
 }
 
 // UninstallCert removes the CA certificate from the Windows ROOT trust stores
-// (checking both LocalMachine and CurrentUser). Only certificates matching our
-// exact DER bytes are deleted.
+// (checking both LocalMachine and CurrentUser). It matches both the exact DER
+// bytes of local ca.crt (when present) and orphaned EasyDownload Root CA
+// certificates identified by Subject.CommonName == "EasyDownload Root CA" and
+// Subject.Organization == ["EasyDownload"], so orphans can be cleaned up even
+// after local ca.crt is deleted or regenerated.
 func (cm *CertManager) UninstallCert() error {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
-	// Read and parse the certificate to get its exact DER bytes.
-	certPEM, err := os.ReadFile(cm.CertPath)
-	if err != nil {
-		return fmt.Errorf("failed to read certificate file: %w", err)
+	var localCert *x509.Certificate
+	if certPEM, err := os.ReadFile(cm.CertPath); err == nil {
+		if block, _ := pem.Decode(certPEM); block != nil {
+			if parsed, parseErr := x509.ParseCertificate(block.Bytes); parseErr == nil {
+				localCert = parsed
+			}
+		}
 	}
 
-	block, _ := pem.Decode(certPEM)
-	if block == nil {
-		return fmt.Errorf("failed to parse certificate PEM")
-	}
-
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return fmt.Errorf("failed to parse certificate: %w", err)
+	searchCNs := []string{easyDownloadCACommonName}
+	if localCert != nil && localCert.Subject.CommonName != "" && localCert.Subject.CommonName != easyDownloadCACommonName {
+		searchCNs = append(searchCNs, localCert.Subject.CommonName)
 	}
 
 	var deletedAny bool
-	var firstErr error
+	var firstOpenErr error
+	var firstDeleteErr error
 	for _, loc := range []uint32{
 		windows.CERT_SYSTEM_STORE_LOCAL_MACHINE,
 		windows.CERT_SYSTEM_STORE_CURRENT_USER,
 	} {
-		deleted, storeErr := cm.uninstallCertFromStore(cert, loc)
+		deleted, openErr, deleteErr := cm.uninstallCertFromStore(localCert, searchCNs, loc)
 		if deleted {
 			deletedAny = true
 		}
-		if storeErr != nil && firstErr == nil {
-			firstErr = storeErr
+		if openErr != nil && firstOpenErr == nil {
+			firstOpenErr = openErr
+		}
+		if deleteErr != nil && firstDeleteErr == nil {
+			firstDeleteErr = deleteErr
 		}
 	}
 
+	if firstDeleteErr != nil {
+		return firstDeleteErr
+	}
 	if deletedAny {
 		return nil
 	}
-	if firstErr != nil {
-		return firstErr
+	if firstOpenErr != nil {
+		return firstOpenErr
 	}
 	return fmt.Errorf("certificate not found in store")
 }
 
-func (cm *CertManager) uninstallCertFromStore(cert *x509.Certificate, storeLocation uint32) (bool, error) {
+func (cm *CertManager) uninstallCertFromStore(localCert *x509.Certificate, searchCNs []string, storeLocation uint32) (bool, error, error) {
 	rootStorePtr, err := windows.UTF16PtrFromString("ROOT")
 	if err != nil {
-		return false, fmt.Errorf("failed to create store name: %w", err)
+		return false, fmt.Errorf("failed to create store name: %w", err), nil
 	}
 
 	store, err := windows.CertOpenStore(
@@ -296,58 +313,78 @@ func (cm *CertManager) uninstallCertFromStore(cert *x509.Certificate, storeLocat
 		uintptr(unsafe.Pointer(rootStorePtr)),
 	)
 	if err != nil {
-		return false, fmt.Errorf("failed to open certificate store (需要管理员权限): %w", err)
+		return false, fmt.Errorf("failed to open certificate store (需要管理员权限): %w", err), nil
 	}
 	defer windows.CertCloseStore(store, 0)
 
-	subjectPtr, err := windows.UTF16PtrFromString(cert.Subject.CommonName)
-	if err != nil {
-		return false, fmt.Errorf("failed to create subject name: %w", err)
-	}
-
 	deleted := false
 	var deleteErr error
-	var prevContext *windows.CertContext
-	for {
-		certContext, findErr := windows.CertFindCertificateInStore(
-			store,
-			windows.X509_ASN_ENCODING|windows.PKCS_7_ASN_ENCODING,
-			0,
-			windows.CERT_FIND_SUBJECT_STR,
-			unsafe.Pointer(subjectPtr),
-			prevContext,
-		)
-		if findErr != nil || certContext == nil {
-			break
-		}
+	failedDERs := make(map[string]struct{})
 
-		storedCertData := unsafe.Slice(certContext.EncodedCert, certContext.Length)
-		if !bytes.Equal(storedCertData, cert.Raw) {
-			prevContext = certContext
-			continue
-		}
-
-		// Duplicate before deleting because CertDeleteCertificateFromStore frees its input context.
-		dupContext := windows.CertDuplicateCertificateContext(certContext)
-		if dupContext == nil {
-			prevContext = certContext
-			continue
-		}
-
-		if err := windows.CertDeleteCertificateFromStore(dupContext); err != nil {
+	for _, cn := range searchCNs {
+		subjectPtr, err := windows.UTF16PtrFromString(cn)
+		if err != nil {
 			if deleteErr == nil {
-				deleteErr = fmt.Errorf("failed to delete certificate from store (需要管理员权限): %w", err)
+				deleteErr = fmt.Errorf("failed to create subject name: %w", err)
 			}
-			// Keep advancing prevContext so we never spin forever on an undeletable match.
-			prevContext = certContext
 			continue
 		}
 
-		deleted = true
-		// Free certContext before resetting prevContext to nil for a clean re-scan.
-		_ = windows.CertFreeCertificateContext(certContext)
-		prevContext = nil
+		var prevContext *windows.CertContext
+		for {
+			certContext, findErr := windows.CertFindCertificateInStore(
+				store,
+				windows.X509_ASN_ENCODING|windows.PKCS_7_ASN_ENCODING,
+				0,
+				windows.CERT_FIND_SUBJECT_STR,
+				unsafe.Pointer(subjectPtr),
+				prevContext,
+			)
+			if findErr != nil || certContext == nil {
+				break
+			}
+
+			storedCertData := unsafe.Slice(certContext.EncodedCert, certContext.Length)
+			derKey := string(storedCertData)
+			if _, failedBefore := failedDERs[derKey]; failedBefore {
+				prevContext = certContext
+				continue
+			}
+
+			matched := localCert != nil && bytes.Equal(storedCertData, localCert.Raw)
+			if !matched {
+				if parsed, parseErr := x509.ParseCertificate(storedCertData); parseErr == nil && isEasyDownloadRootCA(parsed) {
+					matched = true
+				}
+			}
+			if !matched {
+				prevContext = certContext
+				continue
+			}
+
+			// Duplicate before deleting because CertDeleteCertificateFromStore frees its input context.
+			dupContext := windows.CertDuplicateCertificateContext(certContext)
+			if dupContext == nil {
+				prevContext = certContext
+				continue
+			}
+
+			if err := windows.CertDeleteCertificateFromStore(dupContext); err != nil {
+				if deleteErr == nil {
+					deleteErr = fmt.Errorf("failed to delete certificate from store (需要管理员权限): %w", err)
+				}
+				failedDERs[derKey] = struct{}{}
+				// Keep advancing prevContext so we never spin forever on an undeletable match.
+				prevContext = certContext
+				continue
+			}
+
+			deleted = true
+			// Free certContext before resetting prevContext to nil for a clean re-scan.
+			_ = windows.CertFreeCertificateContext(certContext)
+			prevContext = nil
+		}
 	}
 
-	return deleted, deleteErr
+	return deleted, nil, deleteErr
 }

@@ -413,3 +413,21 @@ func TestEmbeddedRuntimeScriptDebugGatingAndScrollFixes(t *testing.T) {
 		t.Fatalf("expected debug=true prefix when debug enabled, got: %q", debugScript[:min(len(debugScript), 80)])
 	}
 }
+
+func TestEmbeddedRuntimeScriptPreservesRichSpecs(t *testing.T) {
+	injector := NewJSInjector()
+	script := injector.GetDownloadButtonScript()
+
+	for _, want := range []string{
+		"function __ed_countValidSpecs(specList)",
+		"item.fileFormat || item.file_format",
+		"if (nextValidSpecCount > prevValidSpecCount) improved = true;",
+		"if (prevValidSpecCount > nextValidSpecCount && prevSpecList && objectDesc.media && objectDesc.media[0])",
+		"__ed_enqueuePending(pendingKey, payload, sameVideoImproved);",
+		"presented: forceRepublish ? false : !!prev.presented",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("embedded runtime script missing rich-spec preservation logic %q", want)
+		}
+	}
+}

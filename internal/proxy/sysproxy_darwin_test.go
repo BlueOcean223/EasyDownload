@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -187,6 +188,7 @@ type fakeDarwinNetEnv struct {
 	deviceOrder map[string]string // service -> device
 	states      map[string]proxyServiceState
 	privBatches [][][]string
+	failPrivErr error
 }
 
 func (f *fakeDarwinNetEnv) install(t *testing.T) {
@@ -245,6 +247,9 @@ func (f *fakeDarwinNetEnv) install(t *testing.T) {
 		return "", fmt.Errorf("unexpected command: %s %v", name, args)
 	}, func(commands ...[]string) error {
 		f.privBatches = append(f.privBatches, commands)
+		if f.failPrivErr != nil {
+			return f.failPrivErr
+		}
 		// Apply networksetup mutations to simulated OS state.
 		for _, cmd := range commands {
 			if len(cmd) < 3 || cmd[0] != "/usr/sbin/networksetup" {
@@ -498,6 +503,212 @@ func TestParseWindowsProxyServerURL(t *testing.T) {
 		if got := parseWindowsProxyServerURL(tc.server, tc.self); got != tc.want {
 			t.Errorf("parseWindowsProxyServerURL(%q, %q) = %q, want %q", tc.server, tc.self, got, tc.want)
 		}
+	}
+}
+
+func TestDarwinBackupPreservesBaselineUpdatesSelfAndMergesNewServices(t *testing.T) {
+	env := &fakeDarwinNetEnv{
+		allServices: []string{"Wi-Fi", "USB LAN"},
+		activeIface: "en0",
+		deviceOrder: map[string]string{
+			"Wi-Fi":   "en0",
+			"USB LAN": "en5",
+		},
+		states: map[string]proxyServiceState{
+			"Wi-Fi": {
+				Service: "Wi-Fi",
+				Web:     proxyEndpointState{Enabled: true, Server: "127.0.0.1", Port: 7890},
+				Secure:  proxyEndpointState{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			},
+			"USB LAN": {
+				Service:       "USB LAN",
+				BypassDomains: []string{"corp.internal"},
+			},
+		},
+	}
+	env.install(t)
+
+	backupPath := filepath.Join(t.TempDir(), "proxy_restore.json")
+	sp := NewSystemProxyWithBackupPath(backupPath)
+
+	// 1. Start in Global mode on port 8899 with only Wi-Fi active.
+	if err := sp.Enable("127.0.0.1:8899"); err != nil {
+		t.Fatalf("Enable failed: %v", err)
+	}
+
+	// 2. USB LAN comes online; switch to PAC mode on port 9900 without Disable().
+	env.activeIface = "en0 en5"
+	pacURL := "http://127.0.0.1:9900/proxy.pac"
+	if err := sp.EnablePAC(pacURL); err != nil {
+		t.Fatalf("EnablePAC failed: %v", err)
+	}
+
+	// Verify proxy_restore.json updated Mode/SelfProxy/SelfPAC, preserved Wi-Fi Clash baseline, AND merged USB LAN.
+	rec, exists, err := loadProxyRestoreRecord(backupPath)
+	if err != nil || !exists || rec == nil {
+		t.Fatalf("loadProxyRestoreRecord failed: rec=%v exists=%v err=%v", rec, exists, err)
+	}
+	if rec.Mode != ProxyModePAC || rec.SelfProxy != "127.0.0.1:9900" || rec.SelfPAC != pacURL {
+		t.Fatalf("expected updated PAC metadata in backup, got Mode=%q SelfProxy=%q SelfPAC=%q", rec.Mode, rec.SelfProxy, rec.SelfPAC)
+	}
+	loaded, ok := sp.loadBackupLocked()
+	if !ok {
+		t.Fatal("expected valid darwin backup payload")
+	}
+	if loaded.states["Wi-Fi"].Web.Port != 7890 || !loaded.states["Wi-Fi"].Web.Enabled {
+		t.Fatalf("Wi-Fi baseline must remain Clash 7890, got: %+v", loaded.states["Wi-Fi"])
+	}
+	if _, hasLAN := loaded.states["USB LAN"]; !hasLAN {
+		t.Fatalf("expected newly active USB LAN to be merged into proxy_restore.json, got: %+v", loaded.states)
+	}
+
+	// 3. Simulate crash -> fresh SystemProxy recovers BOTH Wi-Fi (Clash 7890) and USB LAN (PAC off, corp.internal).
+	spCrash := NewSystemProxyWithBackupPath(backupPath)
+	recovered, err := spCrash.RecoverStaleProxy("127.0.0.1:9900")
+	if err != nil || !recovered {
+		t.Fatalf("RecoverStaleProxy = (%v, %v), want (true, nil)", recovered, err)
+	}
+	if env.states["Wi-Fi"].Web.Port != 7890 || !env.states["Wi-Fi"].Web.Enabled || env.states["Wi-Fi"].AutoProxyURL.Enabled {
+		t.Fatalf("expected Wi-Fi restored to Clash 7890 with PAC off, got: %+v", env.states["Wi-Fi"])
+	}
+	if env.states["USB LAN"].AutoProxyURL.Enabled || !containsArg(env.states["USB LAN"].BypassDomains, "corp.internal") {
+		t.Fatalf("expected USB LAN restored to PAC off with corp.internal, got: %+v", env.states["USB LAN"])
+	}
+	if proxyRestoreExists(backupPath) {
+		t.Fatal("expected backup file removed after recovery")
+	}
+}
+
+func TestDarwinModeSwitchFailureRestoresPreviousBackup(t *testing.T) {
+	env := &fakeDarwinNetEnv{
+		allServices: []string{"Wi-Fi"},
+		activeIface: "en0",
+		deviceOrder: map[string]string{"Wi-Fi": "en0"},
+		states: map[string]proxyServiceState{
+			"Wi-Fi": {
+				Service: "Wi-Fi",
+				Web:     proxyEndpointState{Enabled: true, Server: "127.0.0.1", Port: 7890},
+				Secure:  proxyEndpointState{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			},
+		},
+	}
+	env.install(t)
+
+	backupPath := filepath.Join(t.TempDir(), "proxy_restore.json")
+	sp := NewSystemProxyWithBackupPath(backupPath)
+	if err := sp.Enable("127.0.0.1:8899"); err != nil {
+		t.Fatalf("Enable failed: %v", err)
+	}
+
+	// Fail the subsequent mode switch to PAC.
+	env.failPrivErr = errors.New("user canceled")
+	if err := sp.EnablePAC("http://127.0.0.1:9900/proxy.pac"); err == nil {
+		t.Fatal("expected EnablePAC to fail")
+	}
+
+	// Previous valid backup on disk must be intact so crash recovery still targets 127.0.0.1:8899.
+	rec, exists, err := loadProxyRestoreRecord(backupPath)
+	if err != nil || !exists || rec == nil {
+		t.Fatalf("expected previous backup preserved after failed mode switch, got rec=%v exists=%v err=%v", rec, exists, err)
+	}
+	if rec.Mode != ProxyModeGlobal || rec.SelfProxy != "127.0.0.1:8899" || rec.SelfPAC != "" {
+		t.Fatalf("expected previous backup metadata restored, got Mode=%q SelfProxy=%q SelfPAC=%q", rec.Mode, rec.SelfProxy, rec.SelfPAC)
+	}
+}
+
+func TestDarwinRetryEnableAfterFailedDisablePreservesDiskBaseline(t *testing.T) {
+	env := &fakeDarwinNetEnv{
+		allServices: []string{"Wi-Fi"},
+		activeIface: "en0",
+		deviceOrder: map[string]string{"Wi-Fi": "en0"},
+		states: map[string]proxyServiceState{
+			"Wi-Fi": {
+				Service: "Wi-Fi",
+				Web:     proxyEndpointState{Enabled: true, Server: "127.0.0.1", Port: 7890},
+				Secure:  proxyEndpointState{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			},
+		},
+	}
+	env.install(t)
+
+	backupPath := filepath.Join(t.TempDir(), "proxy_restore.json")
+	sp1 := NewSystemProxyWithBackupPath(backupPath)
+	if err := sp1.Enable("127.0.0.1:8899"); err != nil {
+		t.Fatalf("sp1.Enable failed: %v", err)
+	}
+
+	// Simulate fresh instance after failed Disable (empty in-memory originalStates, valid disk backup).
+	sp2 := NewSystemProxyWithBackupPath(backupPath)
+	if err := sp2.Enable("127.0.0.1:9900"); err != nil {
+		t.Fatalf("sp2.Enable failed: %v", err)
+	}
+
+	rec, exists, err := loadProxyRestoreRecord(backupPath)
+	if err != nil || !exists || rec == nil {
+		t.Fatalf("loadProxyRestoreRecord failed: %v %v %v", rec, exists, err)
+	}
+	if rec.SelfProxy != "127.0.0.1:9900" {
+		t.Fatalf("SelfProxy = %q, want 127.0.0.1:9900", rec.SelfProxy)
+	}
+
+	if err := sp2.Disable(); err != nil {
+		t.Fatalf("sp2.Disable failed: %v", err)
+	}
+	if env.states["Wi-Fi"].Web.Port != 7890 || !env.states["Wi-Fi"].Web.Enabled {
+		t.Fatalf("expected original Clash 7890 baseline restored, got: %+v", env.states["Wi-Fi"])
+	}
+}
+
+func TestDarwinCorruptedBackupIsOverwrittenOnEnableAndRecoveredOnStartup(t *testing.T) {
+	env := &fakeDarwinNetEnv{
+		allServices: []string{"Wi-Fi"},
+		activeIface: "en0",
+		deviceOrder: map[string]string{"Wi-Fi": "en0"},
+		states: map[string]proxyServiceState{
+			"Wi-Fi": {
+				Service: "Wi-Fi",
+				Web:     proxyEndpointState{Enabled: true, Server: "127.0.0.1", Port: 7890},
+				Secure:  proxyEndpointState{Enabled: true, Server: "127.0.0.1", Port: 7890},
+			},
+		},
+	}
+	env.install(t)
+
+	backupPath := filepath.Join(t.TempDir(), "proxy_restore.json")
+	if err := os.WriteFile(backupPath, []byte("{corrupted json!!!"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := NewSystemProxyWithBackupPath(backupPath)
+	if err := sp.Enable("127.0.0.1:8899"); err != nil {
+		t.Fatalf("Enable with corrupted backup failed: %v", err)
+	}
+
+	// Corrupted file must have been overwritten with a valid backup containing Clash 7890.
+	rec, exists, err := loadProxyRestoreRecord(backupPath)
+	if err != nil || !exists || rec == nil {
+		t.Fatalf("expected corrupted backup to be overwritten with valid record, got rec=%v exists=%v err=%v", rec, exists, err)
+	}
+	loaded, ok := sp.loadBackupLocked()
+	if !ok || loaded.states["Wi-Fi"].Web.Port != 7890 {
+		t.Fatalf("expected fresh snapshot with Clash 7890 in backup, got ok=%v states=%+v", ok, loaded.states)
+	}
+
+	// Now corrupt the backup again while OS points at EasyDownload 127.0.0.1:8899,
+	// and verify RecoverStaleProxy cleans up the corrupt file and turns off stale self proxy.
+	if err := os.WriteFile(backupPath, []byte("not-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sp2 := NewSystemProxyWithBackupPath(backupPath)
+	recovered, err := sp2.RecoverStaleProxy("127.0.0.1:8899")
+	if err != nil || !recovered {
+		t.Fatalf("RecoverStaleProxy with corrupted backup = (%v, %v), want (true, nil)", recovered, err)
+	}
+	if env.states["Wi-Fi"].Web.Enabled || env.states["Wi-Fi"].Secure.Enabled {
+		t.Fatalf("expected stale EasyDownload proxy to be disabled, got: %+v", env.states["Wi-Fi"])
+	}
+	if proxyRestoreExists(backupPath) {
+		t.Fatal("expected corrupted backup file to be removed")
 	}
 }
 

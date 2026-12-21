@@ -260,6 +260,45 @@ func (ps *ProxyServer) IncrementLiveSkipped() {
 	ps.liveSkippedCount.Add(1)
 }
 
+// RedactProxyURL returns a log- and UI-safe representation of a proxy URL with
+// any embedded userinfo password redacted. Empty, schemeless, or malformed
+// inputs are handled safely without ever exposing credentials.
+func RedactProxyURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		if u, err := url.Parse(trimmed); err == nil && u != nil && u.Scheme != "" {
+			return u.Redacted()
+		}
+	} else {
+		if u, err := url.Parse("http://" + trimmed); err == nil && u != nil && u.Host != "" {
+			return strings.TrimPrefix(u.Redacted(), "http://")
+		}
+	}
+
+	// Fallback for malformed inputs: strip everything before the last '@' in the
+	// authority segment so passwords containing special characters never leak.
+	schemePrefix := ""
+	rest := trimmed
+	if idx := strings.Index(rest, "://"); idx >= 0 {
+		schemePrefix = rest[:idx+3]
+		rest = rest[idx+3:]
+	}
+	authEnd := strings.IndexAny(rest, "/?#")
+	authority := rest
+	suffix := ""
+	if authEnd >= 0 {
+		authority = rest[:authEnd]
+		suffix = rest[authEnd:]
+	}
+	if atIdx := strings.LastIndex(authority, "@"); atIdx >= 0 {
+		return schemePrefix + "xxxxx@" + authority[atIdx+1:] + suffix
+	}
+	return "<invalid-proxy-url>"
+}
+
 // Diagnostics returns a snapshot of the proxy's current state and session counters.
 func (ps *ProxyServer) Diagnostics() ProxyDiagnostics {
 	ps.mu.RLock()
@@ -269,8 +308,8 @@ func (ps *ProxyServer) Diagnostics() ProxyDiagnostics {
 		mode = ProxyModeGlobal
 	}
 	port := ps.effectiveListenPortLocked()
-	effectiveUpstream := ps.effectiveUpstreamLocked()
-	autoUpstream := ps.autoUpstreamProxy
+	effectiveUpstream := RedactProxyURL(ps.effectiveUpstreamLocked())
+	autoUpstream := RedactProxyURL(ps.autoUpstreamProxy)
 	lastPingAt := ps.lastPingAt
 	ps.mu.RUnlock()
 
@@ -349,7 +388,7 @@ func (ps *ProxyServer) setupTransport() {
 	// allowing runtime changes without swapping ps.proxy.Tr while requests are in flight.
 	transport.Proxy = ps.upstreamProxyForRequest
 	if eff := ps.effectiveUpstreamLocked(); eff != "" {
-		logger.Info("Using upstream proxy: %s", eff)
+		logger.Info("Using upstream proxy: %s", RedactProxyURL(eff))
 	}
 
 	if oldTransport := ps.proxy.Tr; oldTransport != nil {
@@ -387,11 +426,16 @@ func (ps *ProxyServer) resolveUpstreamProxyForTarget(targetHost string) (*url.UR
 
 	parsed, err := url.Parse(proxyURL)
 	if err != nil {
-		logger.Error("Invalid upstream proxy URL: %v", err)
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			logger.Error("Invalid upstream proxy URL %q: %v", RedactProxyURL(proxyURL), urlErr.Err)
+		} else {
+			logger.Error("Invalid upstream proxy URL %q", RedactProxyURL(proxyURL))
+		}
 		return nil, nil
 	}
 	if isSelfProxyTarget(parsed, listenPort) {
-		logger.Warn("Ignoring self-referencing upstream proxy %q on port %d", proxyURL, listenPort)
+		logger.Warn("Ignoring self-referencing upstream proxy %q on port %d", RedactProxyURL(proxyURL), listenPort)
 		return nil, nil
 	}
 	return parsed, nil
@@ -612,8 +656,57 @@ func (ps *ProxyServer) handleNonProxyRequest(w http.ResponseWriter, r *http.Requ
 	http.Error(w, "This is a proxy server. Does not respond to non-proxy requests.", http.StatusNotFound)
 }
 
+func pacUpstreamDirective(upstreamRaw string, listenPort int) string {
+	trimmed := strings.TrimSpace(upstreamRaw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed == nil {
+		return ""
+	}
+	if isSelfProxyTarget(parsed, listenPort) {
+		return ""
+	}
+
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	var keyword, defaultPort string
+	switch scheme {
+	case "http":
+		keyword = "PROXY"
+		defaultPort = "80"
+	case "https":
+		keyword = "PROXY"
+		defaultPort = "443"
+	case "socks5", "socks5h":
+		keyword = "SOCKS5"
+		defaultPort = "1080"
+	default:
+		return ""
+	}
+
+	host := strings.TrimSpace(parsed.Hostname())
+	if host == "" || strings.ContainsAny(host, " \t\r\n;\"'\\") {
+		return ""
+	}
+	portText := strings.TrimSpace(parsed.Port())
+	if portText == "" {
+		portText = defaultPort
+	}
+	portNum, err := strconv.Atoi(portText)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return ""
+	}
+
+	return fmt.Sprintf("%s %s; DIRECT", keyword, net.JoinHostPort(host, strconv.Itoa(portNum)))
+}
+
 func (ps *ProxyServer) buildPACScript() string {
-	port := ps.effectiveListenPort()
+	ps.mu.RLock()
+	port := ps.effectiveListenPortLocked()
+	upstreamRaw := strings.TrimSpace(ps.effectiveUpstreamLocked())
+	ps.mu.RUnlock()
+
 	domains := MITMDomains()
 	conditions := make([]string, 0, len(domains))
 	for _, domain := range domains {
@@ -621,14 +714,40 @@ func (ps *ProxyServer) buildPACScript() string {
 		quotedDot := strconv.Quote("." + domain)
 		conditions = append(conditions, fmt.Sprintf("host === %s || dnsDomainIs(host, %s)", quoted, quotedDot))
 	}
-	return fmt.Sprintf(`function FindProxyForURL(url, host) {
-  host = (host || "").toLowerCase();
+
+	fallback := pacUpstreamDirective(upstreamRaw, port)
+	if fallback == "" {
+		return fmt.Sprintf(`function FindProxyForURL(url, host) {
+  host = (host || "").toLowerCase().replace(/\.$/, "");
   if (%s) {
     return "PROXY 127.0.0.1:%d";
   }
   return "DIRECT";
 }
 `, strings.Join(conditions, " ||\n      "), port)
+	}
+
+	return fmt.Sprintf(`function FindProxyForURL(url, host) {
+  host = (host || "").toLowerCase().replace(/\.$/, "");
+  if (%s) {
+    return "PROXY 127.0.0.1:%d";
+  }
+  var bareHost = host.replace(/^\[|\]$/g, "");
+  if ((bareHost.indexOf(":") === -1 && isPlainHostName(bareHost)) ||
+      bareHost === "localhost" ||
+      dnsDomainIs(bareHost, ".localhost") ||
+      dnsDomainIs(bareHost, ".local") ||
+      bareHost === "::1" ||
+      bareHost === "::" ||
+      bareHost === "0.0.0.0" ||
+      /^(127|10)\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bareHost) ||
+      /^(192\.168|169\.254|172\.(1[6-9]|2\d|3[0-1]))\.\d{1,3}\.\d{1,3}$/.test(bareHost) ||
+      /^(fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}):/.test(bareHost)) {
+    return "DIRECT";
+  }
+  return %s;
+}
+`, strings.Join(conditions, " ||\n      "), port, strconv.Quote(fallback))
 }
 
 // MITMDomains returns the list of domains that should have MITM enabled.
@@ -1022,6 +1141,14 @@ func (ps *ProxyServer) handleWeChatJSResponse(resp *http.Response, ctx *goproxy.
 	basePath := strings.Split(requestPath, "?")[0]
 	if ps.debug.Load() {
 		logger.Info("[proxy-debug] RESP js %s status=%d enc=%q ct=%q", requestPath, resp.StatusCode, resp.Header.Get("Content-Encoding"), resp.Header.Get("Content-Type"))
+	}
+
+	// Never alter WeChat's WASM video decoder loader bundle.
+	if strings.Contains(strings.ToLower(basePath), "wasm_video_decode") {
+		if ps.debug.Load() {
+			logger.Info("[proxy-debug] SKIP js (wasm_video_decode): %s", requestPath)
+		}
+		return resp
 	}
 
 	contentType := resp.Header.Get("Content-Type")

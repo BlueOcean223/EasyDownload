@@ -130,41 +130,52 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 		return fmt.Errorf("no active macOS network services found")
 	}
 
-	// Refuse to overwrite an existing durable backup: if in-memory state is empty
-	// and a backup file already exists on disk, load it instead of re-snapshotting.
-	createdBackup := false
-	if len(sp.originalStates) == 0 {
-		if loaded, ok := sp.loadBackupLocked(); ok && len(loaded.states) > 0 {
-			sp.originalStates = loaded.states
+	prevRec, loadedBackup, backupExists, loadErr := sp.loadBackupRecordLocked()
+	hadValidBackup := backupExists && loadErr == nil && len(loadedBackup.states) > 0
+	if backupExists && loadErr != nil {
+		logger.Warn("Corrupted macOS proxy restore backup at %s (%v); overwriting with fresh snapshot", sp.backupPath, loadErr)
+	}
+
+	var baseStates map[string]proxyServiceState
+	switch {
+	case len(sp.originalStates) > 0:
+		baseStates = cloneDarwinServiceStates(sp.originalStates)
+	case hadValidBackup:
+		baseStates = cloneDarwinServiceStates(loadedBackup.states)
+	default:
+		baseStates = make(map[string]proxyServiceState, len(services))
+	}
+
+	prevSelfProxy := sp.currentProxy
+	prevSelfPAC := sp.currentPACURL
+	if hadValidBackup {
+		if prevSelfProxy == "" {
+			prevSelfProxy = loadedBackup.selfProxy
+		}
+		if prevSelfPAC == "" {
+			prevSelfPAC = loadedBackup.selfPAC
 		}
 	}
 
-	captureOriginal := len(sp.originalStates) == 0
-	states := make(map[string]proxyServiceState, len(services))
-	extraStates := make(map[string]proxyServiceState)
 	commands := make([][]string, 0, len(services)*6)
 	targetedCount := 0
 
 	for _, service := range services {
 		var existingBypass []string
-		if captureOriginal {
+		if prev, ok := baseStates[service]; ok {
+			existingBypass = prev.BypassDomains
+		} else {
 			state, readErr := readDarwinProxyState(service)
 			if readErr != nil {
 				logger.Warn("Skipping macOS network service %q while reading proxy state: %v", service, readErr)
 				continue
 			}
 			sanitized := sanitizeDarwinServiceState(state, normalizedAddr, "")
-			states[service] = sanitized
+			if prevSelfProxy != "" || prevSelfPAC != "" {
+				sanitized = sanitizeDarwinServiceState(sanitized, prevSelfProxy, prevSelfPAC)
+			}
+			baseStates[service] = sanitized
 			existingBypass = sanitized.BypassDomains
-		} else if prev, ok := sp.originalStates[service]; ok {
-			existingBypass = prev.BypassDomains
-		} else if state, readErr := readDarwinProxyState(service); readErr == nil {
-			sanitized := sanitizeDarwinServiceState(state, normalizedAddr, "")
-			extraStates[service] = sanitized
-			existingBypass = sanitized.BypassDomains
-		} else {
-			logger.Warn("Skipping macOS network service %q while reading proxy state: %v", service, readErr)
-			continue
 		}
 
 		bypassCmd := []string{"/usr/sbin/networksetup", "-setproxybypassdomains", service}
@@ -185,28 +196,27 @@ func (sp *SystemProxy) Enable(proxyAddress string) error {
 		return fmt.Errorf("failed to read proxy state for any active macOS network service")
 	}
 
-	if captureOriginal && !proxyRestoreExists(sp.backupPath) {
-		if saveErr := sp.saveBackupLocked(ProxyModeGlobal, normalizedAddr, "", states); saveErr != nil {
+	wroteBackup := false
+	if sp.backupPath != "" {
+		if saveErr := sp.saveBackupLocked(ProxyModeGlobal, normalizedAddr, "", baseStates); saveErr != nil {
 			logger.Warn("Failed to persist macOS proxy restore backup: %v", saveErr)
-		} else if sp.backupPath != "" {
-			createdBackup = true
+		} else {
+			wroteBackup = true
 		}
 	}
 
 	if err := darwinRunPrivilegedCommands(commands...); err != nil {
-		if createdBackup {
-			_ = clearProxyRestoreRecord(sp.backupPath)
+		if wroteBackup {
+			if hadValidBackup && prevRec != nil {
+				_ = saveProxyRestoreRecord(sp.backupPath, *prevRec)
+			} else {
+				_ = clearProxyRestoreRecord(sp.backupPath)
+			}
 		}
 		return err
 	}
 
-	if captureOriginal {
-		sp.originalStates = states
-	} else {
-		for svc, st := range extraStates {
-			sp.originalStates[svc] = st
-		}
-	}
+	sp.originalStates = baseStates
 	sp.currentProxy = normalizedAddr
 	sp.currentPACURL = ""
 	return nil
@@ -232,34 +242,48 @@ func (sp *SystemProxy) EnablePAC(pacURL string) error {
 		return fmt.Errorf("no active macOS network services found")
 	}
 
-	createdBackup := false
-	if len(sp.originalStates) == 0 {
-		if loaded, ok := sp.loadBackupLocked(); ok && len(loaded.states) > 0 {
-			sp.originalStates = loaded.states
+	prevRec, loadedBackup, backupExists, loadErr := sp.loadBackupRecordLocked()
+	hadValidBackup := backupExists && loadErr == nil && len(loadedBackup.states) > 0
+	if backupExists && loadErr != nil {
+		logger.Warn("Corrupted macOS proxy restore backup at %s (%v); overwriting with fresh snapshot", sp.backupPath, loadErr)
+	}
+
+	var baseStates map[string]proxyServiceState
+	switch {
+	case len(sp.originalStates) > 0:
+		baseStates = cloneDarwinServiceStates(sp.originalStates)
+	case hadValidBackup:
+		baseStates = cloneDarwinServiceStates(loadedBackup.states)
+	default:
+		baseStates = make(map[string]proxyServiceState, len(services))
+	}
+
+	prevSelfProxy := sp.currentProxy
+	prevSelfPAC := sp.currentPACURL
+	if hadValidBackup {
+		if prevSelfProxy == "" {
+			prevSelfProxy = loadedBackup.selfProxy
+		}
+		if prevSelfPAC == "" {
+			prevSelfPAC = loadedBackup.selfPAC
 		}
 	}
 
-	captureOriginal := len(sp.originalStates) == 0
-	states := make(map[string]proxyServiceState, len(services))
-	extraStates := make(map[string]proxyServiceState)
 	commands := make([][]string, 0, len(services)*6)
 	targetedCount := 0
 
 	for _, service := range services {
-		if captureOriginal {
+		if _, ok := baseStates[service]; !ok {
 			state, readErr := readDarwinProxyState(service)
 			if readErr != nil {
 				logger.Warn("Skipping macOS network service %q while reading proxy state: %v", service, readErr)
 				continue
 			}
-			states[service] = sanitizeDarwinServiceState(state, selfProxyAddr, validatedPAC)
-		} else if _, ok := sp.originalStates[service]; !ok {
-			state, readErr := readDarwinProxyState(service)
-			if readErr != nil {
-				logger.Warn("Skipping macOS network service %q while reading proxy state: %v", service, readErr)
-				continue
+			sanitized := sanitizeDarwinServiceState(state, selfProxyAddr, validatedPAC)
+			if prevSelfProxy != "" || prevSelfPAC != "" {
+				sanitized = sanitizeDarwinServiceState(sanitized, prevSelfProxy, prevSelfPAC)
 			}
-			extraStates[service] = sanitizeDarwinServiceState(state, selfProxyAddr, validatedPAC)
+			baseStates[service] = sanitized
 		}
 
 		commands = append(commands,
@@ -277,28 +301,27 @@ func (sp *SystemProxy) EnablePAC(pacURL string) error {
 		return fmt.Errorf("failed to read proxy state for any active macOS network service")
 	}
 
-	if captureOriginal && !proxyRestoreExists(sp.backupPath) {
-		if saveErr := sp.saveBackupLocked(ProxyModePAC, selfProxyAddr, validatedPAC, states); saveErr != nil {
+	wroteBackup := false
+	if sp.backupPath != "" {
+		if saveErr := sp.saveBackupLocked(ProxyModePAC, selfProxyAddr, validatedPAC, baseStates); saveErr != nil {
 			logger.Warn("Failed to persist macOS PAC proxy restore backup: %v", saveErr)
-		} else if sp.backupPath != "" {
-			createdBackup = true
+		} else {
+			wroteBackup = true
 		}
 	}
 
 	if err := darwinRunPrivilegedCommands(commands...); err != nil {
-		if createdBackup {
-			_ = clearProxyRestoreRecord(sp.backupPath)
+		if wroteBackup {
+			if hadValidBackup && prevRec != nil {
+				_ = saveProxyRestoreRecord(sp.backupPath, *prevRec)
+			} else {
+				_ = clearProxyRestoreRecord(sp.backupPath)
+			}
 		}
 		return err
 	}
 
-	if captureOriginal {
-		sp.originalStates = states
-	} else {
-		for svc, st := range extraStates {
-			sp.originalStates[svc] = st
-		}
-	}
+	sp.originalStates = baseStates
 	sp.currentProxy = selfProxyAddr
 	sp.currentPACURL = validatedPAC
 	return nil
@@ -456,7 +479,11 @@ func (sp *SystemProxy) RecoverStaleProxy(selfProxyAddr string) (bool, error) {
 	selfProxyAddr = strings.TrimSpace(selfProxyAddr)
 
 	// Case 1: Durable restore backup exists on disk.
-	if loaded, ok := sp.loadBackupLocked(); ok && len(loaded.states) > 0 {
+	_, loaded, backupExists, loadErr := sp.loadBackupRecordLocked()
+	if backupExists && loadErr != nil {
+		logger.Warn("Corrupted macOS proxy restore backup at %s (%v); removing and falling back to direct stale proxy check", sp.backupPath, loadErr)
+		_ = clearProxyRestoreRecord(sp.backupPath)
+	} else if backupExists && loadErr == nil && len(loaded.states) > 0 {
 		targetProxy := loaded.selfProxy
 		if targetProxy == "" {
 			targetProxy = selfProxyAddr
@@ -555,23 +582,48 @@ func (sp *SystemProxy) saveBackupLocked(mode, selfProxy, selfPAC string, states 
 	})
 }
 
-func (sp *SystemProxy) loadBackupLocked() (loadedDarwinBackup, bool) {
+func (sp *SystemProxy) loadBackupRecordLocked() (*proxyRestoreRecord, loadedDarwinBackup, bool, error) {
 	if sp.backupPath == "" {
-		return loadedDarwinBackup{}, false
+		return nil, loadedDarwinBackup{}, false, nil
 	}
 	rec, exists, err := loadProxyRestoreRecord(sp.backupPath)
-	if err != nil || !exists || rec == nil {
-		return loadedDarwinBackup{}, false
+	if err != nil {
+		return nil, loadedDarwinBackup{}, exists, err
+	}
+	if !exists || rec == nil {
+		return nil, loadedDarwinBackup{}, false, nil
 	}
 	var payload darwinProxyRestorePayload
-	if err := json.Unmarshal(rec.State, &payload); err != nil || len(payload.Services) == 0 {
-		return loadedDarwinBackup{}, false
+	if err := json.Unmarshal(rec.State, &payload); err != nil {
+		return nil, loadedDarwinBackup{}, true, fmt.Errorf("parse darwin proxy restore state: %w", err)
 	}
-	return loadedDarwinBackup{
+	if len(payload.Services) == 0 {
+		return nil, loadedDarwinBackup{}, true, fmt.Errorf("darwin proxy restore state contains no services")
+	}
+	return rec, loadedDarwinBackup{
 		selfProxy: rec.SelfProxy,
 		selfPAC:   rec.SelfPAC,
 		states:    payload.Services,
-	}, true
+	}, true, nil
+}
+
+func (sp *SystemProxy) loadBackupLocked() (loadedDarwinBackup, bool) {
+	_, loaded, exists, err := sp.loadBackupRecordLocked()
+	if err != nil || !exists {
+		return loadedDarwinBackup{}, false
+	}
+	return loaded, true
+}
+
+func cloneDarwinServiceStates(src map[string]proxyServiceState) map[string]proxyServiceState {
+	dst := make(map[string]proxyServiceState, len(src))
+	for k, v := range src {
+		if len(v.BypassDomains) > 0 {
+			v.BypassDomains = append([]string(nil), v.BypassDomains...)
+		}
+		dst[k] = v
+	}
+	return dst
 }
 
 func endpointAddr(ep proxyEndpointState) string {

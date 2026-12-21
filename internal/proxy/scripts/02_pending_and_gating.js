@@ -431,7 +431,7 @@
   }
   setInterval(__ed_cleanupPending, 10000);
 
-  function __ed_enqueuePending(key, payload) {
+  function __ed_enqueuePending(key, payload, forceRepublish) {
     if (!key) return;
     try {
       if (!window.__ed_pendingVideos__) window.__ed_pendingVideos__ = new Map();
@@ -439,7 +439,7 @@
       window.__ed_pendingVideos__.set(key, {
         info: payload,
         captureTs: __ed_now(),
-        presented: !!prev.presented
+        presented: forceRepublish ? false : !!prev.presented
       });
     } catch (e) {}
   }

@@ -102,17 +102,27 @@ func buildDarwinCertTrustCommand(certPath string) []string {
 }
 
 // verifyCertSSLChainLocked signs a short-lived 7-day leaf certificate for
-// channels.weixin.qq.com and validates it against macOS SSL trust policy,
-// falling back to basic CA trust verification if leaf generation/SSL check fails.
-func (cm *CertManager) verifyCertSSLChainLocked() bool {
+// channels.weixin.qq.com and validates it against macOS SSL trust policy.
+// It only falls back to basic CA trust verification if generating or writing
+// the ephemeral leaf itself fails unexpectedly; an explicit SSL verification
+// failure is always surfaced as an error.
+func (cm *CertManager) verifyCertSSLChainLocked() error {
+	fallbackBasic := func(stage string, cause error) error {
+		logger.Warn("Falling back to basic CA trust verification (%s failed): %v", stage, cause)
+		if cm.isCertInstalledLocked() {
+			return nil
+		}
+		return fmt.Errorf("证书已写入但系统信任校验未通过，请在钥匙串访问中确认已信任 EasyDownload Root CA")
+	}
+
 	caCert, caKey, err := cm.loadCACertLocked()
 	if err != nil {
-		return cm.isCertInstalledLocked()
+		return fallbackBasic("load CA cert", err)
 	}
 
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return cm.isCertInstalledLocked()
+		return fallbackBasic("generate ephemeral leaf key", err)
 	}
 
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
@@ -139,12 +149,12 @@ func (cm *CertManager) verifyCertSSLChainLocked() bool {
 
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
 	if err != nil {
-		return cm.isCertInstalledLocked()
+		return fallbackBasic("create ephemeral leaf cert", err)
 	}
 
 	tmpFile, err := os.CreateTemp("", "easydownload-verify-leaf-*.crt")
 	if err != nil {
-		return cm.isCertInstalledLocked()
+		return fallbackBasic("create temp leaf file", err)
 	}
 	tmpPath := tmpFile.Name()
 	defer func() {
@@ -154,10 +164,10 @@ func (cm *CertManager) verifyCertSSLChainLocked() bool {
 	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
 	if _, err := tmpFile.Write(leafPEM); err != nil {
 		_ = tmpFile.Close()
-		return cm.isCertInstalledLocked()
+		return fallbackBasic("write temp leaf file", err)
 	}
 	if err := tmpFile.Close(); err != nil {
-		return cm.isCertInstalledLocked()
+		return fallbackBasic("close temp leaf file", err)
 	}
 
 	_, err = darwinRunCommand(
@@ -169,11 +179,11 @@ func (cm *CertManager) verifyCertSSLChainLocked() bool {
 		"-L",
 		"-q",
 	)
-	if err == nil {
-		return true
+	if err != nil {
+		return fmt.Errorf("证书已写入但 SSL 信任链校验未通过，请在钥匙串访问中将 EasyDownload Root CA 的 SSL 信任设为“始终信任”: %w", err)
 	}
 
-	return cm.isCertInstalledLocked()
+	return nil
 }
 
 // InstallCert installs the CA certificate into the macOS User trust domain
@@ -206,8 +216,8 @@ func (cm *CertManager) InstallCert() error {
 			return fmt.Errorf("安装 CA 证书到用户钥匙串失败: %w", err)
 		}
 
-		if !cm.verifyCertSSLChainLocked() {
-			return fmt.Errorf("证书已写入但系统信任校验未通过，请在钥匙串访问中确认已信任 EasyDownload Root CA")
+		if err := cm.verifyCertSSLChainLocked(); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -255,8 +265,8 @@ func (cm *CertManager) InstallCert() error {
 		return fmt.Errorf("设置系统证书信任失败: %w", err)
 	}
 
-	if !cm.verifyCertSSLChainLocked() {
-		return fmt.Errorf("证书已写入但系统信任校验未通过，请在钥匙串访问中确认已信任 EasyDownload Root CA")
+	if err := cm.verifyCertSSLChainLocked(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -271,7 +281,10 @@ func (cm *CertManager) UninstallCert() error {
 	localCert, localErr := cm.loadCertificate()
 	hasLocalCert := localErr == nil && localCert != nil
 	localCN := easyDownloadCACommonName
+	localSHA1 := ""
 	if hasLocalCert {
+		sum := sha1.Sum(localCert.Raw)
+		localSHA1 = strings.ToUpper(hex.EncodeToString(sum[:]))
 		if cn := strings.TrimSpace(localCert.Subject.CommonName); cn != "" {
 			localCN = cn
 		}
@@ -296,7 +309,7 @@ func (cm *CertManager) UninstallCert() error {
 
 	// 1. Clean User domain directly (no osascript).
 	if userHasTrust {
-		if err := removeDarwinTrustCerts(false, hasLocalCert, cm.CertPath, loginKeychain, localCN); err != nil {
+		if err := removeDarwinTrustCerts(false, hasLocalCert, localSHA1, cm.CertPath, loginKeychain, localCN); err != nil {
 			if isDarwinUserCanceledError(err) {
 				return fmt.Errorf(darwinUserCanceledErrText)
 			}
@@ -320,7 +333,7 @@ func (cm *CertManager) UninstallCert() error {
 	// 2. Clean legacy / orphan System domain.
 	// Step 2a: ALWAYS run remove-trusted-cert -d directly in the GUI session (NEVER in osascript).
 	if adminHasTrust {
-		if err := removeDarwinTrustCerts(true, hasLocalCert, cm.CertPath, darwinSystemKeychainPath, localCN); err != nil {
+		if err := removeDarwinTrustCerts(true, hasLocalCert, localSHA1, cm.CertPath, darwinSystemKeychainPath, localCN); err != nil {
 			if isDarwinUserCanceledError(err) {
 				return fmt.Errorf(darwinUserCanceledErrText)
 			}
@@ -350,7 +363,7 @@ func (cm *CertManager) UninstallCert() error {
 	return nil
 }
 
-func removeDarwinTrustCerts(adminDomain, hasLocalCert bool, certPath, keychainPath, commonName string) error {
+func removeDarwinTrustCerts(adminDomain, hasLocalCert bool, localSHA1, certPath, keychainPath, commonName string) error {
 	runRemove := func(path string) error {
 		args := []string{"remove-trusted-cert"}
 		if adminDomain {
@@ -361,40 +374,93 @@ func removeDarwinTrustCerts(adminDomain, hasLocalCert bool, certPath, keychainPa
 		return err
 	}
 
-	if hasLocalCert {
-		return runRemove(certPath)
+	searchCNs := []string{easyDownloadCACommonName}
+	if commonName != "" && commonName != easyDownloadCACommonName {
+		searchCNs = append(searchCNs, commonName)
 	}
 
-	// Local ca.crt is missing: export matching certs from the keychain into temp files
-	// so `security remove-trusted-cert` can still remove their trust entries cleanly.
-	pemOutput, err := darwinRunCommand(
-		"/usr/bin/security",
-		"find-certificate",
-		"-a",
-		"-c", commonName,
-		"-p",
-		keychainPath,
-	)
-	if err != nil || strings.TrimSpace(pemOutput) == "" {
-		return nil
+	// Always export matching certificates from the keychain so orphaned or
+	// previously generated CA certs whose SHA-1 differs from local ca.crt
+	// also have their trust settings removed cleanly.
+	type exportedCert struct {
+		sha1  string
+		block *pem.Block
 	}
-
-	rest := []byte(pemOutput)
-	for {
-		block, remaining := pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		rest = remaining
-		if block.Type != "CERTIFICATE" {
+	seenSHA1 := make(map[string]struct{})
+	var exported []exportedCert
+	for _, cn := range searchCNs {
+		pemOutput, err := darwinRunCommand(
+			"/usr/bin/security",
+			"find-certificate",
+			"-a",
+			"-c", cn,
+			"-p",
+			keychainPath,
+		)
+		if err != nil || strings.TrimSpace(pemOutput) == "" {
 			continue
 		}
+		rest := []byte(pemOutput)
+		for {
+			block, remaining := pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			rest = remaining
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			sum := sha1.Sum(block.Bytes)
+			sha1Hex := strings.ToUpper(hex.EncodeToString(sum[:]))
+			if _, dup := seenSHA1[sha1Hex]; dup {
+				continue
+			}
+			seenSHA1[sha1Hex] = struct{}{}
+			exported = append(exported, exportedCert{sha1: sha1Hex, block: block})
+		}
+	}
+
+	succeeded := 0
+	triedLocal := false
+	var firstErr error
+	var notFoundErr error
+
+	recordResult := func(err error) bool {
+		if err == nil {
+			succeeded++
+			return false
+		}
+		if isDarwinUserCanceledError(err) {
+			firstErr = err
+			return true
+		}
+		if isDarwinTrustSettingNotFoundError(err) {
+			if notFoundErr == nil {
+				notFoundErr = err
+			}
+			return false
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		return false
+	}
+
+	for _, cert := range exported {
+		if hasLocalCert && localSHA1 != "" && cert.sha1 == localSHA1 {
+			triedLocal = true
+			if recordResult(runRemove(certPath)) {
+				return firstErr
+			}
+			continue
+		}
+
 		tmp, tmpErr := os.CreateTemp("", "easydownload-remove-trust-*.crt")
 		if tmpErr != nil {
 			return tmpErr
 		}
 		tmpPath := tmp.Name()
-		_, wErr := tmp.Write(pem.EncodeToMemory(block))
+		_, wErr := tmp.Write(pem.EncodeToMemory(cert.block))
 		cErr := tmp.Close()
 		if wErr != nil {
 			_ = os.Remove(tmpPath)
@@ -406,11 +472,39 @@ func removeDarwinTrustCerts(adminDomain, hasLocalCert bool, certPath, keychainPa
 		}
 		rmErr := runRemove(tmpPath)
 		_ = os.Remove(tmpPath)
-		if rmErr != nil {
-			return rmErr
+		if recordResult(rmErr) {
+			return firstErr
 		}
 	}
+
+	// If no exported certs matched (e.g. dangling trust setting after manual
+	// keychain deletion) or none succeeded yet, also try removing local ca.crt.
+	if hasLocalCert && !triedLocal && succeeded == 0 {
+		if recordResult(runRemove(certPath)) {
+			return firstErr
+		}
+	}
+
+	if firstErr != nil {
+		return firstErr
+	}
+	if succeeded > 0 {
+		return nil
+	}
+	if notFoundErr != nil {
+		return notFoundErr
+	}
 	return nil
+}
+
+func isDarwinTrustSettingNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "could not be found") ||
+		strings.Contains(lower, "no trust settings were found") ||
+		strings.Contains(lower, "item not found")
 }
 
 func resolveDarwinLoginKeychain() string {

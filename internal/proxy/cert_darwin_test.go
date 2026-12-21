@@ -498,6 +498,246 @@ func TestDarwinCertStatusDetectsOrphansAndTrustDomains(t *testing.T) {
 	})
 }
 
+func TestDarwinInstallCertFailsWhenSSLVerificationFailsEvenIfBasicPasses(t *testing.T) {
+	cm := NewCertManager(t.TempDir())
+	if err := cm.GenerateCACert(); err != nil {
+		t.Fatal(err)
+	}
+
+	installed := false
+	mockDarwinRunners(t, func(name string, args ...string) (string, error) {
+		switch args[0] {
+		case "verify-cert":
+			if containsArg(args, "ssl") {
+				return "", errors.New("CSSMERR_TP_NOT_TRUSTED (ssl policy denied)")
+			}
+			if installed {
+				return "", nil
+			}
+			return "", errors.New("not installed yet")
+		case "user-trust-settings-enable":
+			return "User-level Trust Settings are Enabled", nil
+		case "login-keychain":
+			return `"/Users/tester/Library/Keychains/login.keychain-db"`, nil
+		case "add-trusted-cert":
+			installed = true
+			return "", nil
+		default:
+			return "", fmt.Errorf("unexpected command: %v", args)
+		}
+	}, func(commands ...[]string) error {
+		t.Fatal("unexpected privileged call")
+		return nil
+	})
+
+	err := cm.InstallCert()
+	if err == nil {
+		t.Fatal("InstallCert must NOT silently succeed via basic-policy fallback when SSL verification explicitly fails")
+	}
+	if !strings.Contains(err.Error(), "SSL") || !strings.Contains(err.Error(), "CSSMERR_TP_NOT_TRUSTED") {
+		t.Fatalf("expected clear SSL verification error, got: %v", err)
+	}
+}
+
+func TestDarwinVerifyCertSSLChainFallsBackOnlyOnLeafGenerationError(t *testing.T) {
+	cm := NewCertManager(t.TempDir())
+	if err := cm.GenerateCACert(); err != nil {
+		t.Fatal(err)
+	}
+	// Remove private key so ephemeral leaf signing fails unexpectedly, while ca.crt stays intact.
+	if err := os.Remove(cm.KeyPath); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawBasicVerify bool
+	mockDarwinRunners(t, func(name string, args ...string) (string, error) {
+		if args[0] == "verify-cert" && containsArg(args, "basic") {
+			sawBasicVerify = true
+			return "", nil
+		}
+		return "", fmt.Errorf("unexpected command: %v", args)
+	}, nil)
+
+	if err := cm.verifyCertSSLChainLocked(); err != nil {
+		t.Fatalf("expected basic fallback to succeed when leaf generation fails, got: %v", err)
+	}
+	if !sawBasicVerify {
+		t.Fatal("expected basic verify-cert fallback when leaf generation failed")
+	}
+}
+
+func TestDarwinUninstallCertRemovesOrphanTrustWhenLocalCertRegenerated(t *testing.T) {
+	// Generate a NEW local ca.crt in cm.
+	cm := NewCertManager(t.TempDir())
+	if err := cm.GenerateCACert(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Generate a DIFFERENT old orphan CA cert representing a previously installed root.
+	oldCM := NewCertManager(t.TempDir())
+	if err := oldCM.GenerateCACert(); err != nil {
+		t.Fatal(err)
+	}
+	oldCertPEM, err := os.ReadFile(oldCM.CertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCert, _, err := oldCM.LoadCACert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSum := sha1.Sum(oldCert.Raw)
+	oldSHA1 := strings.ToUpper(hex.EncodeToString(oldSum[:]))
+
+	var removedTempMatchesOld bool
+	var privCalls [][]string
+
+	mockDarwinRunners(t, func(name string, args ...string) (string, error) {
+		switch args[0] {
+		case "login-keychain":
+			return `"/Users/tester/Library/Keychains/login.keychain-db"`, nil
+		case "dump-trust-settings":
+			if containsArg(args, "-d") {
+				return "Cert 0: EasyDownload Root CA\n", nil
+			}
+			return "", errors.New("No Trust Settings were found")
+		case "find-certificate":
+			if containsArg(args, darwinSystemKeychainPath) {
+				if containsArg(args, "-p") {
+					return string(oldCertPEM), nil
+				}
+				return "SHA-1 hash: " + oldSHA1 + "\n", nil
+			}
+			return "", errors.New("not found")
+		case "remove-trusted-cert":
+			if !containsArg(args, "-d") {
+				t.Fatalf("expected -d for admin trust removal, got: %v", args)
+			}
+			targetPath := args[len(args)-1]
+			if targetPath == cm.CertPath {
+				return "", errors.New("SecTrustSettingsRemoveTrustSettings: The specified item could not be found in the keychain.")
+			}
+			data, readErr := os.ReadFile(targetPath)
+			if readErr != nil {
+				return "", readErr
+			}
+			if strings.TrimSpace(string(data)) == strings.TrimSpace(string(oldCertPEM)) {
+				removedTempMatchesOld = true
+				return "", nil
+			}
+			return "", errors.New("unexpected cert PEM")
+		default:
+			return "", fmt.Errorf("unexpected command: %v", args)
+		}
+	}, func(commands ...[]string) error {
+		privCalls = append(privCalls, commands...)
+		return nil
+	})
+
+	if err := cm.UninstallCert(); err != nil {
+		t.Fatalf("UninstallCert failed when local ca.crt was regenerated: %v", err)
+	}
+	if !removedTempMatchesOld {
+		t.Fatal("expected remove-trusted-cert -d to be invoked with exported old orphan cert PEM")
+	}
+	if len(privCalls) != 1 || !containsArg(privCalls[0], "delete-certificate") || !containsArg(privCalls[0], oldSHA1) {
+		t.Fatalf("expected System.keychain old orphan %s to be deleted, got: %#v", oldSHA1, privCalls)
+	}
+}
+
+func TestDarwinUninstallCertRemovesTrustForBothLocalAndOrphanInSameKeychain(t *testing.T) {
+	cm := NewCertManager(t.TempDir())
+	if err := cm.GenerateCACert(); err != nil {
+		t.Fatal(err)
+	}
+	localCertPEM, err := os.ReadFile(cm.CertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localCert, _, err := cm.LoadCACert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localSum := sha1.Sum(localCert.Raw)
+	localSHA1 := strings.ToUpper(hex.EncodeToString(localSum[:]))
+
+	oldCM := NewCertManager(t.TempDir())
+	if err := oldCM.GenerateCACert(); err != nil {
+		t.Fatal(err)
+	}
+	oldCertPEM, err := os.ReadFile(oldCM.CertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCert, _, err := oldCM.LoadCACert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSum := sha1.Sum(oldCert.Raw)
+	oldSHA1 := strings.ToUpper(hex.EncodeToString(oldSum[:]))
+
+	loginKC := "/Users/tester/Library/Keychains/login.keychain-db"
+	var removedLocal, removedOrphan bool
+	var deletedHashes []string
+
+	mockDarwinRunners(t, func(name string, args ...string) (string, error) {
+		switch args[0] {
+		case "login-keychain":
+			return fmt.Sprintf(`"%s"`, loginKC), nil
+		case "dump-trust-settings":
+			if !containsArg(args, "-d") {
+				return "Cert 0: EasyDownload Root CA\nCert 1: EasyDownload Root CA\n", nil
+			}
+			return "", errors.New("No Trust Settings were found")
+		case "find-certificate":
+			if containsArg(args, loginKC) {
+				if containsArg(args, "-p") {
+					return string(oldCertPEM) + "\n" + string(localCertPEM), nil
+				}
+				return "SHA-1 hash: " + oldSHA1 + "\nSHA-1 hash: " + localSHA1 + "\n", nil
+			}
+			return "", errors.New("not found")
+		case "remove-trusted-cert":
+			targetPath := args[len(args)-1]
+			if targetPath == cm.CertPath {
+				removedLocal = true
+				return "", nil
+			}
+			data, readErr := os.ReadFile(targetPath)
+			if readErr != nil {
+				return "", readErr
+			}
+			if strings.TrimSpace(string(data)) == strings.TrimSpace(string(oldCertPEM)) {
+				removedOrphan = true
+				return "", nil
+			}
+			return "", errors.New("unexpected cert")
+		case "delete-certificate":
+			for i, a := range args {
+				if a == "-Z" && i+1 < len(args) {
+					deletedHashes = append(deletedHashes, args[i+1])
+				}
+			}
+			return "", nil
+		default:
+			return "", fmt.Errorf("unexpected command: %v", args)
+		}
+	}, func(commands ...[]string) error {
+		t.Fatal("unexpected privileged call")
+		return nil
+	})
+
+	if err := cm.UninstallCert(); err != nil {
+		t.Fatalf("UninstallCert returned error: %v", err)
+	}
+	if !removedLocal || !removedOrphan {
+		t.Fatalf("expected trust removal for BOTH local (%v) and orphan (%v) certs", removedLocal, removedOrphan)
+	}
+	if !containsArg(deletedHashes, localSHA1) || !containsArg(deletedHashes, oldSHA1) {
+		t.Fatalf("expected both SHA-1 hashes deleted from login keychain, got: %#v", deletedHashes)
+	}
+}
+
 func containsArg(args []string, want string) bool {
 	for _, arg := range args {
 		if arg == want {

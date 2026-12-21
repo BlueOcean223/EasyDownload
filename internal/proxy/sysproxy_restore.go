@@ -71,13 +71,13 @@ func loadProxyRestoreRecord(path string) (*proxyRestoreRecord, bool, error) {
 	}
 	var rec proxyRestoreRecord
 	if err := json.Unmarshal(data, &rec); err != nil {
-		return nil, false, fmt.Errorf("parse proxy restore record: %w", err)
+		return nil, true, fmt.Errorf("parse proxy restore record: %w", err)
 	}
 	if rec.Version != proxyRestoreSchemaVersion {
-		return nil, false, fmt.Errorf("unsupported proxy restore schema version %d", rec.Version)
+		return nil, true, fmt.Errorf("unsupported proxy restore schema version %d", rec.Version)
 	}
 	if rec.Platform != "" && rec.Platform != runtime.GOOS {
-		return nil, false, fmt.Errorf("proxy restore record platform %q does not match %q", rec.Platform, runtime.GOOS)
+		return nil, true, fmt.Errorf("proxy restore record platform %q does not match %q", rec.Platform, runtime.GOOS)
 	}
 	return &rec, true, nil
 }

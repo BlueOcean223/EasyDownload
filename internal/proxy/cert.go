@@ -15,7 +15,20 @@ import (
 	"time"
 )
 
-const easyDownloadCACommonName = "EasyDownload Root CA"
+const (
+	easyDownloadCACommonName   = "EasyDownload Root CA"
+	easyDownloadCAOrganization = "EasyDownload"
+)
+
+func isEasyDownloadRootCA(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	if cert.Subject.CommonName != easyDownloadCACommonName {
+		return false
+	}
+	return len(cert.Subject.Organization) == 1 && cert.Subject.Organization[0] == easyDownloadCAOrganization
+}
 
 // CertStatus describes the installation, orphan, and trust domain status of the local CA certificate.
 type CertStatus struct {
@@ -102,7 +115,7 @@ func (cm *CertManager) generateCACertLocked() error {
 	template := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
-			Organization: []string{"EasyDownload"},
+			Organization: []string{easyDownloadCAOrganization},
 			Country:      []string{"CN"},
 			CommonName:   easyDownloadCACommonName,
 		},
